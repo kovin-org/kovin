@@ -1,0 +1,540 @@
+export type ActorRole = "admin" | "employee" | "partner";
+
+export type ClassificationId = "public" | "partner" | "employee" | (string & {});
+
+export type SessionVisibility = "personal" | "team";
+
+export type SessionStatus = "idle" | "running" | "paused" | "failed" | "closed";
+
+export type SandboxStatus = "creating" | "running" | "paused" | "stopped" | "error";
+
+export interface Actor {
+  id: string;
+  name: string;
+  role: ActorRole;
+  classifications: ClassificationId[];
+}
+
+export interface ClassificationPolicy {
+  label: string;
+  level: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  title: string;
+  /** Optional pre-cloned "owner/repo". When omitted, sandbox starts empty and may clone any permitted Org repo via proxy. */
+  repo?: string;
+  baseBranch: string;
+  workingBranch?: string;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  ownerId: string;
+  ownerName: string;
+  agentName: string;
+  provider: string;
+  modelId: string;
+  sandboxId?: string;
+  sandboxStatus: SandboxStatus;
+  sandboxImage: "base" | "browser";
+  status: SessionStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SessionEventKind =
+  | "user"
+  | "assistant"
+  | "assistant_delta"
+  | "tool_start"
+  | "tool_end"
+  | "subagent_start"
+  | "subagent_end"
+  | "artifact"
+  | "pr"
+  | "preview"
+  | "status"
+  | "usage"
+  | "queue"
+  | "compaction"
+  | "compaction_status"
+  | "policy_audit"
+  | "error";
+
+export interface QueuedMessageRecord {
+  id: string;
+  sessionId: string;
+  content: string;
+  images: UserImageRef[];
+  createdAt: string;
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  name: string;
+  cronExpr: string;
+  timezone: string;
+  enabled: boolean;
+  repo?: string;
+  baseBranch: string;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  provider?: string;
+  modelId?: string;
+  slackChannelId?: string;
+  slackChannelName?: string;
+  prompt: string;
+  ownerId: string;
+  ownerName: string;
+  ownerRole: ActorRole;
+  ownerClassifications: ClassificationId[];
+  lastRunAt?: string;
+  lastSessionId?: string;
+  lastStatus?: "success" | "failed";
+  lastError?: string;
+  nextRunAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduledJobRunRecord {
+  id: string;
+  jobId: string;
+  sessionId?: string;
+  trigger: "schedule" | "manual";
+  status: "started" | "failed";
+  error?: string;
+  createdAt: string;
+}
+
+export interface SessionEventRecord {
+  id: string;
+  sessionId: string;
+  seq: number;
+  kind: SessionEventKind;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SubagentRecord {
+  id: string;
+  sessionId: string;
+  role: string;
+  prompt: string;
+  conversationId: string;
+  status: "running" | "completed" | "failed";
+  summary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ArtifactRecord {
+  id: string;
+  sessionId: string;
+  path: string;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentPreview?: string;
+  createdAt: string;
+}
+
+export interface PullRequestRecord {
+  id: string;
+  sessionId: string;
+  repo: string;
+  prNumber: number;
+  url: string;
+  title: string;
+  headBranch: string;
+  baseBranch: string;
+  state: "open" | "merged" | "closed";
+  createdAt: string;
+}
+
+export interface PreviewRecord {
+  id: string;
+  sessionId: string;
+  port: number;
+  url: string;
+  label: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  sessionId?: string;
+  actorId?: string;
+  action: string;
+  target: string;
+  allowed: boolean;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface ExternalIdentityLinkRecord {
+  id: string;
+  provider: "slack" | (string & {});
+  externalUserId: string;
+  externalUserName?: string;
+  actorId: string;
+  actorName: string;
+  actorRole: ActorRole;
+  classifications: ClassificationId[];
+  email?: string;
+  linkedAt: string;
+  updatedAt: string;
+}
+
+export interface UsageRecordInput {
+  sessionId: string;
+  actorId: string;
+  conversationId: string;
+  entryId: number;
+  source: "main" | "subagent";
+  subagentRole?: string;
+  provider: string;
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costInput: number;
+  costOutput: number;
+  costCacheRead: number;
+  costCacheWrite: number;
+  costTotal: number;
+  createdAt?: string;
+}
+
+export interface UsageTotals {
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costInput: number;
+  costOutput: number;
+  costCacheRead: number;
+  costCacheWrite: number;
+  costTotal: number;
+}
+
+export interface ModelUsageBreakdown {
+  provider: string;
+  modelId: string;
+  turns: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+export interface SessionUsageCompact {
+  turns: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+export interface SessionContextUsage {
+  /** Context tokens occupied by the most recent main-conversation LLM turn */
+  usedTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  /** Model context window limit in tokens (resolved from pi-ai model metadata) */
+  contextWindow?: number;
+  /** Percentage of contextWindow occupied (0-100+, 1 decimal place) */
+  percentUsed?: number;
+  /** True when the current estimate reflects a compaction completed after the last LLM turn */
+  compacted?: boolean;
+  provider: string;
+  modelId: string;
+}
+
+export interface SessionUsageSummary extends UsageTotals {
+  main: UsageTotals;
+  subagents: UsageTotals;
+  byModel: ModelUsageBreakdown[];
+  /** Latest main-turn context window occupancy for this session */
+  context?: SessionContextUsage;
+}
+
+export interface DailyUsagePoint {
+  date: string; // YYYY-MM-DD (UTC)
+  turns: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+export interface TopSessionUsage {
+  sessionId: string;
+  title: string;
+  ownerName: string;
+  classification: string;
+  status: SessionStatus;
+  turns: number;
+  totalTokens: number;
+  costTotal: number;
+  updatedAt: string;
+}
+
+export interface McpToolDescriptor {
+  serverName: string;
+  toolName: string;
+  qualifiedName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  allowSubagents: boolean;
+}
+
+export interface McpServerStatus {
+  name: string;
+  enabled: boolean;
+  transport: "http" | "stdio";
+  description?: string;
+  target: string;
+  allowedClassifications: string[];
+  allowSubagents: boolean;
+  status: "connected" | "error" | "disabled" | "idle";
+  error?: string;
+  tools: Array<{ name: string; qualifiedName: string; description: string }>;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  repo: string;
+  status: SessionStatus;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  ownerName: string;
+  updatedAt: string;
+  matchType: "title" | "event";
+  eventSeq?: number;
+  eventKind?: SessionEventKind;
+  eventCreatedAt?: string;
+  snippet: string;
+}
+
+export interface SessionHistorySummary {
+  id: string;
+  title: string;
+  repo: string;
+  baseBranch: string;
+  workingBranch?: string;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  ownerName: string;
+  status: SessionStatus;
+  createdAt: string;
+  updatedAt: string;
+  userMessageCount: number;
+  assistantMessageCount: number;
+  toolCallCount: number;
+  toolErrorCount: number;
+  compactionCount: number;
+  prCount: number;
+  artifactCount: number;
+  firstUserPrompt?: string;
+  lastAssistantPreview?: string;
+  pullRequests: Array<{ prNumber: number; title: string; url: string; state: string }>;
+}
+
+export interface SessionTranscriptEntry {
+  seq: number;
+  kind: SessionEventKind;
+  createdAt: string;
+  text?: string;
+  toolName?: string;
+  toolSummary?: string;
+  isError?: boolean;
+  reason?: string;
+  subagentRole?: string;
+}
+
+export interface SessionTranscriptResult {
+  session: SessionHistorySummary;
+  totalEvents: number;
+  returnedEvents: number;
+  offset: number;
+  hasMore: boolean;
+  entries: SessionTranscriptEntry[];
+  artifacts: Array<{ path: string; title: string; mimeType: string }>;
+}
+
+export interface UsageAnalytics {
+  days: number;
+  overall: UsageTotals;
+  today: UsageTotals;
+  daily: DailyUsagePoint[];
+  byModel: ModelUsageBreakdown[];
+  topSessions: TopSessionUsage[];
+}
+
+export type ProxyWriteScope = "all" | "session-repo" | "classification";
+
+export interface ProxyPolicy {
+  sessionId: string;
+  /** SHA-256 hex digest of the session proxy token (preferred; never stores plaintext token at rest) */
+  sessionProxyTokenHash?: string;
+  /** Optional raw token (hashed immediately by KovinOutboundProxy; kept for test convenience) */
+  sessionProxyToken?: string;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  actorId: string;
+  /** Glob patterns allowed for Git read (clone/fetch) & GitHub GET API */
+  allowedReadRepos: string[];
+  /** Glob patterns allowed for Git push & GitHub mutating API (POST/PUT/PATCH/DELETE) */
+  allowedWriteRepos: string[];
+  /** Backward-compatible union of allowed repo patterns */
+  allowedRepos: string[];
+  protectedBranches: string[];
+  allowedConnectDomains: string[];
+}
+
+export interface GitHubCredentialScope {
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  actorId: string;
+}
+
+export interface GitHubCredentialProvider {
+  getToken(scope: GitHubCredentialScope): Promise<string | undefined>;
+}
+
+export interface AuthProvider {
+  readonly name: string;
+  listActors(): Promise<Actor[]>;
+  getActorById(id: string): Promise<Actor | undefined>;
+  resolveActor(input: {
+    headers: Record<string, string | undefined>;
+    query?: Record<string, string | undefined>;
+  }): Promise<Actor | undefined>;
+}
+
+export interface SandboxCreateOptions {
+  sessionId: string;
+  /** Optional repo to pre-clone into /workspace. When omitted, /workspace starts empty for cross-repo work. */
+  repo?: string;
+  baseBranch: string;
+  imageVariant: "base" | "browser";
+  proxyBaseUrl: string; // e.g. http://host.docker.internal:4311
+  connectProxyUrl: string; // e.g. http://host.docker.internal:4311
+  sessionProxyToken: string;
+}
+
+export interface SandboxHandle {
+  id: string;
+  sessionId: string;
+  volumeName: string;
+  workspaceDir: string;
+  artifactsDir: string;
+  status: SandboxStatus;
+}
+
+export interface SandboxExecOptions {
+  cwd?: string;
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  signal?: AbortSignal;
+}
+
+export interface SandboxExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+export interface SandboxFileEntry {
+  path: string;
+  kind: "file" | "directory";
+  size?: number;
+}
+
+export interface SandboxPreviewTarget {
+  host: string;
+  port: number;
+}
+
+export interface UserImageAttachmentInput {
+  name?: string;
+  mimeType: string;
+  /** Raw base64-encoded image bytes (without data:... prefix) */
+  dataBase64: string;
+}
+
+export interface UserImageRef {
+  path: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface SandboxDestroyOptions {
+  /** Also remove dedicated workspace & artifact volumes for permanent session deletion */
+  removeVolumes?: boolean;
+}
+
+export interface SandboxProvider {
+  readonly name: string;
+  create(options: SandboxCreateOptions): Promise<SandboxHandle>;
+  exec(sandboxId: string, command: string, options?: SandboxExecOptions): Promise<SandboxExecResult>;
+  readFile(sandboxId: string, filePath: string): Promise<string>;
+  writeFile(sandboxId: string, filePath: string, content: string): Promise<void>;
+  listFiles(sandboxId: string, dirPath?: string): Promise<SandboxFileEntry[]>;
+  writeArtifact(sandboxId: string, relativePath: string, content: string): Promise<{ path: string; sizeBytes: number }>;
+  writeArtifactBuffer?(sandboxId: string, relativePath: string, content: Buffer): Promise<{ path: string; sizeBytes: number }>;
+  readArtifact(sandboxId: string, relativePath: string): Promise<string>;
+  readArtifactBuffer(sandboxId: string, relativePath: string): Promise<Buffer>;
+  listArtifacts(sandboxId: string): Promise<SandboxFileEntry[]>;
+  getPreviewTarget(sandboxId: string, containerPort: number): Promise<SandboxPreviewTarget>;
+  pause(sandboxId: string): Promise<void>;
+  stop?(sandboxId: string): Promise<void>;
+  resume(sandboxId: string): Promise<void>;
+  destroy(sandboxId: string, options?: SandboxDestroyOptions): Promise<void>;
+  getStatus(sandboxId: string): Promise<SandboxStatus>;
+  /** Recover the session proxy token baked into an existing container (used for durable recovery across restarts) */
+  getProxyToken?(sandboxId: string): Promise<string | undefined>;
+}
+
+export interface TriggerSessionRequest {
+  title?: string;
+  repo?: string;
+  baseBranch?: string;
+  prompt: string;
+  images?: UserImageAttachmentInput[];
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  actor: Actor;
+  sandboxImage?: "base" | "browser";
+  provider?: string;
+  modelId?: string;
+}
+
+export interface TriggerHandlers {
+  createSession(req: TriggerSessionRequest): Promise<SessionRecord>;
+  sendMessage(
+    sessionId: string,
+    actor: Actor,
+    content: string,
+    images?: UserImageAttachmentInput[],
+  ): Promise<void>;
+}
+
+/**
+ * Abstraction for input channels (Web UI, CLI, future V1.5 Slack Socket Mode, GitHub Webhooks).
+ */
+export interface TriggerAdapter {
+  readonly name: string;
+  start(handlers: TriggerHandlers): Promise<void>;
+  stop(): Promise<void>;
+  onSessionEvent?(sessionId: string, event: SessionEventRecord): Promise<void>;
+}

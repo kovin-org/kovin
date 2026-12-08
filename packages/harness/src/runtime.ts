@@ -1,0 +1,1351 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type {
+  AssistantMessage,
+  ImageContent,
+  Models,
+  TextContent,
+  ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import {
+  AssistantEntry,
+  CompactionEntry,
+  Harness,
+  MemoryStorage,
+  ToolResultEntry,
+  UserEntry,
+  createRegistry,
+  type Conversation,
+  type ConversationView,
+  type EntryRecord,
+  type LiveState,
+  type Storage,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+  redactProxyTokens,
+  type KovinStore,
+  type McpToolDescriptor,
+  type QueuedMessageRecord,
+  type SandboxProvider,
+  type SessionEventRecord,
+  type SessionHistorySummary,
+  type SessionRecord,
+  type SessionSearchHit,
+  type SessionTranscriptResult,
+  type UserImageRef,
+} from "@kovin/core";
+
+export interface SubmitImageInput extends UserImageRef {
+  dataBase64: string;
+}
+import {
+  READ_ONLY_TOOL_NAMES,
+  SUBAGENT_WRITE_TOOL_NAMES,
+  createKovinSandboxExtension,
+} from "./tools.js";
+import { resolveModelContextWindow } from "./models.js";
+
+export interface KovinHarnessRuntimeOptions {
+  dataDir: string;
+  useInMemoryDurableStorage?: boolean;
+  models: Models;
+  store: KovinStore;
+  sandboxProvider: SandboxProvider;
+  subagentProvider: string;
+  subagentModel: string;
+  resolveAllowedRepos?: () => string[];
+  resolveAllowedConnectDomains?: () => string[];
+  resolveSandboxId(sessionId: string): Promise<string>;
+  exposePreview(sessionId: string, port: number, label: string): Promise<{ url: string }>;
+  uploadGitHubAttachment?(
+    sessionId: string,
+    params: { repo: string; artifactPath: string; alt?: string },
+  ): Promise<{ url: string; markdown: string; mimeType: string; sizeBytes: number }>;
+  webSearch?(
+    sessionId: string,
+    params: { query: string; maxResults?: number },
+  ): Promise<{
+    provider: string;
+    query: string;
+    results: Array<{ title: string; url: string; snippet: string }>;
+  }>;
+  webFetch?(
+    sessionId: string,
+    params: { url: string },
+  ): Promise<{
+    url: string;
+    finalUrl: string;
+    title?: string;
+    contentType: string;
+    content: string;
+    truncated: boolean;
+    redirectedCrossOrigin?: boolean;
+    redirectTarget?: string;
+  }>;
+  resolveMcpToolsForSession?(session: SessionRecord): McpToolDescriptor[];
+  callMcpTool?(
+    sessionId: string,
+    params: { serverName: string; toolName: string; args: Record<string, unknown> },
+  ): Promise<{ text: string; isError: boolean }>;
+  listPastSessions?(
+    sessionId: string,
+    params: {
+      sinceHours?: number;
+      repo?: string;
+      status?: string;
+      query?: string;
+      limit?: number;
+      includeCurrent?: boolean;
+    },
+  ): Promise<SessionHistorySummary[]> | SessionHistorySummary[];
+  readSessionTranscript?(
+    sessionId: string,
+    params: {
+      sessionId: string;
+      includeToolOutputs?: boolean;
+      onlyErrors?: boolean;
+      offset?: number;
+      limit?: number;
+    },
+  ): Promise<SessionTranscriptResult> | SessionTranscriptResult;
+  searchPastSessions?(
+    sessionId: string,
+    params: {
+      query: string;
+      repo?: string;
+      sinceHours?: number;
+      onlyErrors?: boolean;
+      limit?: number;
+    },
+  ): Promise<SessionSearchHit[]> | SessionSearchHit[];
+  onEvent?: (event: SessionEventRecord) => void;
+}
+
+interface QueuedTurnItem {
+  id: string;
+  sessionId: string;
+  content: string;
+  images: SubmitImageInput[];
+  imageRefs: UserImageRef[];
+  createdAt: string;
+  resolve?: () => void;
+  reject?: (err: unknown) => void;
+}
+
+interface ManagedHarness {
+  sessionId: string;
+  harness: Harness;
+  rootConversation: Conversation;
+  storage: Storage;
+  detachObserver: () => void;
+  seenEntryIds: Set<number>;
+  startedToolCalls: Set<string>;
+  toolSummaryByCallId: Map<string, string>;
+  pendingUserSubmissions: Array<{ displayText: string; images: UserImageRef[] }>;
+  subagentMcpToolNames: Set<string>;
+  activeTurn: boolean;
+  aborted: boolean;
+  compactingActive: boolean;
+  queuedMessages: QueuedTurnItem[];
+  lastDeltaText: string;
+}
+
+function summarizeToolArgs(name: string, args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const record = args as Record<string, unknown>;
+  const clip = (s: string, max = 140) => {
+    const oneLine = s.replace(/\s+/g, " ").trim();
+    return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
+  };
+  if (name === "bash" && typeof record.command === "string") {
+    const cmd = clip(record.command);
+    return typeof record.cwd === "string" && record.cwd.trim()
+      ? `[${record.cwd.trim()}] ${cmd}`
+      : cmd;
+  }
+  if ((name === "read_file" || name === "write_file" || name === "edit_file") && typeof record.path === "string") {
+    return clip(record.path);
+  }
+  if (name === "list_files") {
+    return typeof record.dir === "string" && record.dir.trim() ? clip(record.dir) : ".";
+  }
+  if (name === "write_artifact" && typeof record.path === "string") {
+    return typeof record.title === "string" && record.title.trim()
+      ? `${record.path} (${clip(record.title, 60)})`
+      : clip(record.path);
+  }
+  if (name === "expose_preview" && record.port !== undefined) {
+    return typeof record.label === "string" && record.label.trim()
+      ? `port ${record.port} · ${clip(record.label, 60)}`
+      : `port ${record.port}`;
+  }
+  if (name === "capture_screenshot" && typeof record.url === "string") {
+    return `${clip(record.url, 60)} -> ${typeof record.path === "string" ? clip(record.path, 50) : "screenshot.png"}`;
+  }
+  if (name === "upload_github_attachment" && typeof record.artifactPath === "string") {
+    return `${typeof record.repo === "string" ? record.repo : ""} · ${clip(record.artifactPath, 60)}`;
+  }
+  if (name === "web_search" && typeof record.query === "string") {
+    return clip(record.query, 100);
+  }
+  if (name === "web_fetch" && typeof record.url === "string") {
+    return clip(record.url, 120);
+  }
+  if (name === "spawn_subagent" && typeof record.role === "string") {
+    return `${record.role}${record.readOnly === "false" ? " (write)" : " (read-only)"}`;
+  }
+  if (name === "list_past_sessions") {
+    const parts: string[] = [];
+    if (typeof record.sinceHours === "number") parts.push(`${record.sinceHours}h`);
+    if (typeof record.repo === "string" && record.repo.trim()) parts.push(clip(record.repo, 50));
+    if (typeof record.query === "string" && record.query.trim()) parts.push(`"${clip(record.query, 50)}"`);
+    return parts.length > 0 ? parts.join(" · ") : "recent";
+  }
+  if (name === "read_session_transcript" && typeof record.sessionId === "string") {
+    const flags = [
+      record.onlyErrors === "true" ? "errors-only" : "",
+      typeof record.offset === "number" && record.offset > 0 ? `offset=${record.offset}` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    return flags ? `${record.sessionId} (${flags})` : record.sessionId;
+  }
+  if (name === "search_past_sessions" && typeof record.query === "string") {
+    const scope = typeof record.repo === "string" && record.repo.trim() ? ` [${clip(record.repo, 40)}]` : "";
+    return `${clip(record.query, 80)}${scope}`;
+  }
+  if (name.startsWith("mcp__")) {
+    for (const key of ["query", "libraryName", "libraryId", "topic", "url", "path", "id", "title", "name"]) {
+      if (typeof record[key] === "string" && record[key].trim()) {
+        return clip(record[key] as string, 110);
+      }
+    }
+    for (const val of Object.values(record)) {
+      if (typeof val === "string" && val.trim()) {
+        return clip(val, 110);
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (block && typeof block === "object" && "type" in block) {
+        const typed = block as { type: string; text?: string };
+        if (typed.type === "text" && typeof typed.text === "string") return typed.text;
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function stripCompactionSummaryWrapper(raw: string): string {
+  const match = raw.match(/<summary>\s*([\s\S]*?)\s*<\/summary>/i);
+  return (match ? match[1] : raw).trim();
+}
+
+function estimateMessagesTokens(messages: readonly unknown[]): number {
+  let chars = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    try {
+      chars += JSON.stringify(msg).length;
+    } catch {
+      // ignore non-serializable values
+    }
+  }
+  return Math.max(0, Math.ceil(chars / 4));
+}
+
+/**
+ * Orchestrates durable `@earendil-works/pi-durable` sessions for kovin.
+ * Each kovin session gets its own durable SQLite storage (`<dataDir>/durable/<sessionId>.sqlite`)
+ * containing the root orchestrator conversation and all spawned durable subagent conversations.
+ */
+export class KovinHarnessRuntime {
+  private readonly options: KovinHarnessRuntimeOptions;
+  private readonly managed = new Map<string, ManagedHarness>();
+
+  constructor(options: KovinHarnessRuntimeOptions) {
+    this.options = options;
+  }
+
+  private emitAndPersist(
+    sessionId: string,
+    kind: SessionEventRecord["kind"],
+    payload: Record<string, unknown>,
+  ): SessionEventRecord {
+    const evt = this.options.store.appendEvent(sessionId, kind, payload);
+    this.options.onEvent?.(evt);
+    return evt;
+  }
+
+  private async openStorage(sessionId: string): Promise<Storage> {
+    if (this.options.useInMemoryDurableStorage) {
+      return new MemoryStorage();
+    }
+    const dir = path.join(this.options.dataDir, "durable");
+    fs.mkdirSync(dir, { recursive: true });
+    return openNodeSqliteStorage(path.join(dir, `${sessionId}.sqlite`));
+  }
+
+  async ensureSessionHarness(sessionId: string): Promise<ManagedHarness> {
+    const existing = this.managed.get(sessionId);
+    if (existing) return existing;
+
+    const session = this.options.store.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+
+    const storage = await this.openStorage(sessionId);
+    const registry = createRegistry();
+
+    // Deferred reference populated right after Harness.open
+    let openedHarness: Harness | undefined;
+
+    const mcpTools = this.options.resolveMcpToolsForSession?.(session) ?? [];
+    const subagentMcpToolNames = new Set(
+      mcpTools.filter((t) => t.allowSubagents).map((t) => t.qualifiedName),
+    );
+
+    const sandboxExtension = createKovinSandboxExtension({
+      getSession: () => this.options.store.getSession(sessionId) ?? session,
+      getAllowedRepos: () => this.options.resolveAllowedRepos?.() ?? [],
+      getAllowedConnectDomains: () => this.options.resolveAllowedConnectDomains?.() ?? [],
+      getSandboxId: () => this.options.resolveSandboxId(sessionId),
+      sandboxProvider: this.options.sandboxProvider,
+      onArtifactWritten: (info) => {
+        const artifact = this.options.store.upsertArtifact({
+          sessionId,
+          path: info.path,
+          title: info.title,
+          mimeType: info.mimeType,
+          sizeBytes: info.sizeBytes,
+          contentPreview: info.contentPreview,
+        });
+        this.emitAndPersist(sessionId, "artifact", { artifact });
+      },
+      onExposePreview: async (port, label) => {
+        const result = await this.options.exposePreview(sessionId, port, label);
+        return result;
+      },
+      onUploadGitHubAttachment: this.options.uploadGitHubAttachment
+        ? (params) => this.options.uploadGitHubAttachment!(sessionId, params)
+        : undefined,
+      onWebSearch: this.options.webSearch
+        ? (params) => this.options.webSearch!(sessionId, params)
+        : undefined,
+      onWebFetch: this.options.webFetch
+        ? (params) => this.options.webFetch!(sessionId, params)
+        : undefined,
+      mcpTools,
+      onCallMcpTool: this.options.callMcpTool
+        ? (params) => this.options.callMcpTool!(sessionId, params)
+        : undefined,
+      onListPastSessions: this.options.listPastSessions
+        ? (params) => this.options.listPastSessions!(sessionId, params)
+        : undefined,
+      onReadSessionTranscript: this.options.readSessionTranscript
+        ? (params) => this.options.readSessionTranscript!(sessionId, params)
+        : undefined,
+      onSearchPastSessions: this.options.searchPastSessions
+        ? (params) => this.options.searchPastSessions!(sessionId, params)
+        : undefined,
+      onSpawnSubagent: async ({ role, prompt, readOnly }) => {
+        if (!openedHarness) {
+          throw new Error("Harness not initialized");
+        }
+        return this.runSubagent(openedHarness, sessionId, role, prompt, readOnly);
+      },
+    });
+
+    registry.install(sandboxExtension);
+
+    const harness = await Harness.open(
+      storage,
+      {
+        models: this.options.models,
+        registry,
+        onReport: (report) => {
+          this.emitAndPersist(sessionId, "error", {
+            kind: report.kind,
+            message:
+              report.error instanceof Error ? report.error.message : String(report.error),
+          });
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    openedHarness = harness;
+
+    const rootConversation = await harness.root(BACKGROUND_CONTEXT, {
+      agent: {
+        model: {
+          provider: session.provider,
+          modelId: session.modelId,
+        },
+        extensions: [sandboxExtension],
+      },
+    });
+
+    // Ensure model matches current session config if reopened
+    await rootConversation.configure(
+      {
+        model: {
+          provider: session.provider,
+          modelId: session.modelId,
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    const seenEntryIds = new Set<number>();
+    const startedToolCalls = new Set<string>();
+    const toolSummaryByCallId = new Map<string, string>();
+    const state: ManagedHarness = {
+      sessionId,
+      harness,
+      rootConversation,
+      storage,
+      detachObserver: () => {},
+      seenEntryIds,
+      startedToolCalls,
+      toolSummaryByCallId,
+      pendingUserSubmissions: [],
+      subagentMcpToolNames,
+      activeTurn: false,
+      aborted: false,
+      compactingActive: false,
+      queuedMessages: [],
+      lastDeltaText: "",
+    };
+
+    const handleView = (view: ConversationView, isInitial: boolean) => {
+      for (const entry of view.entries) {
+        const entryNum = Number(entry.id);
+        if (state.seenEntryIds.has(entryNum)) continue;
+        state.seenEntryIds.add(entryNum);
+        if (isInitial) continue;
+        this.handleCommittedEntry(sessionId, entry, state);
+      }
+
+      const live = view.docs["pi.live"] as LiveState | undefined;
+      if (live) {
+        if (live.tools) {
+          for (const slot of live.tools) {
+            if (
+              (slot.status === "running" || slot.status === "pending") &&
+              !state.startedToolCalls.has(slot.callId)
+            ) {
+              state.startedToolCalls.add(slot.callId);
+              this.emitAndPersist(sessionId, "tool_start", {
+                callId: slot.callId,
+                name: slot.name,
+                status: slot.status,
+                summary: state.toolSummaryByCallId.get(slot.callId),
+              });
+            }
+          }
+        }
+        if (live.generation?.message) {
+          const partialText = redactProxyTokens(extractTextFromContent(live.generation.message.content));
+          if (partialText && partialText !== state.lastDeltaText) {
+            state.lastDeltaText = partialText;
+            // Stream ephemeral delta without bloating SQLite event log
+            this.options.onEvent?.({
+              id: `delta_${Date.now()}`,
+              sessionId,
+              seq: -1,
+              kind: "assistant_delta",
+              payload: { text: partialText },
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+        if (live.runFailure && !isInitial) {
+          this.emitAndPersist(sessionId, "error", {
+            reason: live.runFailure.reason,
+            detail:
+              typeof live.runFailure.detail === "string"
+                ? redactProxyTokens(live.runFailure.detail)
+                : live.runFailure.detail,
+          });
+        }
+        const activeCompactions = Array.isArray(live.compactions) ? live.compactions : [];
+        const isCompactingNow = activeCompactions.length > 0;
+        if (isCompactingNow !== state.compactingActive) {
+          state.compactingActive = isCompactingNow;
+          const first = activeCompactions[0];
+          this.options.onEvent?.({
+            id: `cstatus_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+            sessionId,
+            seq: -1,
+            kind: "compaction_status",
+            payload: {
+              active: isCompactingNow,
+              trigger: first?.trigger ?? null,
+              blocking: Boolean(first?.blocking),
+            },
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+    };
+
+    const observation = await harness.observeConversation(
+      rootConversation.id,
+      {
+        advance: (call) => {
+          if (call.kind === "value") {
+            handleView(call.value, false);
+          }
+        },
+        end: () => {},
+      },
+      BACKGROUND_CONTEXT,
+    );
+    handleView(observation.value, true);
+    state.detachObserver = () => observation.detach();
+
+    harness.resume();
+    this.managed.set(sessionId, state);
+    return state;
+  }
+
+  private recordAssistantUsage(params: {
+    sessionId: string;
+    conversationId: string;
+    entryId: number;
+    source: "main" | "subagent";
+    subagentRole?: string;
+    msg: AssistantMessage;
+    createdAt?: string;
+  }): void {
+    const usage = params.msg.usage;
+    if (!usage) return;
+    const session = this.options.store.getSession(params.sessionId);
+    if (!session) return;
+
+    const inserted = this.options.store.recordUsage({
+      sessionId: params.sessionId,
+      actorId: session.ownerId,
+      conversationId: params.conversationId,
+      entryId: params.entryId,
+      source: params.source,
+      subagentRole: params.subagentRole,
+      provider: params.msg.provider || session.provider,
+      modelId: params.msg.model || session.modelId,
+      inputTokens: usage.input ?? 0,
+      outputTokens: usage.output ?? 0,
+      cacheReadTokens: usage.cacheRead ?? 0,
+      cacheWriteTokens: usage.cacheWrite ?? 0,
+      reasoningTokens: usage.reasoning ?? 0,
+      totalTokens:
+        usage.totalTokens ??
+        (usage.input ?? 0) +
+          (usage.output ?? 0) +
+          (usage.cacheRead ?? 0) +
+          (usage.cacheWrite ?? 0),
+      costInput: usage.cost?.input ?? 0,
+      costOutput: usage.cost?.output ?? 0,
+      costCacheRead: usage.cost?.cacheRead ?? 0,
+      costCacheWrite: usage.cost?.cacheWrite ?? 0,
+      costTotal: usage.cost?.total ?? 0,
+      createdAt:
+        params.createdAt ??
+        (typeof params.msg.timestamp === "number" && Number.isFinite(params.msg.timestamp)
+          ? new Date(params.msg.timestamp).toISOString()
+          : undefined),
+    });
+
+    if (!inserted) return;
+
+    const activeProvider = params.msg.provider || session.provider;
+    const activeModel = params.msg.model || session.modelId;
+    const contextWindow = resolveModelContextWindow(
+      this.options.models,
+      session.provider,
+      session.modelId,
+    ) ?? resolveModelContextWindow(this.options.models, activeProvider, activeModel);
+
+    const summary = this.options.store.getSessionUsageSummary(params.sessionId, {
+      contextWindow,
+      defaultProvider: session.provider,
+      defaultModelId: session.modelId,
+    });
+    // Broadcast ephemeral live usage update without cluttering session_events
+    this.options.onEvent?.({
+      id: `usage_${Date.now()}_${params.entryId}`,
+      sessionId: params.sessionId,
+      seq: -1,
+      kind: "usage",
+      payload: { usage: summary },
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * One-time idempotent backfill of historical usage from `.kovin-data/durable/<sessionId>.sqlite`
+   * for sessions created before `usage_records` existed (captures pure tool-call turns & subagents too).
+   */
+  backfillUsageFromDurableStorage(): number {
+    if (this.options.useInMemoryDurableStorage) return 0;
+    let totalInserted = 0;
+
+    for (const session of this.options.store.listSessions()) {
+      if (this.options.store.countSessionUsageRecords(session.id) > 0) continue;
+      const durablePath = path.join(this.options.dataDir, "durable", `${session.id}.sqlite`);
+      if (!fs.existsSync(durablePath)) continue;
+
+      const subRoleByConv = new Map<string, string>();
+      for (const sub of this.options.store.listSubagents(session.id)) {
+        subRoleByConv.set(sub.conversationId, sub.role);
+      }
+
+      let ddb: DatabaseSync | undefined;
+      try {
+        ddb = new DatabaseSync(durablePath, { readOnly: true });
+        const rows = ddb
+          .prepare("SELECT id, conversation_id, record FROM entries ORDER BY id ASC")
+          .all() as Array<{ id: number; conversation_id: number | string; record: string }>;
+
+        for (const row of rows) {
+          let parsed: { model?: Array<AssistantMessage & { role?: string }> };
+          try {
+            parsed = JSON.parse(row.record) as typeof parsed;
+          } catch {
+            continue;
+          }
+          const msg = parsed?.model?.[0];
+          if (!msg || msg.role !== "assistant" || !msg.usage) continue;
+
+          const convId = String(row.conversation_id);
+          const subRole = subRoleByConv.get(convId);
+          const isSubagent = Boolean(subRole) || convId !== "1";
+          const createdAt =
+            typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)
+              ? new Date(msg.timestamp).toISOString()
+              : session.createdAt;
+
+          const inserted = this.options.store.recordUsage({
+            sessionId: session.id,
+            actorId: session.ownerId,
+            conversationId: convId,
+            entryId: Number(row.id),
+            source: isSubagent ? "subagent" : "main",
+            subagentRole: subRole,
+            provider: msg.provider || session.provider,
+            modelId: msg.model || session.modelId,
+            inputTokens: msg.usage.input ?? 0,
+            outputTokens: msg.usage.output ?? 0,
+            cacheReadTokens: msg.usage.cacheRead ?? 0,
+            cacheWriteTokens: msg.usage.cacheWrite ?? 0,
+            reasoningTokens: msg.usage.reasoning ?? 0,
+            totalTokens:
+              msg.usage.totalTokens ??
+              (msg.usage.input ?? 0) +
+                (msg.usage.output ?? 0) +
+                (msg.usage.cacheRead ?? 0) +
+                (msg.usage.cacheWrite ?? 0),
+            costInput: msg.usage.cost?.input ?? 0,
+            costOutput: msg.usage.cost?.output ?? 0,
+            costCacheRead: msg.usage.cost?.cacheRead ?? 0,
+            costCacheWrite: msg.usage.cost?.cacheWrite ?? 0,
+            costTotal: msg.usage.cost?.total ?? 0,
+            createdAt,
+          });
+          if (inserted) totalInserted++;
+        }
+      } catch {
+        // Ignore unreadable or empty legacy durable files
+      } finally {
+        try {
+          ddb?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return totalInserted;
+  }
+
+  private async handleCommittedCompactionEntry(
+    sessionId: string,
+    entry: EntryRecord,
+    state: ManagedHarness,
+  ): Promise<void> {
+    const session = this.options.store.getSession(sessionId);
+    if (!session) return;
+
+    const contextWindow = resolveModelContextWindow(
+      this.options.models,
+      session.provider,
+      session.modelId,
+    );
+    const beforeSummary = this.options.store.getSessionUsageSummary(sessionId, {
+      contextWindow,
+      defaultProvider: session.provider,
+      defaultModelId: session.modelId,
+    });
+    const beforeTokens = beforeSummary.context?.usedTokens;
+
+    const rawText = entry.model?.[0] ? extractTextFromContent(entry.model[0].content) : "";
+    const summary = redactProxyTokens(stripCompactionSummaryWrapper(rawText));
+    const reason =
+      entry.data &&
+      typeof entry.data === "object" &&
+      "reason" in entry.data &&
+      typeof (entry.data as { reason?: unknown }).reason === "string"
+        ? (entry.data as { reason: string }).reason
+        : "manual";
+
+    let afterTokens = Math.max(0, Math.ceil(summary.length / 4));
+    try {
+      const ctx = await state.rootConversation.context(BACKGROUND_CONTEXT);
+      afterTokens = estimateMessagesTokens(ctx.messages);
+    } catch {
+      // keep summary-based fallback estimate
+    }
+
+    this.emitAndPersist(sessionId, "compaction", {
+      entryId: Number(entry.id),
+      reason,
+      summary: summary.slice(0, 8000),
+      ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+      afterTokens,
+    });
+
+    const updatedUsage = this.options.store.getSessionUsageSummary(sessionId, {
+      contextWindow,
+      defaultProvider: session.provider,
+      defaultModelId: session.modelId,
+    });
+    this.options.onEvent?.({
+      id: `usage_${Date.now()}_compact_${entry.id}`,
+      sessionId,
+      seq: -1,
+      kind: "usage",
+      payload: { usage: updatedUsage },
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  private handleCommittedEntry(
+    sessionId: string,
+    entry: EntryRecord,
+    state: ManagedHarness,
+  ): void {
+    if (CompactionEntry.is(entry)) {
+      void this.handleCommittedCompactionEntry(sessionId, entry, state);
+      return;
+    }
+
+    if (UserEntry.is(entry)) {
+      const msg = entry.model?.[0];
+      const extractedText = msg ? extractTextFromContent(msg.content) : "";
+      const pending = state.pendingUserSubmissions.shift();
+      const text = pending ? pending.displayText : extractedText;
+      const images = pending?.images ?? [];
+      this.emitAndPersist(sessionId, "user", {
+        entryId: Number(entry.id),
+        text,
+        ...(images.length > 0 ? { images } : {}),
+      });
+      return;
+    }
+
+    if (AssistantEntry.is(entry)) {
+      const msg = entry.model?.[0] as AssistantMessage | undefined;
+      if (msg) {
+        // Always record usage for EVERY LLM turn, including pure tool-call turns without prose text
+        this.recordAssistantUsage({
+          sessionId,
+          conversationId: String(state.rootConversation.id),
+          entryId: Number(entry.id),
+          source: "main",
+          msg,
+        });
+      }
+      const text = msg ? extractTextFromContent(msg.content).trim() : "";
+      const toolCalls = Array.isArray(msg?.content)
+        ? msg.content
+            .filter((b): b is Extract<AssistantMessage["content"][number], { type: "toolCall" }> => b.type === "toolCall")
+            .map((b) => ({ id: b.id, name: b.name, arguments: b.arguments }))
+        : [];
+      for (const tc of toolCalls) {
+        const summary = summarizeToolArgs(tc.name, tc.arguments);
+        if (summary) {
+          state.toolSummaryByCallId.set(tc.id, redactProxyTokens(summary));
+        }
+      }
+      // Skip emitting empty assistant bubbles on pure tool-call turns
+      if (text) {
+        this.emitAndPersist(sessionId, "assistant", {
+          entryId: Number(entry.id),
+          text: redactProxyTokens(text),
+          toolCalls,
+          stopReason: msg?.stopReason,
+          usage: msg?.usage,
+        });
+      }
+      return;
+    }
+
+    if (ToolResultEntry.is(entry)) {
+      const msg = entry.model?.[0] as ToolResultMessage | undefined;
+      const text = redactProxyTokens(msg ? extractTextFromContent(msg.content) : "");
+      const callId = msg?.toolCallId;
+      const summary = callId ? state.toolSummaryByCallId.get(callId) : undefined;
+      if (callId) {
+        state.toolSummaryByCallId.delete(callId);
+      }
+      this.emitAndPersist(sessionId, "tool_end", {
+        entryId: Number(entry.id),
+        callId,
+        name: msg?.toolName,
+        summary,
+        isError: Boolean(msg?.isError),
+        output: text.slice(0, 4000),
+      });
+    }
+  }
+
+  private async runSubagent(
+    harness: Harness,
+    sessionId: string,
+    role: string,
+    prompt: string,
+    readOnly: boolean,
+  ): Promise<{ subagentId: string; summary: string }> {
+    const allowedToolNames = readOnly
+      ? [...READ_ONLY_TOOL_NAMES]
+      : [...SUBAGENT_WRITE_TOOL_NAMES];
+
+    const session = this.options.store.getSession(sessionId);
+    const subProvider = this.options.subagentProvider || session?.provider || "openai-codex";
+    const subModelId = this.options.subagentModel || session?.modelId || "gpt-6-luna";
+
+    // Filter tools from installed extension so subagents cannot recursively spawn subagents
+    const snap = await harness.root(BACKGROUND_CONTEXT);
+    const rootAgent = await snap.agent(BACKGROUND_CONTEXT);
+    const subagentMcpToolNames = this.managed.get(sessionId)?.subagentMcpToolNames;
+    const filteredTools = rootAgent.tools.filter(
+      (t) =>
+        allowedToolNames.includes(t.name as (typeof SUBAGENT_WRITE_TOOL_NAMES)[number]) ||
+        Boolean(subagentMcpToolNames?.has(t.name)),
+    );
+
+    const childConv = await harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: {
+          model: { provider: subProvider, modelId: subModelId },
+          tools: filteredTools,
+          instructions: [
+            `You are a focused kovin subagent with role "${role}".`,
+            readOnly
+              ? "Mode: READ-ONLY. Inspect code/tests carefully and return concise, file-cited findings without modifying files."
+              : "Mode: IMPLEMENTER. Perform the requested scoped edit/verification and report concrete evidence.",
+          ].join("\n"),
+          maxTurns: 12,
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    const record = this.options.store.createSubagent({
+      sessionId,
+      role,
+      prompt,
+      conversationId: String(childConv.id),
+      status: "running",
+    });
+    this.emitAndPersist(sessionId, "subagent_start", { subagent: record });
+
+    const seenChildEntries = new Set<number>();
+    const captureChildView = (view: ConversationView) => {
+      for (const entry of view.entries) {
+        const entryNum = Number(entry.id);
+        if (seenChildEntries.has(entryNum)) continue;
+        seenChildEntries.add(entryNum);
+        if (AssistantEntry.is(entry)) {
+          const msg = entry.model?.[0] as AssistantMessage | undefined;
+          if (msg) {
+            this.recordAssistantUsage({
+              sessionId,
+              conversationId: String(childConv.id),
+              entryId: entryNum,
+              source: "subagent",
+              subagentRole: role,
+              msg,
+            });
+          }
+        }
+      }
+    };
+
+    const childObs = await harness.observeConversation(
+      childConv.id,
+      {
+        advance: (call) => {
+          if (call.kind === "value") captureChildView(call.value);
+        },
+        end: () => {},
+      },
+      BACKGROUND_CONTEXT,
+    );
+    captureChildView(childObs.value);
+
+    try {
+      const submission = await childConv.submit(
+        { type: "input", content: prompt },
+        BACKGROUND_CONTEXT,
+      );
+      await submission.wait(BACKGROUND_CONTEXT);
+
+      const ctx = await childConv.context(BACKGROUND_CONTEXT);
+      const lastAssistant = [...ctx.messages].reverse().find((m) => m.role === "assistant");
+      const summary =
+        (lastAssistant ? extractTextFromContent(lastAssistant.content) : "") ||
+        "(Subagent completed with empty response)";
+
+      const updated = this.options.store.updateSubagent(record.id, {
+        status: "completed",
+        summary,
+      });
+      this.emitAndPersist(sessionId, "subagent_end", { subagent: updated });
+      return { subagentId: record.id, summary };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const updated = this.options.store.updateSubagent(record.id, {
+        status: "failed",
+        summary: `Failed: ${message}`,
+      });
+      this.emitAndPersist(sessionId, "subagent_end", { subagent: updated });
+      throw err;
+    } finally {
+      childObs.detach();
+    }
+  }
+
+  private serializeQueue(managed: ManagedHarness): QueuedMessageRecord[] {
+    return managed.queuedMessages.map((item) => ({
+      id: item.id,
+      sessionId: item.sessionId,
+      content: item.content,
+      images: item.imageRefs,
+      createdAt: item.createdAt,
+    }));
+  }
+
+  private emitQueueSnapshot(sessionId: string, managed: ManagedHarness): void {
+    this.options.onEvent?.({
+      id: `queue_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId,
+      seq: -1,
+      kind: "queue",
+      payload: { queue: this.serializeQueue(managed) },
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  listQueuedMessages(sessionId: string): QueuedMessageRecord[] {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return [];
+    return this.serializeQueue(managed);
+  }
+
+  cancelQueuedMessage(
+    sessionId: string,
+    queueId: string,
+  ): { removed: boolean; queue: QueuedMessageRecord[] } {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return { removed: false, queue: [] };
+    const idx = managed.queuedMessages.findIndex((q) => q.id === queueId);
+    if (idx < 0) {
+      return { removed: false, queue: this.serializeQueue(managed) };
+    }
+    const [removed] = managed.queuedMessages.splice(idx, 1);
+    removed?.resolve?.();
+    const queue = this.serializeQueue(managed);
+    this.emitQueueSnapshot(sessionId, managed);
+    return { removed: true, queue };
+  }
+
+  clearQueuedMessages(sessionId: string): QueuedMessageRecord[] {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return [];
+    const items = managed.queuedMessages.splice(0, managed.queuedMessages.length);
+    for (const item of items) {
+      item.resolve?.();
+    }
+    this.emitQueueSnapshot(sessionId, managed);
+    return [];
+  }
+
+  private async executeTurn(
+    managed: ManagedHarness,
+    content: string,
+    images: SubmitImageInput[],
+    options?: { emitRunningStatus?: boolean; onSettled?: () => void; onFailed?: (err: unknown) => void },
+  ): Promise<{ submissionId: string; settlePromise: Promise<void> }> {
+    const sessionId = managed.sessionId;
+    managed.activeTurn = true;
+    managed.aborted = false;
+    managed.lastDeltaText = "";
+
+    if (options?.emitRunningStatus !== false) {
+      this.options.store.updateSession(sessionId, { status: "running" });
+      this.emitAndPersist(sessionId, "status", { status: "running" });
+    }
+
+    const trimmedContent = content.trim();
+    const imageRefs: UserImageRef[] = images.map(({ path: p, name, mimeType, sizeBytes }) => ({
+      path: p,
+      name,
+      mimeType,
+      sizeBytes,
+    }));
+    managed.pendingUserSubmissions.push({
+      displayText: trimmedContent,
+      images: imageRefs,
+    });
+
+    let submissionContent: string | (TextContent | ImageContent)[];
+    if (images.length > 0) {
+      const promptText = trimmedContent || "添付した画像を確認してください。";
+      const fileList = images
+        .map((img) => `- ${img.name} (${img.mimeType}) -> /${img.path}`)
+        .join("\n");
+      submissionContent = [
+        {
+          type: "text",
+          text: `${promptText}\n\n[User attached images saved inside sandbox:\n${fileList}\n]`,
+        },
+        ...images.map(
+          (img): ImageContent => ({
+            type: "image",
+            data: img.dataBase64,
+            mimeType: img.mimeType,
+          }),
+        ),
+      ];
+    } else {
+      submissionContent = trimmedContent;
+    }
+
+    let submission;
+    try {
+      submission = await managed.rootConversation.submit(
+        {
+          type: "input",
+          content: submissionContent,
+          whenBusy: "followUp",
+        },
+        BACKGROUND_CONTEXT,
+      );
+    } catch (err) {
+      managed.activeTurn = false;
+      options?.onFailed?.(err);
+      throw err;
+    }
+
+    const settlePromise = submission
+      .wait(BACKGROUND_CONTEXT)
+      .then(async (settled) => {
+        options?.onSettled?.();
+        if (!this.options.store.getSession(sessionId)) {
+          managed.activeTurn = false;
+          return;
+        }
+        if (managed.aborted) {
+          managed.activeTurn = false;
+          return;
+        }
+        // Automatically drain the next queued user message without dropping back to idle
+        if (managed.queuedMessages.length > 0) {
+          const next = managed.queuedMessages.shift()!;
+          this.emitQueueSnapshot(sessionId, managed);
+          try {
+            await this.executeTurn(managed, next.content, next.images, {
+              emitRunningStatus: false,
+              onSettled: next.resolve,
+              onFailed: next.reject,
+            });
+          } catch (err) {
+            next.reject?.(err);
+            managed.activeTurn = false;
+            if (this.options.store.getSession(sessionId)) {
+              this.options.store.updateSession(sessionId, { status: "failed" });
+              this.emitAndPersist(sessionId, "error", {
+                message: err instanceof Error ? err.message : String(err),
+              });
+              this.emitAndPersist(sessionId, "status", { status: "failed" });
+            }
+          }
+          return;
+        }
+
+        managed.activeTurn = false;
+        const nextStatus = settled.status === "done" ? "idle" : "failed";
+        this.options.store.updateSession(sessionId, { status: nextStatus });
+        this.emitAndPersist(sessionId, "status", {
+          status: nextStatus,
+          settlement: settled.status,
+        });
+      })
+      .catch((err) => {
+        options?.onFailed?.(err);
+        managed.activeTurn = false;
+        if (!this.options.store.getSession(sessionId)) return;
+        if (managed.aborted) return;
+        // Clear pending queue on hard failure so failed turns do not cascade unexpectedly
+        if (managed.queuedMessages.length > 0) {
+          const dropped = managed.queuedMessages.splice(0, managed.queuedMessages.length);
+          for (const d of dropped) d.reject?.(err);
+          this.emitQueueSnapshot(sessionId, managed);
+        }
+        this.options.store.updateSession(sessionId, { status: "failed" });
+        this.emitAndPersist(sessionId, "error", {
+          message: err instanceof Error ? err.message : String(err),
+        });
+        this.emitAndPersist(sessionId, "status", { status: "failed" });
+      });
+
+    return { submissionId: String(submission.id), settlePromise };
+  }
+
+  /**
+   * Submit a user message (with optional multimodal images) to the durable root conversation.
+   * When a turn is already running, enqueues the message and automatically runs it after the
+   * current turn completes (emitting live `queue` updates to Web UI subscribers).
+   */
+  async submitMessage(
+    sessionId: string,
+    content: string,
+    options?: { wait?: boolean; images?: SubmitImageInput[] },
+  ): Promise<{
+    submissionId: string;
+    queued: boolean;
+    queuePosition: number;
+    queue: QueuedMessageRecord[];
+  }> {
+    const managed = await this.ensureSessionHarness(sessionId);
+    const images = options?.images ?? [];
+    const trimmedContent = content.trim();
+    const imageRefs: UserImageRef[] = images.map(({ path: p, name, mimeType, sizeBytes }) => ({
+      path: p,
+      name,
+      mimeType,
+      sizeBytes,
+    }));
+
+    if (managed.activeTurn) {
+      let resolveWaiter: (() => void) | undefined;
+      let rejectWaiter: ((err: unknown) => void) | undefined;
+      const waitPromise = options?.wait
+        ? new Promise<void>((resolve, reject) => {
+            resolveWaiter = resolve;
+            rejectWaiter = reject;
+          })
+        : undefined;
+
+      const item: QueuedTurnItem = {
+        id: `q_${crypto.randomBytes(6).toString("hex")}`,
+        sessionId,
+        content: trimmedContent,
+        images,
+        imageRefs,
+        createdAt: new Date().toISOString(),
+        resolve: resolveWaiter,
+        reject: rejectWaiter,
+      };
+      managed.queuedMessages.push(item);
+      const queuePosition = managed.queuedMessages.length;
+      const queue = this.serializeQueue(managed);
+      this.emitQueueSnapshot(sessionId, managed);
+
+      if (waitPromise) {
+        await waitPromise;
+      }
+
+      return {
+        submissionId: item.id,
+        queued: true,
+        queuePosition,
+        queue: this.serializeQueue(managed),
+      };
+    }
+
+    // Reserve activeTurn synchronously before any await so concurrent callers enqueue safely
+    managed.activeTurn = true;
+    const { submissionId, settlePromise } = await this.executeTurn(managed, trimmedContent, images, {
+      emitRunningStatus: true,
+    });
+
+    if (options?.wait) {
+      await settlePromise;
+    }
+
+    return {
+      submissionId,
+      queued: false,
+      queuePosition: 0,
+      queue: this.serializeQueue(managed),
+    };
+  }
+
+  async abortSession(sessionId: string): Promise<void> {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return;
+    managed.aborted = true;
+    if (managed.queuedMessages.length > 0) {
+      const dropped = managed.queuedMessages.splice(0, managed.queuedMessages.length);
+      for (const item of dropped) {
+        item.resolve?.();
+      }
+      this.emitQueueSnapshot(sessionId, managed);
+    }
+    await managed.rootConversation.abort(BACKGROUND_CONTEXT);
+    managed.activeTurn = false;
+    if (this.options.store.getSession(sessionId)) {
+      this.options.store.updateSession(sessionId, { status: "idle" });
+      this.emitAndPersist(sessionId, "status", { status: "idle", aborted: true });
+    }
+  }
+
+  /**
+   * Manually trigger pi-durable's native conversation compaction to summarize older history
+   * and reclaim context window capacity on demand.
+   */
+  async compactSession(
+    sessionId: string,
+    options?: { instructions?: string },
+  ): Promise<{
+    compacted: boolean;
+    taskId?: string;
+    entryId?: number;
+    reason?: string;
+  }> {
+    const managed = await this.ensureSessionHarness(sessionId);
+    const ctxBefore = await managed.rootConversation.context(BACKGROUND_CONTEXT);
+    if (ctxBefore.messages.length < 2) {
+      return {
+        compacted: false,
+        reason: "圧縮できる会話履歴がまだありません（2メッセージ以上で利用できます）。",
+      };
+    }
+
+    const estBefore = estimateMessagesTokens(ctxBefore.messages);
+    // Keep up to 20k tokens verbatim on large conversations, or scale down proportionally
+    // so manual compaction works even on shorter sessions when the user explicitly requests it.
+    const manualKeepRecent =
+      estBefore < 1200 ? 0 : Math.min(20_000, Math.floor(estBefore * 0.25));
+
+    const cleanInstructions = options?.instructions?.trim() || undefined;
+    await managed.rootConversation.configure(
+      {
+        compaction: {
+          enabled: true,
+          keepRecentTokens: manualKeepRecent,
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    try {
+      const taskId = await managed.rootConversation.compact(
+        cleanInstructions,
+        BACKGROUND_CONTEXT,
+      );
+      const settled = await managed.harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+      const outcome = settled.state.outcome;
+      if (outcome.status !== "completed") {
+        const errMsg =
+          "error" in outcome && outcome.error
+            ? String(outcome.error.message ?? outcome.status)
+            : "reason" in outcome && outcome.reason
+              ? String(outcome.reason)
+              : `Compaction ${outcome.status}`;
+        throw new Error(errMsg);
+      }
+
+      const result = outcome.result;
+      if (!result?.entryId && !result?.submissionId) {
+        return {
+          compacted: false,
+          taskId: String(taskId),
+          reason: "直近の会話が短いため圧縮対象がありませんでした。",
+        };
+      }
+
+      // If the summary was placed via a write submission, wait briefly until the conversation settles
+      if (result.submissionId && !result.entryId) {
+        await managed.rootConversation.waitForIdle(BACKGROUND_CONTEXT);
+      }
+      // Allow committed compaction event handler microtask to finish recording summary + usage
+      await new Promise((r) => setTimeout(r, 40));
+
+      return {
+        compacted: true,
+        taskId: String(taskId),
+        entryId: result.entryId !== undefined ? Number(result.entryId) : undefined,
+      };
+    } finally {
+      // Restore default pi-durable compaction policy for future automatic background/threshold runs
+      await managed.rootConversation
+        .configure({ compaction: null }, BACKGROUND_CONTEXT)
+        .catch(() => {});
+    }
+  }
+
+  async getTranscriptMessages(sessionId: string): Promise<readonly unknown[]> {
+    const managed = await this.ensureSessionHarness(sessionId);
+    const view = await managed.rootConversation.context(BACKGROUND_CONTEXT);
+    return view.messages;
+  }
+
+  async closeSession(
+    sessionId: string,
+    options?: { deleteStorage?: boolean },
+  ): Promise<void> {
+    const managed = this.managed.get(sessionId);
+    if (managed) {
+      managed.detachObserver();
+      try {
+        await managed.rootConversation.abort(BACKGROUND_CONTEXT);
+      } catch {
+        // ignore if already idle
+      }
+      await managed.harness.close(BACKGROUND_CONTEXT);
+      this.managed.delete(sessionId);
+    }
+    if (options?.deleteStorage && !this.options.useInMemoryDurableStorage) {
+      const base = path.join(this.options.dataDir, "durable", `${sessionId}.sqlite`);
+      for (const file of [base, `${base}-wal`, `${base}-shm`]) {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          // ignore if absent
+        }
+      }
+    }
+  }
+
+  async closeAll(): Promise<void> {
+    for (const id of [...this.managed.keys()]) {
+      await this.closeSession(id);
+    }
+  }
+}

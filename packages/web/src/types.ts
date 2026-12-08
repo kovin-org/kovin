@@ -1,0 +1,441 @@
+export interface Actor {
+  id: string;
+  name: string;
+  role: "admin" | "employee" | "partner";
+  classifications: string[];
+}
+
+export interface LinkedIdentityInfo {
+  id: string;
+  provider: string;
+  externalUserId: string;
+  externalUserName?: string;
+  linkedAt: string;
+}
+
+export interface AuthStatus {
+  provider: "dev-persona" | "oidc" | string;
+  providerLabel: string;
+  authenticated: boolean;
+  actor: Actor | null;
+  email: string | null;
+  loginUrl: string | null;
+  linkedIdentities?: LinkedIdentityInfo[];
+}
+
+export interface ClassificationInfo {
+  id: string;
+  label: string;
+  level: number;
+}
+
+export interface ProviderSummary {
+  id: string;
+  name: string;
+  configured: boolean;
+  authSource?: string;
+  authType?: "api_key" | "oauth";
+  supportsOAuth: boolean;
+  supportsApiKey: boolean;
+  models: Array<{ id: string; name: string; contextWindow?: number }>;
+}
+
+export interface SkillMeta {
+  name: string;
+  description: string;
+  kind: string;
+}
+
+export interface McpServerStatus {
+  name: string;
+  enabled: boolean;
+  transport: "http" | "stdio";
+  description?: string;
+  target: string;
+  allowedClassifications: string[];
+  allowSubagents: boolean;
+  status: "connected" | "error" | "disabled" | "idle";
+  error?: string;
+  tools: Array<{
+    name: string;
+    qualifiedName: string;
+    description: string;
+  }>;
+}
+
+export interface GitHubRepoOption {
+  fullName: string;
+  owner: string;
+  name: string;
+  defaultBranch: string;
+  private: boolean;
+  archived: boolean;
+  description?: string;
+  updatedAt?: string;
+}
+
+export interface GitHubReposResponse {
+  repos: GitHubRepoOption[];
+  configured: boolean;
+  error?: string;
+}
+
+export interface SlackChannelOption {
+  id: string;
+  name: string;
+  isPrivate: boolean;
+  isMember: boolean;
+}
+
+export interface SlackChannelsResponse {
+  connected: boolean;
+  channels: SlackChannelOption[];
+  error?: string;
+}
+
+export interface KovinMeta {
+  actor: Actor;
+  actors: Actor[];
+  authProvider: string;
+  sandboxProvider: string;
+  slackConnected?: boolean;
+  writeScope?: "all" | "session-repo" | "classification";
+  classifications: ClassificationInfo[];
+  allowedRepos: string[];
+  protectedBranches: string[];
+  allowedConnectDomains: string[];
+  defaultLlm: {
+    provider: string;
+    modelId: string;
+    subagentProvider: string;
+    subagentModel: string;
+  };
+  providers: ProviderSummary[];
+  skills: {
+    playbooks: SkillMeta[];
+    principles: SkillMeta[];
+  };
+  mcpServers?: McpServerStatus[];
+}
+
+export interface SessionRecord {
+  id: string;
+  title: string;
+  repo?: string;
+  baseBranch: string;
+  workingBranch?: string;
+  visibility: "personal" | "team";
+  classification: string;
+  ownerId: string;
+  ownerName: string;
+  agentName: string;
+  provider: string;
+  modelId: string;
+  sandboxId?: string;
+  sandboxStatus: "creating" | "running" | "paused" | "stopped" | "error";
+  sandboxImage: "base" | "browser";
+  status: "idle" | "running" | "paused" | "failed" | "closed";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionEventRecord {
+  id: string;
+  sessionId: string;
+  seq: number;
+  kind:
+    | "user"
+    | "assistant"
+    | "assistant_delta"
+    | "tool_start"
+    | "tool_end"
+    | "subagent_start"
+    | "subagent_end"
+    | "artifact"
+    | "pr"
+    | "preview"
+    | "status"
+    | "usage"
+    | "queue"
+    | "compaction"
+    | "compaction_status"
+    | "policy_audit"
+    | "error";
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface QueuedMessageRecord {
+  id: string;
+  sessionId: string;
+  content: string;
+  images: UserImageRef[];
+  createdAt: string;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  repo: string;
+  status: string;
+  visibility: "personal" | "team";
+  classification: string;
+  ownerName: string;
+  updatedAt: string;
+  matchType: "title" | "event";
+  eventSeq?: number;
+  eventKind?: string;
+  eventCreatedAt?: string;
+  snippet: string;
+}
+
+export interface ScheduledJobRunRecord {
+  id: string;
+  jobId: string;
+  sessionId?: string;
+  trigger: "schedule" | "manual";
+  status: "started" | "failed";
+  error?: string;
+  createdAt: string;
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  name: string;
+  cronExpr: string;
+  timezone: string;
+  enabled: boolean;
+  repo?: string;
+  baseBranch: string;
+  visibility: "personal" | "team";
+  classification: string;
+  provider?: string;
+  modelId?: string;
+  slackChannelId?: string;
+  slackChannelName?: string;
+  prompt: string;
+  ownerId: string;
+  ownerName: string;
+  ownerRole: "admin" | "employee" | "partner";
+  ownerClassifications: string[];
+  lastRunAt?: string;
+  lastSessionId?: string;
+  lastStatus?: "success" | "failed";
+  lastError?: string;
+  nextRunAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  recentRuns?: ScheduledJobRunRecord[];
+}
+
+export interface SubagentRecord {
+  id: string;
+  sessionId: string;
+  role: string;
+  prompt: string;
+  conversationId: string;
+  status: "running" | "completed" | "failed";
+  summary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ArtifactRecord {
+  id: string;
+  sessionId: string;
+  path: string;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentPreview?: string;
+  createdAt: string;
+}
+
+export interface PullRequestRecord {
+  id: string;
+  sessionId: string;
+  repo: string;
+  prNumber: number;
+  url: string;
+  title: string;
+  headBranch: string;
+  baseBranch: string;
+  state: "open" | "merged" | "closed";
+  createdAt: string;
+}
+
+export interface PreviewRecord {
+  id: string;
+  sessionId: string;
+  port: number;
+  url: string;
+  label: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  sessionId?: string;
+  actorId?: string;
+  action: string;
+  target: string;
+  allowed: boolean;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface UserImageAttachmentInput {
+  name?: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface UserImageRef {
+  path: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export type DiffScope = "branch" | "working";
+
+export interface GitChangedFile {
+  path: string;
+  workspacePath: string;
+  status: "M" | "A" | "D" | "R" | "?";
+  additions: number;
+  deletions: number;
+  isBinary?: boolean;
+  untracked?: boolean;
+}
+
+export interface WorkspaceRepoChanges {
+  repoPath: string;
+  branch: string;
+  baseRef: string;
+  aheadCount: number;
+  scope: DiffScope;
+  files: GitChangedFile[];
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface WorkspaceChangesResponse {
+  sandboxStatus: SessionRecord["sandboxStatus"];
+  loaded: boolean;
+  repos: WorkspaceRepoChanges[];
+}
+
+export interface WorkspaceFileDiffResponse {
+  repoPath: string;
+  path: string;
+  workspacePath: string;
+  scope: DiffScope;
+  baseRef: string;
+  status: GitChangedFile["status"];
+  diff: string;
+  isBinary: boolean;
+  truncated: boolean;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  kind: "file" | "directory";
+  size?: number;
+}
+
+export interface WorkspaceFilesResponse {
+  sandboxStatus: SessionRecord["sandboxStatus"];
+  loaded: boolean;
+  dir: string;
+  entries: WorkspaceFileEntry[];
+}
+
+export interface WorkspaceFileContentResponse {
+  path: string;
+  content: string;
+  lineCount: number;
+  isBinary: boolean;
+  truncated: boolean;
+}
+
+export interface UsageTotals {
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costInput: number;
+  costOutput: number;
+  costCacheRead: number;
+  costCacheWrite: number;
+  costTotal: number;
+}
+
+export interface ModelUsageBreakdown {
+  provider: string;
+  modelId: string;
+  turns: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+export interface SessionUsageCompact {
+  turns: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+export interface SessionContextUsage {
+  usedTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  contextWindow?: number;
+  percentUsed?: number;
+  compacted?: boolean;
+  provider: string;
+  modelId: string;
+}
+
+export interface SessionUsageSummary extends UsageTotals {
+  main: UsageTotals;
+  subagents: UsageTotals;
+  byModel: ModelUsageBreakdown[];
+  context?: SessionContextUsage;
+}
+
+export interface UsageAnalyticsResponse {
+  days: number;
+  overall: UsageTotals;
+  today: UsageTotals;
+  daily: Array<{ date: string; turns: number; totalTokens: number; costTotal: number }>;
+  byModel: ModelUsageBreakdown[];
+  topSessions: Array<{
+    sessionId: string;
+    title: string;
+    ownerName: string;
+    classification: string;
+    status: SessionRecord["status"];
+    turns: number;
+    totalTokens: number;
+    costTotal: number;
+    updatedAt: string;
+  }>;
+}
+
+export interface SessionDetail {
+  session: SessionRecord;
+  events: SessionEventRecord[];
+  subagents: SubagentRecord[];
+  artifacts: ArtifactRecord[];
+  pullRequests: PullRequestRecord[];
+  previews: PreviewRecord[];
+  auditLogs: AuditLogRecord[];
+  usage?: SessionUsageSummary;
+  queuedMessages?: QueuedMessageRecord[];
+}

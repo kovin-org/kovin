@@ -1,0 +1,1953 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { hashProxyToken, redactProxyTokens } from "./policy.js";
+import type {
+  ArtifactRecord,
+  AuditLogRecord,
+  DailyUsagePoint,
+  ExternalIdentityLinkRecord,
+  ModelUsageBreakdown,
+  PreviewRecord,
+  PullRequestRecord,
+  SandboxStatus,
+  ScheduledJobRecord,
+  ScheduledJobRunRecord,
+  SessionEventKind,
+  SessionEventRecord,
+  SessionContextUsage,
+  SessionHistorySummary,
+  SessionRecord,
+  SessionSearchHit,
+  SessionStatus,
+  SessionTranscriptEntry,
+  SessionTranscriptResult,
+  SessionUsageCompact,
+  SessionUsageSummary,
+  SubagentRecord,
+  TopSessionUsage,
+  UsageAnalytics,
+  UsageRecordInput,
+  UsageTotals,
+} from "./types.js";
+
+export class KovinStore {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        base_branch TEXT NOT NULL,
+        working_branch TEXT,
+        visibility TEXT NOT NULL,
+        classification TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        sandbox_id TEXT,
+        sandbox_status TEXT NOT NULL,
+        sandbox_image TEXT NOT NULL,
+        status TEXT NOT NULL,
+        proxy_token_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS session_events (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_events_session_seq
+        ON session_events(session_id, seq);
+
+      CREATE TABLE IF NOT EXISTS subagents (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        title TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        content_preview TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS pull_requests (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        head_branch TEXT NOT NULL,
+        base_branch TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS previews (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        label TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        actor_id TEXT,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        allowed INTEGER NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_session
+        ON audit_logs(session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS trigger_bindings (
+        adapter TEXT NOT NULL,
+        external_key TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        metadata TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (adapter, external_key),
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_trigger_bindings_session
+        ON trigger_bindings(adapter, session_id);
+
+      CREATE TABLE IF NOT EXISTS identity_links (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        external_user_id TEXT NOT NULL,
+        external_user_name TEXT,
+        actor_id TEXT NOT NULL,
+        actor_name TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        classifications TEXT NOT NULL,
+        email TEXT,
+        linked_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(provider, external_user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_identity_links_actor
+        ON identity_links(actor_id, provider);
+
+      CREATE TABLE IF NOT EXISTS usage_records (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        entry_id INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        subagent_role TEXT,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_input REAL NOT NULL DEFAULT 0,
+        cost_output REAL NOT NULL DEFAULT 0,
+        cost_cache_read REAL NOT NULL DEFAULT 0,
+        cost_cache_write REAL NOT NULL DEFAULT 0,
+        cost_total REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        UNIQUE(session_id, conversation_id, entry_id),
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_records_session
+        ON usage_records(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_usage_records_created
+        ON usage_records(created_at);
+
+      CREATE TABLE IF NOT EXISTS scheduled_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cron_expr TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        repo TEXT NOT NULL DEFAULT '',
+        base_branch TEXT NOT NULL DEFAULT 'main',
+        visibility TEXT NOT NULL DEFAULT 'team',
+        classification TEXT NOT NULL,
+        provider TEXT,
+        model_id TEXT,
+        slack_channel_id TEXT,
+        slack_channel_name TEXT,
+        prompt TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        owner_role TEXT NOT NULL,
+        owner_classifications TEXT NOT NULL,
+        last_run_at TEXT,
+        last_session_id TEXT,
+        last_status TEXT,
+        last_error TEXT,
+        next_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS scheduled_job_runs (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        session_id TEXT,
+        trigger TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES scheduled_jobs(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job
+        ON scheduled_job_runs(job_id, created_at);
+    `);
+
+    // Safe additive schema migrations & plaintext scrubbing for existing databases
+    const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{
+      name?: string;
+    }>;
+    const hasHashCol = sessionCols.some((col) => col.name === "proxy_token_hash");
+    if (!hasHashCol) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN proxy_token_hash TEXT;");
+    }
+    const hasLegacyPlainCol = sessionCols.some((col) => col.name === "proxy_token");
+    if (hasLegacyPlainCol) {
+      const legacyRows = this.db
+        .prepare("SELECT id, proxy_token, proxy_token_hash FROM sessions WHERE proxy_token IS NOT NULL AND proxy_token != ''")
+        .all() as Array<{ id: string; proxy_token: string; proxy_token_hash?: string | null }>;
+      const updateStmt = this.db.prepare(
+        "UPDATE sessions SET proxy_token_hash = COALESCE(proxy_token_hash, ?), proxy_token = NULL WHERE id = ?",
+      );
+      for (const row of legacyRows) {
+        updateStmt.run(hashProxyToken(row.proxy_token), row.id);
+      }
+      // Ensure zero plaintext proxy_token values remain anywhere in the table
+      this.db.exec("UPDATE sessions SET proxy_token = NULL WHERE proxy_token IS NOT NULL;");
+    }
+
+    const jobCols = this.db.prepare("PRAGMA table_info(scheduled_jobs)").all() as Array<{
+      name?: string;
+    }>;
+    if (!jobCols.some((col) => col.name === "slack_channel_id")) {
+      this.db.exec("ALTER TABLE scheduled_jobs ADD COLUMN slack_channel_id TEXT;");
+    }
+    if (!jobCols.some((col) => col.name === "slack_channel_name")) {
+      this.db.exec("ALTER TABLE scheduled_jobs ADD COLUMN slack_channel_name TEXT;");
+    }
+  }
+
+  private mapSession(row: Record<string, unknown>): SessionRecord {
+    const rawRepo = row.repo ? String(row.repo).trim() : "";
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      repo: rawRepo || undefined,
+      baseBranch: String(row.base_branch),
+      workingBranch: row.working_branch ? String(row.working_branch) : undefined,
+      visibility: row.visibility as SessionRecord["visibility"],
+      classification: String(row.classification),
+      ownerId: String(row.owner_id),
+      ownerName: String(row.owner_name),
+      agentName: String(row.agent_name),
+      provider: String(row.provider),
+      modelId: String(row.model_id),
+      sandboxId: row.sandbox_id ? String(row.sandbox_id) : undefined,
+      sandboxStatus: row.sandbox_status as SandboxStatus,
+      sandboxImage: row.sandbox_image as "base" | "browser",
+      status: row.status as SessionStatus,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  createSession(
+    input: Omit<SessionRecord, "id" | "createdAt" | "updatedAt"> & { id?: string },
+  ): SessionRecord {
+    const now = new Date().toISOString();
+    const id = input.id ?? `ses_${crypto.randomBytes(6).toString("hex")}`;
+    const stmt = this.db.prepare(`
+      INSERT INTO sessions (
+        id, title, repo, base_branch, working_branch, visibility, classification,
+        owner_id, owner_name, agent_name, provider, model_id, sandbox_id,
+        sandbox_status, sandbox_image, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      id,
+      input.title,
+      input.repo ?? "",
+      input.baseBranch,
+      input.workingBranch ?? null,
+      input.visibility,
+      input.classification,
+      input.ownerId,
+      input.ownerName,
+      input.agentName,
+      input.provider,
+      input.modelId,
+      input.sandboxId ?? null,
+      input.sandboxStatus,
+      input.sandboxImage,
+      input.status,
+      now,
+      now,
+    );
+    return this.getSession(id)!;
+  }
+
+  getSession(id: string): SessionRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSession(row) : undefined;
+  }
+
+  listSessions(): SessionRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  deleteSession(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getSessionProxyTokenHash(id: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT proxy_token_hash FROM sessions WHERE id = ?")
+      .get(id) as { proxy_token_hash?: string | null } | undefined;
+    const hash = row?.proxy_token_hash?.trim();
+    return hash || undefined;
+  }
+
+  setSessionProxyTokenHash(id: string, tokenHash: string): void {
+    this.db.prepare("UPDATE sessions SET proxy_token_hash = ? WHERE id = ?").run(tokenHash, id);
+  }
+
+  updateSession(
+    id: string,
+    patch: Partial<
+      Pick<
+        SessionRecord,
+        "title" | "workingBranch" | "sandboxId" | "sandboxStatus" | "status" | "provider" | "modelId"
+      >
+    >,
+  ): SessionRecord | undefined {
+    const current = this.getSession(id);
+    if (!current) return undefined;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE sessions SET
+          title = ?,
+          working_branch = ?,
+          sandbox_id = ?,
+          sandbox_status = ?,
+          status = ?,
+          provider = ?,
+          model_id = ?,
+          updated_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.title ?? current.title,
+        patch.workingBranch ?? current.workingBranch ?? null,
+        patch.sandboxId ?? current.sandboxId ?? null,
+        patch.sandboxStatus ?? current.sandboxStatus,
+        patch.status ?? current.status,
+        patch.provider ?? current.provider,
+        patch.modelId ?? current.modelId,
+        now,
+        id,
+      );
+    return this.getSession(id);
+  }
+
+  appendEvent(
+    sessionId: string,
+    kind: SessionEventKind,
+    payload: Record<string, unknown>,
+  ): SessionEventRecord {
+    const seqRow = this.db
+      .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_events WHERE session_id = ?")
+      .get(sessionId) as { max_seq: number };
+    const seq = Number(seqRow.max_seq) + 1;
+    const id = `evt_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+
+    this.db
+      .prepare(
+        "INSERT INTO session_events (id, session_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(id, sessionId, seq, kind, JSON.stringify(payload), createdAt);
+
+    this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(createdAt, sessionId);
+
+    return { id, sessionId, seq, kind, payload, createdAt };
+  }
+
+  listEvents(sessionId: string, afterSeq = 0): SessionEventRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+      )
+      .all(sessionId, afterSeq) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      seq: Number(row.seq),
+      kind: row.kind as SessionEventKind,
+      payload: JSON.parse(String(row.payload)) as Record<string, unknown>,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  createSubagent(input: Omit<SubagentRecord, "id" | "createdAt" | "updatedAt">): SubagentRecord {
+    const id = `sub_${crypto.randomBytes(5).toString("hex")}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO subagents (id, session_id, role, prompt, conversation_id, status, summary, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.role,
+        input.prompt,
+        input.conversationId,
+        input.status,
+        input.summary ?? null,
+        now,
+        now,
+      );
+    return { id, ...input, createdAt: now, updatedAt: now };
+  }
+
+  updateSubagent(
+    id: string,
+    patch: Partial<Pick<SubagentRecord, "status" | "summary">>,
+  ): SubagentRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM subagents WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return undefined;
+    const now = new Date().toISOString();
+    const status = patch.status ?? (row.status as SubagentRecord["status"]);
+    const summary = patch.summary ?? (row.summary ? String(row.summary) : undefined);
+    this.db
+      .prepare("UPDATE subagents SET status = ?, summary = ?, updated_at = ? WHERE id = ?")
+      .run(status, summary ?? null, now, id);
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      role: String(row.role),
+      prompt: String(row.prompt),
+      conversationId: String(row.conversation_id),
+      status,
+      summary,
+      createdAt: String(row.created_at),
+      updatedAt: now,
+    };
+  }
+
+  listSubagents(sessionId: string): SubagentRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM subagents WHERE session_id = ? ORDER BY created_at ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      role: String(row.role),
+      prompt: String(row.prompt),
+      conversationId: String(row.conversation_id),
+      status: row.status as SubagentRecord["status"],
+      summary: row.summary ? String(row.summary) : undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  upsertArtifact(input: Omit<ArtifactRecord, "id" | "createdAt">): ArtifactRecord {
+    const existing = this.db
+      .prepare("SELECT id FROM artifacts WHERE session_id = ? AND path = ?")
+      .get(input.sessionId, input.path) as { id: string } | undefined;
+    const id = existing?.id ?? `art_${crypto.randomBytes(5).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE artifacts SET title = ?, mime_type = ?, size_bytes = ?, content_preview = ?, created_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.title,
+          input.mimeType,
+          input.sizeBytes,
+          input.contentPreview ?? null,
+          createdAt,
+          id,
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO artifacts (id, session_id, path, title, mime_type, size_bytes, content_preview, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.sessionId,
+          input.path,
+          input.title,
+          input.mimeType,
+          input.sizeBytes,
+          input.contentPreview ?? null,
+          createdAt,
+        );
+    }
+    return { id, ...input, createdAt };
+  }
+
+  listArtifacts(sessionId: string): ArtifactRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM artifacts WHERE session_id = ? ORDER BY created_at DESC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      path: String(row.path),
+      title: String(row.title),
+      mimeType: String(row.mime_type),
+      sizeBytes: Number(row.size_bytes),
+      contentPreview: row.content_preview ? String(row.content_preview) : undefined,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  recordPullRequest(input: Omit<PullRequestRecord, "id" | "createdAt">): PullRequestRecord {
+    const id = `pr_${crypto.randomBytes(5).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pull_requests (id, session_id, repo, pr_number, url, title, head_branch, base_branch, state, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.repo,
+        input.prNumber,
+        input.url,
+        input.title,
+        input.headBranch,
+        input.baseBranch,
+        input.state,
+        createdAt,
+      );
+    return { id, ...input, createdAt };
+  }
+
+  listPullRequests(sessionId: string): PullRequestRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM pull_requests WHERE session_id = ? ORDER BY created_at DESC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      repo: String(row.repo),
+      prNumber: Number(row.pr_number),
+      url: String(row.url),
+      title: String(row.title),
+      headBranch: String(row.head_branch),
+      baseBranch: String(row.base_branch),
+      state: row.state as PullRequestRecord["state"],
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  upsertPreview(input: Omit<PreviewRecord, "id" | "createdAt">): PreviewRecord {
+    const existing = this.db
+      .prepare("SELECT id FROM previews WHERE session_id = ? AND port = ?")
+      .get(input.sessionId, input.port) as { id: string } | undefined;
+    const id = existing?.id ?? `prv_${crypto.randomBytes(5).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    if (existing) {
+      this.db
+        .prepare("UPDATE previews SET url = ?, label = ?, active = ?, created_at = ? WHERE id = ?")
+        .run(input.url, input.label, input.active ? 1 : 0, createdAt, id);
+    } else {
+      this.db
+        .prepare(
+          "INSERT INTO previews (id, session_id, port, url, label, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(id, input.sessionId, input.port, input.url, input.label, input.active ? 1 : 0, createdAt);
+    }
+    return { id, ...input, createdAt };
+  }
+
+  listPreviews(sessionId: string): PreviewRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM previews WHERE session_id = ? ORDER BY created_at DESC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      port: Number(row.port),
+      url: String(row.url),
+      label: String(row.label),
+      active: Boolean(row.active),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  recordAuditLog(input: Omit<AuditLogRecord, "id" | "createdAt">): AuditLogRecord {
+    const id = `aud_${crypto.randomBytes(5).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (id, session_id, actor_id, action, target, allowed, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.sessionId ?? null,
+        input.actorId ?? null,
+        input.action,
+        input.target,
+        input.allowed ? 1 : 0,
+        input.reason ?? null,
+        createdAt,
+      );
+    return { id, ...input, createdAt };
+  }
+
+  listAuditLogs(sessionId?: string, limit = 100): AuditLogRecord[] {
+    const rows = sessionId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM audit_logs WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+          )
+          .all(sessionId, limit) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?")
+          .all(limit) as Record<string, unknown>[]);
+
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: row.session_id ? String(row.session_id) : undefined,
+      actorId: row.actor_id ? String(row.actor_id) : undefined,
+      action: String(row.action),
+      target: String(row.target),
+      allowed: Boolean(row.allowed),
+      reason: row.reason ? String(row.reason) : undefined,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  upsertTriggerBinding(input: {
+    adapter: string;
+    externalKey: string;
+    sessionId: string;
+    metadata?: Record<string, unknown>;
+  }): void {
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO trigger_bindings (adapter, external_key, session_id, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(adapter, external_key) DO UPDATE SET
+           session_id = excluded.session_id,
+           metadata = excluded.metadata`,
+      )
+      .run(
+        input.adapter,
+        input.externalKey,
+        input.sessionId,
+        JSON.stringify(input.metadata ?? {}),
+        createdAt,
+      );
+  }
+
+  getTriggerBindingByKey(
+    adapter: string,
+    externalKey: string,
+  ): { adapter: string; externalKey: string; sessionId: string; metadata: Record<string, unknown>; createdAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM trigger_bindings WHERE adapter = ? AND external_key = ?")
+      .get(adapter, externalKey) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      adapter: String(row.adapter),
+      externalKey: String(row.external_key),
+      sessionId: String(row.session_id),
+      metadata: JSON.parse(String(row.metadata)) as Record<string, unknown>,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  getTriggerBindingBySession(
+    adapter: string,
+    sessionId: string,
+  ): { adapter: string; externalKey: string; sessionId: string; metadata: Record<string, unknown>; createdAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM trigger_bindings WHERE adapter = ? AND session_id = ? LIMIT 1")
+      .get(adapter, sessionId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      adapter: String(row.adapter),
+      externalKey: String(row.external_key),
+      sessionId: String(row.session_id),
+      metadata: JSON.parse(String(row.metadata)) as Record<string, unknown>,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  deleteTriggerBinding(adapter: string, externalKey: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM trigger_bindings WHERE adapter = ? AND external_key = ?")
+      .run(adapter, externalKey);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapIdentityLink(row: Record<string, unknown>): ExternalIdentityLinkRecord {
+    return {
+      id: String(row.id),
+      provider: String(row.provider),
+      externalUserId: String(row.external_user_id),
+      externalUserName: row.external_user_name ? String(row.external_user_name) : undefined,
+      actorId: String(row.actor_id),
+      actorName: String(row.actor_name),
+      actorRole: String(row.actor_role) as ExternalIdentityLinkRecord["actorRole"],
+      classifications: JSON.parse(String(row.classifications)) as string[],
+      email: row.email ? String(row.email) : undefined,
+      linkedAt: String(row.linked_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertIdentityLink(input: {
+    provider: string;
+    externalUserId: string;
+    externalUserName?: string;
+    actorId: string;
+    actorName: string;
+    actorRole: ExternalIdentityLinkRecord["actorRole"];
+    classifications: string[];
+    email?: string;
+  }): ExternalIdentityLinkRecord {
+    const existing = this.getIdentityLink(input.provider, input.externalUserId);
+    const now = new Date().toISOString();
+    const id = existing?.id ?? `lnk_${crypto.randomBytes(5).toString("hex")}`;
+    const linkedAt = existing?.linkedAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO identity_links (
+           id, provider, external_user_id, external_user_name,
+           actor_id, actor_name, actor_role, classifications, email,
+           linked_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(provider, external_user_id) DO UPDATE SET
+           external_user_name = excluded.external_user_name,
+           actor_id = excluded.actor_id,
+           actor_name = excluded.actor_name,
+           actor_role = excluded.actor_role,
+           classifications = excluded.classifications,
+           email = excluded.email,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        id,
+        input.provider,
+        input.externalUserId,
+        input.externalUserName ?? null,
+        input.actorId,
+        input.actorName,
+        input.actorRole,
+        JSON.stringify(input.classifications),
+        input.email ?? null,
+        linkedAt,
+        now,
+      );
+    return {
+      id,
+      provider: input.provider,
+      externalUserId: input.externalUserId,
+      externalUserName: input.externalUserName,
+      actorId: input.actorId,
+      actorName: input.actorName,
+      actorRole: input.actorRole,
+      classifications: [...input.classifications],
+      email: input.email,
+      linkedAt,
+      updatedAt: now,
+    };
+  }
+
+  getIdentityLink(provider: string, externalUserId: string): ExternalIdentityLinkRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM identity_links WHERE provider = ? AND external_user_id = ?")
+      .get(provider, externalUserId) as Record<string, unknown> | undefined;
+    return row ? this.mapIdentityLink(row) : undefined;
+  }
+
+  listIdentityLinksByActor(actorId: string): ExternalIdentityLinkRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM identity_links WHERE actor_id = ? ORDER BY updated_at DESC")
+      .all(actorId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapIdentityLink(r));
+  }
+
+  private emptyUsageTotals(): UsageTotals {
+    return {
+      turns: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+      costInput: 0,
+      costOutput: 0,
+      costCacheRead: 0,
+      costCacheWrite: 0,
+      costTotal: 0,
+    };
+  }
+
+  private mapUsageTotalsRow(row?: Record<string, unknown>): UsageTotals {
+    if (!row) return this.emptyUsageTotals();
+    return {
+      turns: Number(row.turns ?? 0),
+      inputTokens: Number(row.input_tokens ?? 0),
+      outputTokens: Number(row.output_tokens ?? 0),
+      cacheReadTokens: Number(row.cache_read_tokens ?? 0),
+      cacheWriteTokens: Number(row.cache_write_tokens ?? 0),
+      reasoningTokens: Number(row.reasoning_tokens ?? 0),
+      totalTokens: Number(row.total_tokens ?? 0),
+      costInput: Number(row.cost_input ?? 0),
+      costOutput: Number(row.cost_output ?? 0),
+      costCacheRead: Number(row.cost_cache_read ?? 0),
+      costCacheWrite: Number(row.cost_cache_write ?? 0),
+      costTotal: Number(row.cost_total ?? 0),
+    };
+  }
+
+  recordUsage(input: UsageRecordInput): boolean {
+    const id = `usg_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO usage_records (
+           id, session_id, actor_id, conversation_id, entry_id, source, subagent_role,
+           provider, model_id,
+           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
+           cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total,
+           created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.actorId,
+        input.conversationId,
+        input.entryId,
+        input.source,
+        input.subagentRole ?? null,
+        input.provider,
+        input.modelId,
+        Math.max(0, Math.round(input.inputTokens || 0)),
+        Math.max(0, Math.round(input.outputTokens || 0)),
+        Math.max(0, Math.round(input.cacheReadTokens || 0)),
+        Math.max(0, Math.round(input.cacheWriteTokens || 0)),
+        Math.max(0, Math.round(input.reasoningTokens || 0)),
+        Math.max(0, Math.round(input.totalTokens || 0)),
+        Number(input.costInput || 0),
+        Number(input.costOutput || 0),
+        Number(input.costCacheRead || 0),
+        Number(input.costCacheWrite || 0),
+        Number(input.costTotal || 0),
+        createdAt,
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  countSessionUsageRecords(sessionId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM usage_records WHERE session_id = ?")
+      .get(sessionId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  getSessionUsageSummary(
+    sessionId: string,
+    options?: { contextWindow?: number; defaultProvider?: string; defaultModelId?: string },
+  ): SessionUsageSummary {
+    const sumCols = `
+      COUNT(*) AS turns,
+      COALESCE(SUM(input_tokens), 0) AS input_tokens,
+      COALESCE(SUM(output_tokens), 0) AS output_tokens,
+      COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+      COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+      COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+      COALESCE(SUM(total_tokens), 0) AS total_tokens,
+      COALESCE(SUM(cost_input), 0) AS cost_input,
+      COALESCE(SUM(cost_output), 0) AS cost_output,
+      COALESCE(SUM(cost_cache_read), 0) AS cost_cache_read,
+      COALESCE(SUM(cost_cache_write), 0) AS cost_cache_write,
+      COALESCE(SUM(cost_total), 0) AS cost_total
+    `;
+    const totalRow = this.db
+      .prepare(`SELECT ${sumCols} FROM usage_records WHERE session_id = ?`)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    const mainRow = this.db
+      .prepare(`SELECT ${sumCols} FROM usage_records WHERE session_id = ? AND source = 'main'`)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    const subRow = this.db
+      .prepare(`SELECT ${sumCols} FROM usage_records WHERE session_id = ? AND source = 'subagent'`)
+      .get(sessionId) as Record<string, unknown> | undefined;
+
+    const modelRows = this.db
+      .prepare(
+        `SELECT provider, model_id,
+                COUNT(*) AS turns,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_total), 0) AS cost_total
+         FROM usage_records
+         WHERE session_id = ?
+         GROUP BY provider, model_id
+         ORDER BY cost_total DESC, total_tokens DESC`,
+      )
+      .all(sessionId) as Record<string, unknown>[];
+
+    const byModel: ModelUsageBreakdown[] = modelRows.map((r) => ({
+      provider: String(r.provider),
+      modelId: String(r.model_id),
+      turns: Number(r.turns ?? 0),
+      totalTokens: Number(r.total_tokens ?? 0),
+      costTotal: Number(r.cost_total ?? 0),
+    }));
+
+    const latestMainRow = this.db
+      .prepare(
+        `SELECT provider, model_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, created_at
+         FROM usage_records
+         WHERE session_id = ? AND source = 'main'
+         ORDER BY created_at DESC, entry_id DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as Record<string, unknown> | undefined;
+
+    const latestCompactionRow = this.db
+      .prepare(
+        `SELECT payload, created_at
+         FROM session_events
+         WHERE session_id = ? AND kind = 'compaction'
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as { payload?: string; created_at?: string } | undefined;
+
+    const contextWindow =
+      typeof options?.contextWindow === "number" && options.contextWindow > 0
+        ? Math.round(options.contextWindow)
+        : undefined;
+
+    let compactionAfterTokens: number | undefined;
+    const compactionCreatedAt = latestCompactionRow?.created_at;
+    if (latestCompactionRow?.payload) {
+      try {
+        const parsed = JSON.parse(latestCompactionRow.payload) as {
+          afterTokens?: unknown;
+        };
+        if (typeof parsed.afterTokens === "number" && Number.isFinite(parsed.afterTokens)) {
+          compactionAfterTokens = Math.max(0, Math.round(parsed.afterTokens));
+        }
+      } catch {
+        // ignore malformed payload
+      }
+    }
+
+    const latestMainCreatedAt = latestMainRow?.created_at
+      ? String(latestMainRow.created_at)
+      : undefined;
+    const compactionIsNewest =
+      compactionAfterTokens !== undefined &&
+      Boolean(compactionCreatedAt) &&
+      (!latestMainCreatedAt || compactionCreatedAt! > latestMainCreatedAt);
+
+    let context: SessionContextUsage | undefined;
+    if (compactionIsNewest) {
+      const usedTokens = compactionAfterTokens!;
+      context = {
+        usedTokens,
+        inputTokens: usedTokens,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        contextWindow,
+        percentUsed:
+          contextWindow && contextWindow > 0
+            ? Math.round((usedTokens / contextWindow) * 1000) / 10
+            : undefined,
+        compacted: true,
+        provider: latestMainRow
+          ? String(latestMainRow.provider)
+          : options?.defaultProvider ?? "",
+        modelId: latestMainRow
+          ? String(latestMainRow.model_id)
+          : options?.defaultModelId ?? "",
+      };
+    } else if (latestMainRow) {
+      const inputTokens = Number(latestMainRow.input_tokens ?? 0);
+      const outputTokens = Number(latestMainRow.output_tokens ?? 0);
+      const cacheReadTokens = Number(latestMainRow.cache_read_tokens ?? 0);
+      const cacheWriteTokens = Number(latestMainRow.cache_write_tokens ?? 0);
+      const summed = inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens;
+      const recordedTotal = Number(latestMainRow.total_tokens ?? 0);
+      const usedTokens = summed > 0 ? summed : recordedTotal;
+      context = {
+        usedTokens,
+        inputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        outputTokens,
+        contextWindow,
+        percentUsed:
+          contextWindow && contextWindow > 0
+            ? Math.round((usedTokens / contextWindow) * 1000) / 10
+            : undefined,
+        provider: String(latestMainRow.provider),
+        modelId: String(latestMainRow.model_id),
+      };
+    } else if (contextWindow && options?.defaultProvider && options?.defaultModelId) {
+      context = {
+        usedTokens: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        contextWindow,
+        percentUsed: 0,
+        provider: options.defaultProvider,
+        modelId: options.defaultModelId,
+      };
+    }
+
+    return {
+      ...this.mapUsageTotalsRow(totalRow),
+      main: this.mapUsageTotalsRow(mainRow),
+      subagents: this.mapUsageTotalsRow(subRow),
+      byModel,
+      ...(context ? { context } : {}),
+    };
+  }
+
+  getUsageBySessionIds(sessionIds: string[]): Record<string, SessionUsageCompact> {
+    if (sessionIds.length === 0) return {};
+    const placeholders = sessionIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT session_id,
+                COUNT(*) AS turns,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_total), 0) AS cost_total
+         FROM usage_records
+         WHERE session_id IN (${placeholders})
+         GROUP BY session_id`,
+      )
+      .all(...sessionIds) as Record<string, unknown>[];
+
+    const result: Record<string, SessionUsageCompact> = {};
+    for (const r of rows) {
+      result[String(r.session_id)] = {
+        turns: Number(r.turns ?? 0),
+        totalTokens: Number(r.total_tokens ?? 0),
+        costTotal: Number(r.cost_total ?? 0),
+      };
+    }
+    return result;
+  }
+
+  getUsageAnalytics(visibleSessionIds: string[], days = 14): UsageAnalytics {
+    const safeDays = Math.max(1, Math.min(90, Math.floor(days)));
+    const todayKey = new Date().toISOString().slice(0, 10);
+
+    // Pre-seed continuous date buckets so charts never skip zero-usage days
+    const dailyMap = new Map<string, DailyUsagePoint>();
+    const now = new Date();
+    for (let i = safeDays - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+      const key = d.toISOString().slice(0, 10);
+      dailyMap.set(key, { date: key, turns: 0, totalTokens: 0, costTotal: 0 });
+    }
+
+    if (visibleSessionIds.length === 0) {
+      return {
+        days: safeDays,
+        overall: this.emptyUsageTotals(),
+        today: this.emptyUsageTotals(),
+        daily: [...dailyMap.values()],
+        byModel: [],
+        topSessions: [],
+      };
+    }
+
+    const placeholders = visibleSessionIds.map(() => "?").join(", ");
+    const sumCols = `
+      COUNT(*) AS turns,
+      COALESCE(SUM(input_tokens), 0) AS input_tokens,
+      COALESCE(SUM(output_tokens), 0) AS output_tokens,
+      COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+      COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+      COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+      COALESCE(SUM(total_tokens), 0) AS total_tokens,
+      COALESCE(SUM(cost_input), 0) AS cost_input,
+      COALESCE(SUM(cost_output), 0) AS cost_output,
+      COALESCE(SUM(cost_cache_read), 0) AS cost_cache_read,
+      COALESCE(SUM(cost_cache_write), 0) AS cost_cache_write,
+      COALESCE(SUM(cost_total), 0) AS cost_total
+    `;
+
+    const overallRow = this.db
+      .prepare(`SELECT ${sumCols} FROM usage_records WHERE session_id IN (${placeholders})`)
+      .get(...visibleSessionIds) as Record<string, unknown> | undefined;
+
+    const todayRow = this.db
+      .prepare(
+        `SELECT ${sumCols} FROM usage_records
+         WHERE session_id IN (${placeholders}) AND substr(created_at, 1, 10) = ?`,
+      )
+      .get(...visibleSessionIds, todayKey) as Record<string, unknown> | undefined;
+
+    const firstDate = [...dailyMap.keys()][0] ?? todayKey;
+    const dailyRows = this.db
+      .prepare(
+        `SELECT substr(created_at, 1, 10) AS day,
+                COUNT(*) AS turns,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_total), 0) AS cost_total
+         FROM usage_records
+         WHERE session_id IN (${placeholders}) AND substr(created_at, 1, 10) >= ?
+         GROUP BY day
+         ORDER BY day ASC`,
+      )
+      .all(...visibleSessionIds, firstDate) as Record<string, unknown>[];
+
+    for (const r of dailyRows) {
+      const key = String(r.day);
+      const bucket = dailyMap.get(key);
+      if (bucket) {
+        bucket.turns = Number(r.turns ?? 0);
+        bucket.totalTokens = Number(r.total_tokens ?? 0);
+        bucket.costTotal = Number(r.cost_total ?? 0);
+      }
+    }
+
+    const modelRows = this.db
+      .prepare(
+        `SELECT provider, model_id,
+                COUNT(*) AS turns,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_total), 0) AS cost_total
+         FROM usage_records
+         WHERE session_id IN (${placeholders})
+         GROUP BY provider, model_id
+         ORDER BY cost_total DESC, total_tokens DESC`,
+      )
+      .all(...visibleSessionIds) as Record<string, unknown>[];
+
+    const byModel: ModelUsageBreakdown[] = modelRows.map((r) => ({
+      provider: String(r.provider),
+      modelId: String(r.model_id),
+      turns: Number(r.turns ?? 0),
+      totalTokens: Number(r.total_tokens ?? 0),
+      costTotal: Number(r.cost_total ?? 0),
+    }));
+
+    const topRows = this.db
+      .prepare(
+        `SELECT u.session_id, s.title, s.owner_name, s.classification, s.status, s.updated_at,
+                COUNT(*) AS turns,
+                COALESCE(SUM(u.total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(u.cost_total), 0) AS cost_total
+         FROM usage_records u
+         JOIN sessions s ON s.id = u.session_id
+         WHERE u.session_id IN (${placeholders})
+         GROUP BY u.session_id
+         ORDER BY cost_total DESC, total_tokens DESC
+         LIMIT 10`,
+      )
+      .all(...visibleSessionIds) as Record<string, unknown>[];
+
+    const topSessions: TopSessionUsage[] = topRows.map((r) => ({
+      sessionId: String(r.session_id),
+      title: String(r.title),
+      ownerName: String(r.owner_name),
+      classification: String(r.classification),
+      status: r.status as SessionStatus,
+      turns: Number(r.turns ?? 0),
+      totalTokens: Number(r.total_tokens ?? 0),
+      costTotal: Number(r.cost_total ?? 0),
+      updatedAt: String(r.updated_at),
+    }));
+
+    return {
+      days: safeDays,
+      overall: this.mapUsageTotalsRow(overallRow),
+      today: this.mapUsageTotalsRow(todayRow),
+      daily: [...dailyMap.values()],
+      byModel,
+      topSessions,
+    };
+  }
+
+  deleteIdentityLinksByActor(actorId: string, provider?: string): number {
+    const result = provider
+      ? this.db
+          .prepare("DELETE FROM identity_links WHERE actor_id = ? AND provider = ?")
+          .run(actorId, provider)
+      : this.db.prepare("DELETE FROM identity_links WHERE actor_id = ?").run(actorId);
+    return Number(result.changes ?? 0);
+  }
+
+  private mapScheduledJob(row: Record<string, unknown>): ScheduledJobRecord {
+    const rawRepo = row.repo ? String(row.repo).trim() : "";
+    let ownerClassifications: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.owner_classifications ?? "[]"));
+      if (Array.isArray(parsed)) ownerClassifications = parsed.map(String);
+    } catch {
+      ownerClassifications = [];
+    }
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      cronExpr: String(row.cron_expr),
+      timezone: String(row.timezone || "Asia/Tokyo"),
+      enabled: Boolean(row.enabled),
+      repo: rawRepo || undefined,
+      baseBranch: String(row.base_branch || "main"),
+      visibility: row.visibility === "personal" ? "personal" : "team",
+      classification: String(row.classification),
+      provider: row.provider ? String(row.provider) : undefined,
+      modelId: row.model_id ? String(row.model_id) : undefined,
+      slackChannelId: row.slack_channel_id ? String(row.slack_channel_id) : undefined,
+      slackChannelName: row.slack_channel_name ? String(row.slack_channel_name) : undefined,
+      prompt: String(row.prompt),
+      ownerId: String(row.owner_id),
+      ownerName: String(row.owner_name),
+      ownerRole: (row.owner_role as ScheduledJobRecord["ownerRole"]) || "employee",
+      ownerClassifications,
+      lastRunAt: row.last_run_at ? String(row.last_run_at) : undefined,
+      lastSessionId: row.last_session_id ? String(row.last_session_id) : undefined,
+      lastStatus:
+        row.last_status === "success" || row.last_status === "failed"
+          ? row.last_status
+          : undefined,
+      lastError: row.last_error ? String(row.last_error) : undefined,
+      nextRunAt: row.next_run_at ? String(row.next_run_at) : undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  createScheduledJob(input: {
+    name: string;
+    cronExpr: string;
+    timezone: string;
+    enabled: boolean;
+    repo?: string;
+    baseBranch: string;
+    visibility: "personal" | "team";
+    classification: string;
+    provider?: string;
+    modelId?: string;
+    slackChannelId?: string;
+    slackChannelName?: string;
+    prompt: string;
+    ownerId: string;
+    ownerName: string;
+    ownerRole: ScheduledJobRecord["ownerRole"];
+    ownerClassifications: string[];
+    nextRunAt?: string;
+  }): ScheduledJobRecord {
+    const id = `job_${crypto.randomBytes(6).toString("hex")}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_jobs (
+          id, name, cron_expr, timezone, enabled, repo, base_branch, visibility, classification,
+          provider, model_id, slack_channel_id, slack_channel_name, prompt,
+          owner_id, owner_name, owner_role, owner_classifications,
+          next_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.cronExpr,
+        input.timezone,
+        input.enabled ? 1 : 0,
+        input.repo?.trim() ?? "",
+        input.baseBranch,
+        input.visibility,
+        input.classification,
+        input.provider ?? null,
+        input.modelId ?? null,
+        input.slackChannelId?.trim() || null,
+        input.slackChannelName?.trim() || null,
+        input.prompt,
+        input.ownerId,
+        input.ownerName,
+        input.ownerRole,
+        JSON.stringify(input.ownerClassifications),
+        input.nextRunAt ?? null,
+        now,
+        now,
+      );
+    return this.getScheduledJob(id)!;
+  }
+
+  getScheduledJob(id: string): ScheduledJobRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM scheduled_jobs WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapScheduledJob(row) : undefined;
+  }
+
+  listScheduledJobs(): ScheduledJobRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM scheduled_jobs ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapScheduledJob(r));
+  }
+
+  updateScheduledJob(
+    id: string,
+    patch: Partial<{
+      name: string;
+      cronExpr: string;
+      timezone: string;
+      enabled: boolean;
+      repo: string | null;
+      baseBranch: string;
+      visibility: "personal" | "team";
+      classification: string;
+      provider: string | null;
+      modelId: string | null;
+      slackChannelId: string | null;
+      slackChannelName: string | null;
+      prompt: string;
+      lastRunAt: string | null;
+      lastSessionId: string | null;
+      lastStatus: "success" | "failed" | null;
+      lastError: string | null;
+      nextRunAt: string | null;
+    }>,
+  ): ScheduledJobRecord | undefined {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    const push = (col: string, val: string | number | null) => {
+      sets.push(`${col} = ?`);
+      values.push(val);
+    };
+    if (patch.name !== undefined) push("name", patch.name);
+    if (patch.cronExpr !== undefined) push("cron_expr", patch.cronExpr);
+    if (patch.timezone !== undefined) push("timezone", patch.timezone);
+    if (patch.enabled !== undefined) push("enabled", patch.enabled ? 1 : 0);
+    if (patch.repo !== undefined) push("repo", patch.repo?.trim() ?? "");
+    if (patch.baseBranch !== undefined) push("base_branch", patch.baseBranch);
+    if (patch.visibility !== undefined) push("visibility", patch.visibility);
+    if (patch.classification !== undefined) push("classification", patch.classification);
+    if (patch.provider !== undefined) push("provider", patch.provider);
+    if (patch.modelId !== undefined) push("model_id", patch.modelId);
+    if (patch.slackChannelId !== undefined) push("slack_channel_id", patch.slackChannelId);
+    if (patch.slackChannelName !== undefined) push("slack_channel_name", patch.slackChannelName);
+    if (patch.prompt !== undefined) push("prompt", patch.prompt);
+    if (patch.lastRunAt !== undefined) push("last_run_at", patch.lastRunAt);
+    if (patch.lastSessionId !== undefined) push("last_session_id", patch.lastSessionId);
+    if (patch.lastStatus !== undefined) push("last_status", patch.lastStatus);
+    if (patch.lastError !== undefined) push("last_error", patch.lastError);
+    if (patch.nextRunAt !== undefined) push("next_run_at", patch.nextRunAt);
+    if (sets.length === 0) return this.getScheduledJob(id);
+
+    push("updated_at", new Date().toISOString());
+    values.push(id);
+    this.db.prepare(`UPDATE scheduled_jobs SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+    return this.getScheduledJob(id);
+  }
+
+  deleteScheduledJob(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM scheduled_jobs WHERE id = ?").run(id);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  recordScheduledJobRun(input: {
+    jobId: string;
+    sessionId?: string;
+    trigger: "schedule" | "manual";
+    status: "started" | "failed";
+    error?: string;
+  }): ScheduledJobRunRecord {
+    const id = `jrun_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_job_runs (id, job_id, session_id, trigger, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.jobId,
+        input.sessionId ?? null,
+        input.trigger,
+        input.status,
+        input.error ?? null,
+        createdAt,
+      );
+    return {
+      id,
+      jobId: input.jobId,
+      sessionId: input.sessionId,
+      trigger: input.trigger,
+      status: input.status,
+      error: input.error,
+      createdAt,
+    };
+  }
+
+  listScheduledJobRuns(jobId: string, limit = 10): ScheduledJobRunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scheduled_job_runs
+         WHERE job_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(jobId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      jobId: String(r.job_id),
+      sessionId: r.session_id ? String(r.session_id) : undefined,
+      trigger: r.trigger === "manual" ? "manual" : "schedule",
+      status: r.status === "failed" ? "failed" : "started",
+      error: r.error ? String(r.error) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  private parseEventPayload(raw: unknown): Record<string, unknown> {
+    if (typeof raw !== "string") return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private clipText(text: string, maxLen: number): string {
+    const clean = redactProxyTokens(text).trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  }
+
+  /**
+   * Build compact operational summaries (turn counts, tool error counts, PRs, previews)
+   * for a caller-authorized list of sessions (used by Outer Loop retrospective tools).
+   */
+  summarizeSessionsForHistory(sessions: SessionRecord[]): SessionHistorySummary[] {
+    if (sessions.length === 0) return [];
+    const ids = sessions.map((s) => s.id);
+    const placeholders = ids.map(() => "?").join(", ");
+
+    const statsById = new Map<
+      string,
+      {
+        userMessageCount: number;
+        assistantMessageCount: number;
+        toolCallCount: number;
+        toolErrorCount: number;
+        compactionCount: number;
+        firstUserPrompt?: string;
+        lastAssistantPreview?: string;
+      }
+    >();
+    for (const id of ids) {
+      statsById.set(id, {
+        userMessageCount: 0,
+        assistantMessageCount: 0,
+        toolCallCount: 0,
+        toolErrorCount: 0,
+        compactionCount: 0,
+      });
+    }
+
+    const eventRows = this.db
+      .prepare(
+        `SELECT session_id, kind, payload
+         FROM session_events
+         WHERE session_id IN (${placeholders})
+           AND kind IN ('user', 'assistant', 'tool_end', 'compaction')
+         ORDER BY session_id ASC, seq ASC`,
+      )
+      .all(...ids) as Array<{ session_id: string; kind: string; payload: string }>;
+
+    for (const row of eventRows) {
+      const st = statsById.get(row.session_id);
+      if (!st) continue;
+      const payload = this.parseEventPayload(row.payload);
+      if (row.kind === "user") {
+        st.userMessageCount += 1;
+        if (!st.firstUserPrompt && typeof payload.text === "string" && payload.text.trim()) {
+          st.firstUserPrompt = this.clipText(payload.text.replace(/\s+/g, " "), 240);
+        }
+      } else if (row.kind === "assistant") {
+        st.assistantMessageCount += 1;
+        if (typeof payload.text === "string" && payload.text.trim()) {
+          st.lastAssistantPreview = this.clipText(payload.text.replace(/\s+/g, " "), 240);
+        }
+      } else if (row.kind === "tool_end") {
+        st.toolCallCount += 1;
+        if (payload.isError === true) {
+          st.toolErrorCount += 1;
+        }
+      } else if (row.kind === "compaction") {
+        st.compactionCount += 1;
+      }
+    }
+
+    const prsById = new Map<string, Array<{ prNumber: number; title: string; url: string; state: string }>>();
+    const prRows = this.db
+      .prepare(
+        `SELECT session_id, pr_number, title, url, state
+         FROM pull_requests
+         WHERE session_id IN (${placeholders})
+         ORDER BY created_at DESC`,
+      )
+      .all(...ids) as Array<{
+      session_id: string;
+      pr_number: number;
+      title: string;
+      url: string;
+      state: string;
+    }>;
+    for (const r of prRows) {
+      const list = prsById.get(r.session_id) ?? [];
+      list.push({
+        prNumber: Number(r.pr_number),
+        title: String(r.title),
+        url: String(r.url),
+        state: String(r.state),
+      });
+      prsById.set(r.session_id, list);
+    }
+
+    const artifactCountById = new Map<string, number>();
+    const artRows = this.db
+      .prepare(
+        `SELECT session_id, COUNT(*) AS cnt
+         FROM artifacts
+         WHERE session_id IN (${placeholders})
+         GROUP BY session_id`,
+      )
+      .all(...ids) as Array<{ session_id: string; cnt: number }>;
+    for (const r of artRows) {
+      artifactCountById.set(r.session_id, Number(r.cnt ?? 0));
+    }
+
+    return sessions.map((s) => {
+      const st = statsById.get(s.id)!;
+      const prs = prsById.get(s.id) ?? [];
+      return {
+        id: s.id,
+        title: s.title,
+        repo: s.repo ?? "",
+        baseBranch: s.baseBranch,
+        workingBranch: s.workingBranch,
+        visibility: s.visibility,
+        classification: s.classification,
+        ownerName: s.ownerName,
+        status: s.status,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        userMessageCount: st.userMessageCount,
+        assistantMessageCount: st.assistantMessageCount,
+        toolCallCount: st.toolCallCount,
+        toolErrorCount: st.toolErrorCount,
+        compactionCount: st.compactionCount,
+        prCount: prs.length,
+        artifactCount: artifactCountById.get(s.id) ?? 0,
+        firstUserPrompt: st.firstUserPrompt,
+        lastAssistantPreview: st.lastAssistantPreview,
+        pullRequests: prs,
+      };
+    });
+  }
+
+  /**
+   * Read a compact, proxy-redacted chronological transcript of a session for Outer Loop analysis.
+   * Skips streaming deltas and status noise; supports pagination and error-focused filtering.
+   */
+  getSessionTranscript(
+    sessionId: string,
+    options?: {
+      includeToolOutputs?: boolean;
+      onlyErrors?: boolean;
+      offset?: number;
+      limit?: number;
+    },
+  ): SessionTranscriptResult | undefined {
+    const session = this.getSession(sessionId);
+    if (!session) return undefined;
+
+    const [summary] = this.summarizeSessionsForHistory([session]);
+    const includeToolOutputs = Boolean(options?.includeToolOutputs);
+    const onlyErrors = Boolean(options?.onlyErrors);
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    const limit = Math.min(150, Math.max(1, Math.floor(options?.limit ?? 60)));
+
+    const rows = this.db
+      .prepare(
+        `SELECT seq, kind, payload, created_at
+         FROM session_events
+         WHERE session_id = ?
+           AND kind IN ('user', 'assistant', 'tool_end', 'compaction', 'error', 'subagent_end', 'pr')
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId) as Array<{
+      seq: number;
+      kind: SessionEventKind;
+      payload: string;
+      created_at: string;
+    }>;
+
+    const entries: SessionTranscriptEntry[] = [];
+    for (const row of rows) {
+      const payload = this.parseEventPayload(row.payload);
+
+      if (row.kind === "user") {
+        const text = typeof payload.text === "string" ? this.clipText(payload.text, 3000) : "";
+        if (!text) continue;
+        entries.push({
+          seq: Number(row.seq),
+          kind: "user",
+          createdAt: String(row.created_at),
+          text,
+        });
+      } else if (row.kind === "assistant") {
+        if (onlyErrors) continue;
+        const text = typeof payload.text === "string" ? this.clipText(payload.text, 3000) : "";
+        const toolCalls = Array.isArray(payload.toolCalls) ? payload.toolCalls : [];
+        if (!text && toolCalls.length === 0) continue;
+        const callNames = toolCalls
+          .map((c) => (c && typeof c === "object" && "name" in c ? String((c as { name: unknown }).name) : ""))
+          .filter(Boolean);
+        entries.push({
+          seq: Number(row.seq),
+          kind: "assistant",
+          createdAt: String(row.created_at),
+          text: text || (callNames.length > 0 ? `(called tools: ${callNames.join(", ")})` : undefined),
+        });
+      } else if (row.kind === "tool_end") {
+        const isError = payload.isError === true;
+        if (onlyErrors && !isError) continue;
+        const toolName = typeof payload.name === "string" ? payload.name : "tool";
+        const toolSummary =
+          typeof payload.summary === "string" && payload.summary.trim()
+            ? this.clipText(payload.summary, 200)
+            : undefined;
+        const rawOutput = typeof payload.output === "string" ? payload.output : "";
+        let text: string | undefined;
+        if (includeToolOutputs && rawOutput) {
+          text = this.clipText(rawOutput, 900);
+        } else if (isError && rawOutput) {
+          text = this.clipText(rawOutput, 450);
+        }
+        entries.push({
+          seq: Number(row.seq),
+          kind: "tool_end",
+          createdAt: String(row.created_at),
+          toolName,
+          toolSummary,
+          isError,
+          text,
+        });
+      } else if (row.kind === "compaction") {
+        const summaryText =
+          typeof payload.summary === "string" ? this.clipText(payload.summary, 2500) : "";
+        entries.push({
+          seq: Number(row.seq),
+          kind: "compaction",
+          createdAt: String(row.created_at),
+          reason: typeof payload.reason === "string" ? payload.reason : undefined,
+          text: summaryText || undefined,
+        });
+      } else if (row.kind === "error") {
+        const message =
+          typeof payload.message === "string" ? this.clipText(payload.message, 1000) : "Unknown error";
+        entries.push({
+          seq: Number(row.seq),
+          kind: "error",
+          createdAt: String(row.created_at),
+          isError: true,
+          text: message,
+        });
+      } else if (row.kind === "subagent_end") {
+        if (onlyErrors) continue;
+        const sub =
+          payload.subagent && typeof payload.subagent === "object"
+            ? (payload.subagent as Record<string, unknown>)
+            : {};
+        const subSummary =
+          typeof sub.summary === "string" ? this.clipText(sub.summary, 1200) : undefined;
+        entries.push({
+          seq: Number(row.seq),
+          kind: "subagent_end",
+          createdAt: String(row.created_at),
+          subagentRole: typeof sub.role === "string" ? sub.role : undefined,
+          isError: sub.status === "failed",
+          text: subSummary,
+        });
+      } else if (row.kind === "pr") {
+        if (onlyErrors) continue;
+        const pr =
+          payload.pr && typeof payload.pr === "object"
+            ? (payload.pr as Record<string, unknown>)
+            : {};
+        const prTitle = typeof pr.title === "string" ? pr.title : "";
+        const prUrl = typeof pr.url === "string" ? pr.url : "";
+        const prNum = pr.prNumber !== undefined ? `#${pr.prNumber}` : "";
+        entries.push({
+          seq: Number(row.seq),
+          kind: "pr",
+          createdAt: String(row.created_at),
+          text: [prNum, prTitle, prUrl].filter(Boolean).join(" ").trim() || undefined,
+        });
+      }
+    }
+
+    const page = entries.slice(offset, offset + limit);
+    const artifacts = this.listArtifacts(sessionId).map((a) => ({
+      path: a.path,
+      title: a.title,
+      mimeType: a.mimeType,
+    }));
+
+    return {
+      session: summary!,
+      totalEvents: entries.length,
+      returnedEvents: page.length,
+      offset,
+      hasMore: offset + page.length < entries.length,
+      entries: page,
+      artifacts,
+    };
+  }
+
+  /**
+   * Search across caller-authorized sessions (titles, user/assistant messages, tool errors,
+   * compaction summaries, and errors). All terms in whitespace-separated `query` must match
+   * case-insensitively within a title or event text.
+   */
+  searchSessionHistory(
+    allowedSessions: SessionRecord[],
+    params: { query: string; onlyErrors?: boolean; limit?: number },
+  ): SessionSearchHit[] {
+    const rawQuery = params.query.trim();
+    if (!rawQuery || allowedSessions.length === 0) return [];
+
+    const terms = rawQuery
+      .toLowerCase()
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (terms.length === 0) return [];
+
+    const limit = Math.min(50, Math.max(1, Math.floor(params.limit ?? 20)));
+    const onlyErrors = Boolean(params.onlyErrors);
+    const sessionById = new Map(allowedSessions.map((s) => [s.id, s]));
+    const ids = allowedSessions.map((s) => s.id);
+    const placeholders = ids.map(() => "?").join(", ");
+
+    const matchesAllTerms = (haystack: string): boolean => {
+      const lower = haystack.toLowerCase();
+      return terms.every((t) => lower.includes(t));
+    };
+
+    const buildSnippet = (raw: string): string => {
+      const clean = redactProxyTokens(raw).replace(/\s+/g, " ").trim();
+      if (clean.length <= 220) return clean;
+      const lower = clean.toLowerCase();
+      let firstIdx = -1;
+      for (const term of terms) {
+        const idx = lower.indexOf(term);
+        if (idx >= 0 && (firstIdx === -1 || idx < firstIdx)) {
+          firstIdx = idx;
+        }
+      }
+      if (firstIdx < 0) return this.clipText(clean, 220);
+      const start = Math.max(0, firstIdx - 70);
+      const end = Math.min(clean.length, start + 220);
+      const prefix = start > 0 ? "…" : "";
+      const suffix = end < clean.length ? "…" : "";
+      return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
+    };
+
+    const hits: SessionSearchHit[] = [];
+
+    // 1. Match session titles / repo slugs first (unless onlyErrors)
+    if (!onlyErrors) {
+      for (const s of allowedSessions) {
+        if (hits.length >= limit) break;
+        const repoStr = s.repo ?? "";
+        const target = `${s.title} ${repoStr}`;
+        if (matchesAllTerms(target)) {
+          hits.push({
+            sessionId: s.id,
+            sessionTitle: s.title,
+            repo: repoStr,
+            status: s.status,
+            visibility: s.visibility,
+            classification: s.classification,
+            ownerName: s.ownerName,
+            updatedAt: s.updatedAt,
+            matchType: "title",
+            snippet: buildSnippet(repoStr ? `${s.title} (${repoStr})` : s.title),
+          });
+        }
+      }
+    }
+
+    if (hits.length >= limit) return hits;
+
+    // 2. Pre-filter event rows in SQLite with LIKE on the first term, then verify all terms on extracted text
+    const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
+    const likePattern = `%${escapeLike(terms[0])}%`;
+    const candidateRows = this.db
+      .prepare(
+        `SELECT session_id, seq, kind, payload, created_at
+         FROM session_events
+         WHERE session_id IN (${placeholders})
+           AND kind IN ('user', 'assistant', 'tool_end', 'compaction', 'error', 'subagent_end')
+           AND LOWER(payload) LIKE ? ESCAPE '\\'
+         ORDER BY created_at DESC, seq DESC
+         LIMIT 500`,
+      )
+      .all(...ids, likePattern) as Array<{
+      session_id: string;
+      seq: number;
+      kind: SessionEventKind;
+      payload: string;
+      created_at: string;
+    }>;
+
+    // Cap hits per session so one noisy session doesn't crowd out other matching sessions
+    const perSessionHits = new Map<string, number>();
+
+    for (const row of candidateRows) {
+      if (hits.length >= limit) break;
+      const session = sessionById.get(row.session_id);
+      if (!session) continue;
+      if ((perSessionHits.get(session.id) ?? 0) >= 3) continue;
+
+      const payload = this.parseEventPayload(row.payload);
+      let text = "";
+      if (row.kind === "user" || row.kind === "assistant") {
+        if (onlyErrors) continue;
+        text = typeof payload.text === "string" ? payload.text : "";
+      } else if (row.kind === "compaction") {
+        if (onlyErrors) continue;
+        text = typeof payload.summary === "string" ? payload.summary : "";
+      } else if (row.kind === "error") {
+        text = typeof payload.message === "string" ? payload.message : "";
+      } else if (row.kind === "tool_end") {
+        if (onlyErrors && payload.isError !== true) continue;
+        const name = typeof payload.name === "string" ? payload.name : "";
+        const summary = typeof payload.summary === "string" ? payload.summary : "";
+        const output = typeof payload.output === "string" ? payload.output : "";
+        text = [name, summary, output].filter(Boolean).join(" — ");
+      } else if (row.kind === "subagent_end") {
+        if (onlyErrors) continue;
+        const sub =
+          payload.subagent && typeof payload.subagent === "object"
+            ? (payload.subagent as Record<string, unknown>)
+            : {};
+        text = typeof sub.summary === "string" ? sub.summary : "";
+      }
+
+      if (!text) continue;
+      const cleanText = redactProxyTokens(text);
+      if (!matchesAllTerms(cleanText)) continue;
+
+      perSessionHits.set(session.id, (perSessionHits.get(session.id) ?? 0) + 1);
+      hits.push({
+        sessionId: session.id,
+        sessionTitle: session.title,
+        repo: session.repo ?? "",
+        status: session.status,
+        visibility: session.visibility,
+        classification: session.classification,
+        ownerName: session.ownerName,
+        updatedAt: session.updatedAt,
+        matchType: "event",
+        eventSeq: Number(row.seq),
+        eventKind: row.kind,
+        eventCreatedAt: String(row.created_at),
+        snippet: buildSnippet(cleanText),
+      });
+    }
+
+    return hits;
+  }
+}

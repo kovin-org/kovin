@@ -1,0 +1,185 @@
+# kovin configuration template
+# Copy to kovin.config.yaml (gitignored) and customize for your environment.
+
+server:
+  host: "127.0.0.1"
+  port: 4310
+  dataDir: ".kovin-data"
+
+proxy:
+  host: "0.0.0.0"
+  port: 4311
+  # Hostname reachable from inside Docker sandbox containers
+  # On Docker Desktop (Windows/macOS): host.docker.internal
+  # On Linux: Docker bridge gateway IP or host-gateway alias
+  sandboxReachableHost: "host.docker.internal"
+  allowedConnectDomains:
+    - "registry.npmjs.org"
+    - "pypi.org"
+    - "files.pythonhosted.org"
+    - "proxy.golang.org"
+    - "sum.golang.org"
+    - "crates.io"
+    - "static.crates.io"
+    - "index.crates.io"
+
+preview:
+  port: 4312
+
+sandbox:
+  provider: "docker" # "docker" | "mock"
+  baseImage: "kovin-sandbox:base"
+  browserImage: "kovin-sandbox:browser"
+  internalNetworkName: "kovin-sandbox-internal"
+  # Network where containers can ONLY reach the host outbound proxy (no external internet)
+  proxyNetworkName: "kovin-sandbox-proxy"
+  idleTimeoutMinutes: 30
+  memoryLimitMb: 4096
+  cpuCount: 2
+
+llm:
+  # Default provider/model using @earendil-works/pi-ai
+  # Personal default: openai-codex (ChatGPT Plus/Pro OAuth via `kovin login`)
+  # Enterprise/API alternatives: anthropic, openai, google
+  defaultProvider: "openai-codex"
+  defaultModel: "gpt-6.2-sol"
+  subagentProvider: "openai-codex"
+  subagentModel: "gpt-6-luna"
+
+github:
+  # Optional global repository allowlist (e.g. ["your-org/*"]). Leave empty [] to allow all repos accessible by the PAT.
+  allowedRepos:
+    - "your-org/*"
+  # Protected branches blocked from direct push & force push at the proxy layer
+  protectedBranches:
+    - "main"
+    - "master"
+  # Environment variable names holding Fine-grained PATs per scope
+  credentialEnvVars:
+    personal: "KOVIN_GITHUB_PAT_PERSONAL"
+    employee: "KOVIN_GITHUB_PAT_EMPLOYEE"
+    partner: "KOVIN_GITHUB_PAT_PARTNER"
+    public: "KOVIN_GITHUB_PAT_PUBLIC"
+
+policy:
+  # Write scope for git push & GitHub mutating API:
+  #   "all"          = allow push/PR across all repos permitted by github.allowedRepos (or PAT scope)
+  #   "session-repo" = read across allowedRepos, restrict push/PR strictly to the session's assigned repo (when set)
+  writeScope: "all"
+  # Session access classifications (controls who can view/interact with sessions & Slack threads)
+  classifications:
+    partner:
+      label: "パートナー可"
+      level: 1
+    employee:
+      label: "正社員限定"
+      level: 2
+
+auth:
+  # "dev-persona": local header persona switcher (practice without IdP)
+  # "oidc": production SSO (Okta / Keycloak / Google Workspace / Entra ID)
+  provider: "dev-persona"
+  devPersonas:
+    - id: "user-me"
+      name: "Me (Admin)"
+      role: "admin"
+      classifications: ["partner", "employee"]
+    - id: "user-employee"
+      name: "Employee (正社員)"
+      role: "employee"
+      classifications: ["partner", "employee"]
+    - id: "user-partner"
+      name: "Partner (業務委託)"
+      role: "partner"
+      classifications: ["partner"]
+  oidc:
+    # Local Keycloak practice: "http://127.0.0.1:8088/realms/kovin"
+    # Okta production example: "https://your-org.okta.com/oauth2/default"
+    # Google example:          "https://accounts.google.com"
+    issuerUrl: "http://127.0.0.1:8088/realms/kovin"
+    clientIdEnvVar: "OIDC_CLIENT_ID"
+    clientSecretEnvVar: "OIDC_CLIENT_SECRET"
+    sessionSecretEnvVar: "KOVIN_SESSION_SECRET"
+    callbackUrl: "http://127.0.0.1:4310/auth/callback"
+    scopes: ["openid", "profile", "email"]
+    groupsClaim: "groups"
+    employeeGroups: ["kovin-employees"]
+    employeeEmailDomains: []
+    adminEmails: []
+    employeeClassification: "employee"
+    partnerClassification: "partner"
+    sessionTtlHours: 24
+    providerLabel: "SSO (OIDC)"
+
+slack:
+  # "auto": SLACK_BOT_TOKEN & SLACK_APP_TOKEN が設定されていれば自動で Socket Mode 接続
+  mode: "auto" # "auto" | "enabled" | "disabled"
+  botTokenEnvVar: "SLACK_BOT_TOKEN"
+  appTokenEnvVar: "SLACK_APP_TOKEN"
+  # 社員メールドメイン（空でない場合、チャンネル内の全メンバーがこのドメインを満たすときのみ「正社員限定」になる）
+  employeeEmailDomains: []
+  # 明示的にパートナー扱いする Slack ユーザー ID（無料ワークスペースでの練習や、通常メンバー枠の委託先向け）
+  partnerUserIds: []
+  employeeClassification: "employee"
+  partnerClassification: "partner"
+  failClosedToPartner: true
+  # "auto": auth.provider が "oidc" のとき Slack ユーザーに初回 SSO アカウント連携を必須化
+  requireAccountLink: "auto" # "auto" | "always" | "never"
+
+web:
+  # ホスト側読み取り専用 web_search / web_fetch ツール（コンテナ内の curl は閉じたまま維持）
+  enabled: true
+  # "grounded" (推奨・Claude Code式): ユーザーがチャットに貼った URL・同セッションの web_search 結果 URL・allowedFetchDomains のみ許可
+  # "allowlist": allowedFetchDomains のみ許可 / "public": 公開 HTTPS 全般許可（SSRF 遮断は常に有効）
+  fetchPolicy: "grounded"
+  # 検索バックエンド: "auto" は TAVILY_API_KEY -> BRAVE_API_KEY -> EXA_API_KEY -> SEARXNG_URL の順で自動選択し、
+  # いずれも未設定のときは OpenCode と同じ Exa MCP (https://mcp.exa.ai/mcp / API キー不要) を自動利用
+  searchProvider: "auto"
+  # 常に web_fetch を許可するドキュメント系ドメイン（ワイルドカード "*.github.io" 対応）
+  allowedFetchDomains:
+    - "developer.mozilla.org"
+    - "docs.github.com"
+    - "raw.githubusercontent.com"
+    - "nodejs.org"
+    - "react.dev"
+    - "vite.dev"
+    - "typescriptlang.org"
+    - "www.typescriptlang.org"
+    - "docs.python.org"
+    - "pkg.go.dev"
+    - "doc.rust-lang.org"
+    - "zenn.dev"
+    - "qiita.com"
+  blockedFetchDomains: []
+
+# ホスト側 MCP サーバー連携（Zero-Credential: シークレットはホストの ${ENV_VAR} で展開され、サンドボックス内には一切入りません）
+# Streamable HTTP (transport: "http") とローカル子プロセス (transport: "stdio") の両方に対応
+mcpServers: {}
+  # 例1: Context7（API キー不要の公式ドキュメント検索 MCP・全区分で利用可・サブエージェントにも許可）
+  # context7:
+  #   transport: "http"
+  #   url: "https://mcp.context7.com/mcp"
+  #   description: "最新ライブラリ公式ドキュメント検索 (Context7)"
+  #   allowedClassifications: []   # 空配列 = 全区分で利用可能
+  #   allowSubagents: true
+  #
+  # 例2: 社内 Notion MCP（正社員限定セッションのみツールを発見・呼び出し可能、削除系ツールを遮断）
+  # notion:
+  #   transport: "stdio"
+  #   command: "npx"
+  #   args: ["-y", "@notionhq/notion-mcp-server"]
+  #   description: "社内 Notion ドキュメント検索・閲覧"
+  #   env:
+  #     NOTION_TOKEN: "${NOTION_TOKEN}"
+  #   allowedClassifications: ["employee"]
+  #   deniedTools: ["*delete*", "*archive*"]
+  #   allowSubagents: false
+  #
+  # 例3: Bearer 認証付きリモート HTTP MCP（Linear / Sentry / 社内 MCP Gateway 等）
+  # internal-docs:
+  #   transport: "http"
+  #   url: "https://mcp.internal.example.com/mcp"
+  #   headers:
+  #     Authorization: "Bearer ${INTERNAL_MCP_TOKEN}"
+  #   allowedClassifications: ["employee"]
+  #   allowedTools: ["search_*", "get_*"]

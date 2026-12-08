@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.kovin-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tsbuildinfo
+*.log
+.env
+.env.local
+.env.*.local
+kovin.config.yaml
+coverage/
+.vitest/
+.DS_Store
+Thumbs.db
