@@ -410,7 +410,7 @@ export function RoutinesView({
               <button
                 type="button"
                 onClick={() => applyTemplate(ROUTINE_TEMPLATES[0])}
-                title="Remoco 風の Outer Loop（日次振り返り & ルール改善 PR）テンプレートで作成"
+                title="Outer Loop（日次振り返り & ルール改善 PR）テンプレートで作成"
                 className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
               >
                 <Sparkles className="h-3.5 w-3.5 text-violet-300" />

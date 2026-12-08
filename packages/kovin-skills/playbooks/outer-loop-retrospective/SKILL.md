@@ -1,6 +1,6 @@
 ---
 name: playbook-outer-loop
-description: Remoco-style Outer Loop retrospective — analyze recent kovin session transcripts for human corrections, repeated tool failures, and missing repository knowledge, then produce a focused retrospective report and/or a reviewable PR updating AGENTS.md or .kovin/ skills.
+description: Outer Loop retrospective — analyze recent kovin session transcripts for human corrections, repeated tool failures, and missing repository knowledge, then produce a focused retrospective report and/or a reviewable PR updating AGENTS.md or .kovin/ skills.
 kind: playbook
 ---
 

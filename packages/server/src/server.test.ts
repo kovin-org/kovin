@@ -2231,7 +2231,7 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
     }
   });
 
-  it("supports Remoco-style Outer Loop history tools and cross-session search with strict RBAC and personal isolation", async () => {
+  it("supports Outer Loop history tools and cross-session search with strict RBAC and personal isolation", async () => {
     const olTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-outer-loop-test-"));
     const config = getDefaultConfig();
     config.server.dataDir = olTmp;

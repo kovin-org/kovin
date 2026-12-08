@@ -1137,11 +1137,11 @@ export default function App() {
         </div>
       )}
 
-      {/* Remoco-Style 3-Pane Workspace */}
+      {/* 3-Pane Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* LEFT SIDEBAR: Remoco-Style Nav + Session List */}
+        {/* LEFT SIDEBAR: Navigation + Session List */}
         <aside className="flex w-72 shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/40">
-          {/* Primary Navigation (Remoco-style) */}
+          {/* Primary Navigation */}
           <nav className="space-y-1 border-b border-slate-800/80 p-2.5">
             <button
               type="button"
@@ -1335,7 +1335,7 @@ export default function App() {
           </div>
         </aside>
 
-        {/* CENTER PANE: Routines View, Access Denied / 404, Remoco-Style One-Box Start, OR Live Session Stream */}
+        {/* CENTER PANE: Routines View, Access Denied / 404, One-Box Start, OR Live Session Stream */}
         <main className="flex min-w-0 flex-1 flex-col bg-slate-950">
           {showRoutines && meta ? (
             <RoutinesView
@@ -2467,7 +2467,7 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT SIDEBAR: Remoco-Style Overview / Changes / Subagents / Outputs / Audit */}
+        {/* RIGHT SIDEBAR: Overview / Changes / Subagents / Outputs / Audit */}
         {!showRoutines && (
         <aside className="hidden w-80 shrink-0 flex-col border-l border-slate-800/90 bg-slate-900/40 lg:flex xl:w-96">
           <div className="grid grid-cols-5 border-b border-slate-800/90 text-[11px]">
@@ -3121,7 +3121,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Cross-Session Search Modal (Remoco-style ⌘K) */}
+      {/* Cross-Session Search Modal (⌘K) */}
       <SessionSearchModal
         open={showSearchModal}
         actorId={effectiveActor}

@@ -59,7 +59,7 @@ function getContextSeverity(percent: number): {
 }
 
 /**
- * Compact circular context-window utilization ring (Remoco-style) with a click-to-open
+ * Compact circular context-window utilization ring with a click-to-open
  * upward breakdown popover showing exact used/limit/remaining tokens and a manual compact control.
  */
 export function ContextWindowRing({

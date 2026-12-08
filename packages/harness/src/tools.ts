@@ -810,7 +810,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
   const listPastSessionsTool = defineTool({
     name: "list_past_sessions",
     description:
-      "List past kovin sessions visible within this session's RBAC & information-classification boundary (with user turn counts, tool error counts, compactions, PRs, and previews). Ideal for Remoco-style Outer Loop retrospectives.",
+      "List past kovin sessions visible within this session's RBAC & information-classification boundary (with user turn counts, tool error counts, compactions, PRs, and previews). Ideal for Outer Loop retrospectives.",
     parameters: listPastSessionsParams,
     replay: "safe",
     async execute(args) {
