@@ -1046,7 +1046,10 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
 
   return defineExtension({
     name: "kovin-sandbox",
-    sections: [skillsSection],
+    sections: [
+      skillsSection,
+      section("kovin-current-date", () => `Current date (UTC): ${new Date().toISOString().slice(0, 10)}`),
+    ],
     tools,
   });
 }
