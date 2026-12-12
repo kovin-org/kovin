@@ -623,6 +623,12 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     return c.json(detail);
   });
 
+  app.get("/api/sessions/:id/skills", async (c) => {
+    const actor = c.get("actor");
+    const result = await controlPlane.getSessionSkills(actor, c.req.param("id"));
+    return c.json(result);
+  });
+
   app.post("/api/sessions/:id/messages", async (c) => {
     const actor = c.get("actor");
     const parsed = sendMessageBodySchema.parse(await c.req.json());

@@ -1,6 +1,7 @@
 ---
 name: playbook-research
-description: Codebase research and technical investigation playbook — gather concrete evidence, trace execution paths, compare options, and publish a structured report in artifacts/.
+slug: research
+description: Codebase research and technical investigation playbook — gather concrete primary-source evidence, trace execution paths, compare architectural options, and publish a structured report. Use for technical investigations or RFC/design analysis.
 kind: playbook
 ---
 

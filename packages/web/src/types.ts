@@ -42,8 +42,28 @@ export interface ProviderSummary {
 
 export interface SkillMeta {
   name: string;
+  slug: string;
   description: string;
-  kind: string;
+  kind: "playbook" | "principle" | "skill" | "repo-rule" | string;
+  source: "builtin" | "repo";
+  sourceLabel: string;
+  filePath: string;
+  body: string;
+  references: string[];
+}
+
+export interface SkillCatalog {
+  playbooks: SkillMeta[];
+  principles: SkillMeta[];
+  skills: SkillMeta[];
+  repoRules: SkillMeta[];
+  hasAgentsMd: boolean;
+}
+
+export interface SessionSkillsResponse {
+  sessionId: string;
+  repoLoaded: boolean;
+  skills: SkillCatalog;
 }
 
 export interface McpServerStatus {
@@ -111,10 +131,7 @@ export interface KovinMeta {
     subagentModel: string;
   };
   providers: ProviderSummary[];
-  skills: {
-    playbooks: SkillMeta[];
-    principles: SkillMeta[];
-  };
+  skills: SkillCatalog;
   mcpServers?: McpServerStatus[];
 }
 

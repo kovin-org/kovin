@@ -37,6 +37,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Square,
   SquarePen,
   Terminal,
@@ -59,6 +60,7 @@ import {
   fetchMeta,
   fetchScheduledJobs,
   fetchSessionDetail,
+  fetchSessionSkills,
   fetchSessions,
   pauseSandbox,
   readArtifact,
@@ -74,6 +76,7 @@ import { MarkdownView } from "./MarkdownView.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { RoutinesView } from "./RoutinesView.tsx";
 import { SessionSearchModal } from "./SessionSearchModal.tsx";
+import { SkillsModal, SlashSkillMenu, getSlashSkillCandidates } from "./SkillWidgets.tsx";
 import {
   ContextWindowRing,
   SessionUsageCard,
@@ -92,6 +95,7 @@ import type {
   SessionDetail,
   SessionEventRecord,
   SessionRecord,
+  SessionSkillsResponse,
   SessionUsageCompact,
   SessionUsageSummary,
   UserImageAttachmentInput,
@@ -339,6 +343,7 @@ export default function App() {
   const [showRoutines, setShowRoutines] = useState<boolean>(initialRoute.view === "routines");
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
   const [showSkills, setShowSkills] = useState<boolean>(false);
+  const [sessionSkills, setSessionSkills] = useState<SessionSkillsResponse | null>(null);
   const [showMcp, setShowMcp] = useState<boolean>(false);
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const [refreshingMcp, setRefreshingMcp] = useState<boolean>(false);
@@ -385,9 +390,14 @@ export default function App() {
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [compactingSession, setCompactingSession] = useState(false);
+  const [newSlashIdx, setNewSlashIdx] = useState(0);
+  const [newSlashDismissed, setNewSlashDismissed] = useState(false);
+  const [composerSlashIdx, setComposerSlashIdx] = useState(0);
+  const [composerSlashDismissed, setComposerSlashDismissed] = useState(false);
 
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const newFileInputRef = useRef<HTMLInputElement | null>(null);
+  const newPromptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerFileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -725,6 +735,84 @@ export default function App() {
     return labels;
   }, [meta]);
 
+  // Load merged repo skills (`.kovin/`, `.agents/skills/`, `.claude/skills/`) for the active session
+  const activeSandboxStatus = detail?.session.sandboxStatus;
+  useEffect(() => {
+    if (!selectedId || !authStatus) {
+      setSessionSkills(null);
+      return;
+    }
+    if (authStatus.provider === "oidc" && !authStatus.authenticated) return;
+    let cancelled = false;
+    void fetchSessionSkills(effectiveActor, selectedId)
+      .then((res) => {
+        if (!cancelled) setSessionSkills(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSessionSkills(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, effectiveActor, authStatus, activeSandboxStatus]);
+
+  const activeSkillCatalog = useMemo(() => {
+    if (selectedId && sessionSkills?.sessionId === selectedId) {
+      return sessionSkills.skills;
+    }
+    return meta?.skills;
+  }, [selectedId, sessionSkills, meta?.skills]);
+
+  const activeSkillTotalCount = useMemo(() => {
+    if (!activeSkillCatalog) return 0;
+    return (
+      activeSkillCatalog.playbooks.length +
+      (activeSkillCatalog.skills?.length ?? 0) +
+      activeSkillCatalog.principles.length +
+      (activeSkillCatalog.repoRules?.length ?? 0)
+    );
+  }, [activeSkillCatalog]);
+
+  const newSlash = useMemo(
+    () => getSlashSkillCandidates(meta?.skills, newPrompt),
+    [meta?.skills, newPrompt],
+  );
+  const composerSlash = useMemo(
+    () => getSlashSkillCandidates(activeSkillCatalog, composerText),
+    [activeSkillCatalog, composerText],
+  );
+
+  useEffect(() => {
+    setNewSlashIdx(0);
+    setNewSlashDismissed(false);
+  }, [newPrompt]);
+
+  useEffect(() => {
+    setComposerSlashIdx(0);
+    setComposerSlashDismissed(false);
+  }, [composerText]);
+
+  const handleInsertSlashFromModal = useCallback(
+    (slug: string) => {
+      const prefix = `/${slug} `;
+      if (selectedId && !showCreate && !showRoutines) {
+        setComposerText((prev) => {
+          const stripped = prev.replace(/^\/[A-Za-z0-9_-]*\s*/, "");
+          return `${prefix}${stripped}`;
+        });
+        window.setTimeout(() => composerTextareaRef.current?.focus(), 20);
+      } else {
+        if (showRoutines) openNewSession();
+        setNewPrompt((prev) => {
+          const stripped = prev.replace(/^\/[A-Za-z0-9_-]*\s*/, "");
+          return `${prefix}${stripped}`;
+        });
+        window.setTimeout(() => newPromptTextareaRef.current?.focus(), 20);
+      }
+    },
+    [selectedId, showCreate, showRoutines, openNewSession],
+  );
+
   const activeSessionsCount = useMemo(
     () => sessions.filter((s) => s.status !== "closed").length,
     [sessions],
@@ -1048,10 +1136,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowSkills(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-white"
+            title="pstack Playbooks / Skills / Principles の一覧と SKILL.md 本文を表示"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-indigo-500/40 hover:text-white"
           >
             <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
-            <span>スキル ({(meta?.skills.playbooks.length ?? 0) + (meta?.skills.principles.length ?? 0)})</span>
+            <span>スキル ({activeSkillTotalCount})</span>
           </button>
 
           {authStatus?.provider === "oidc" ? (
@@ -1425,10 +1514,22 @@ export default function App() {
                       void handleAddNewImages(e.dataTransfer.files);
                     }
                   }}
-                  className={`overflow-visible rounded-2xl border bg-slate-900/70 shadow-xl transition focus-within:border-indigo-500/70 ${
+                  className={`relative overflow-visible rounded-2xl border bg-slate-900/70 shadow-xl transition focus-within:border-indigo-500/70 ${
                     newDragOver ? "border-indigo-400 ring-2 ring-indigo-500/40" : "border-slate-700/80"
                   }`}
                 >
+                  {newSlash.active && !newSlashDismissed && newSlash.items.length > 0 && (
+                    <SlashSkillMenu
+                      items={newSlash.items}
+                      activeIndex={newSlashIdx}
+                      onHoverIndex={setNewSlashIdx}
+                      onSelect={(skill) => {
+                        setNewPrompt(`/${skill.slug} `);
+                        setNewSlashDismissed(true);
+                        newPromptTextareaRef.current?.focus();
+                      }}
+                    />
+                  )}
                   <input
                     ref={newFileInputRef}
                     type="file"
@@ -1443,6 +1544,7 @@ export default function App() {
                     }}
                   />
                   <textarea
+                    ref={newPromptTextareaRef}
                     rows={4}
                     autoFocus
                     value={newPrompt}
@@ -1457,12 +1559,42 @@ export default function App() {
                       }
                     }}
                     onKeyDown={(e) => {
+                      const menuVisible =
+                        newSlash.active && !newSlashDismissed && newSlash.items.length > 0;
+                      if (menuVisible) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setNewSlashIdx((prev) => (prev + 1) % newSlash.items.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setNewSlashIdx(
+                            (prev) => (prev - 1 + newSlash.items.length) % newSlash.items.length,
+                          );
+                          return;
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setNewSlashDismissed(true);
+                          return;
+                        }
+                        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                          e.preventDefault();
+                          const chosen = newSlash.items[newSlashIdx] ?? newSlash.items[0];
+                          if (chosen) {
+                            setNewPrompt(`/${chosen.slug} `);
+                            setNewSlashDismissed(true);
+                          }
+                          return;
+                        }
+                      }
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
                         void handleCreateSubmit();
                       }
                     }}
-                    placeholder="例: my-org/api を clone して認証まわりのテストを追加し、PR を作って（スクショの Ctrl+V / D&D 添付も可）"
+                    placeholder="例: /bugfix ログインが落ちる原因を調べて直して（先頭に / でスキル補完・スクショの Ctrl+V / D&D 添付も可）"
                     className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-sm leading-relaxed text-white placeholder:text-slate-500 focus:outline-none"
                   />
 
@@ -1880,6 +2012,16 @@ export default function App() {
                     return detail.events.map((evt) => {
                     if (evt.kind === "user") {
                       const text = String(evt.payload.text ?? "");
+                      const activatedSkill =
+                        evt.payload.activatedSkill &&
+                        typeof evt.payload.activatedSkill === "object"
+                          ? (evt.payload.activatedSkill as {
+                              name?: string;
+                              slug?: string;
+                              kind?: string;
+                              sourceLabel?: string;
+                            })
+                          : null;
                       const userImages = Array.isArray(evt.payload.images)
                         ? (evt.payload.images as UserImageRef[]).filter(
                             (img) => img && typeof img.path === "string",
@@ -1888,6 +2030,22 @@ export default function App() {
                       return (
                         <div key={evt.id} className="flex justify-end">
                           <div className="max-w-[85%] space-y-2 rounded-2xl rounded-tr-sm bg-indigo-600/90 px-4 py-2.5 text-xs leading-relaxed text-white">
+                            {activatedSkill?.slug && (
+                              <div className="flex items-center gap-1.5">
+                                <span className="inline-flex items-center gap-1 rounded-md border border-indigo-300/40 bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-100">
+                                  <Sparkles className="h-2.5 w-2.5 text-indigo-200" />
+                                  /{activatedSkill.slug}
+                                </span>
+                                {activatedSkill.name && (
+                                  <span className="font-mono text-[10px] text-indigo-100/75">
+                                    {activatedSkill.name}
+                                    {activatedSkill.sourceLabel && activatedSkill.sourceLabel !== "builtin"
+                                      ? ` · ${activatedSkill.sourceLabel}`
+                                      : ""}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             {userImages.length > 0 && (
                               <div className="flex flex-wrap gap-2">
                                 {userImages.map((img, idx) => {
@@ -2350,7 +2508,21 @@ export default function App() {
                     </div>
                   )}
 
-                  <div className="rounded-2xl border border-slate-700/90 bg-slate-950 transition focus-within:border-indigo-500/80">
+                  <div className="relative rounded-2xl border border-slate-700/90 bg-slate-950 transition focus-within:border-indigo-500/80">
+                    {composerSlash.active &&
+                      !composerSlashDismissed &&
+                      composerSlash.items.length > 0 && (
+                        <SlashSkillMenu
+                          items={composerSlash.items}
+                          activeIndex={composerSlashIdx}
+                          onHoverIndex={setComposerSlashIdx}
+                          onSelect={(skill) => {
+                            setComposerText(`/${skill.slug} `);
+                            setComposerSlashDismissed(true);
+                            composerTextareaRef.current?.focus();
+                          }}
+                        />
+                      )}
                     <textarea
                       ref={composerTextareaRef}
                       rows={2}
@@ -2366,6 +2538,43 @@ export default function App() {
                         }
                       }}
                       onKeyDown={(e) => {
+                        const menuVisible =
+                          composerSlash.active &&
+                          !composerSlashDismissed &&
+                          composerSlash.items.length > 0;
+                        if (menuVisible) {
+                          if (e.key === "ArrowDown") {
+                            e.preventDefault();
+                            setComposerSlashIdx(
+                              (prev) => (prev + 1) % composerSlash.items.length,
+                            );
+                            return;
+                          }
+                          if (e.key === "ArrowUp") {
+                            e.preventDefault();
+                            setComposerSlashIdx(
+                              (prev) =>
+                                (prev - 1 + composerSlash.items.length) %
+                                composerSlash.items.length,
+                            );
+                            return;
+                          }
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setComposerSlashDismissed(true);
+                            return;
+                          }
+                          if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                            e.preventDefault();
+                            const chosen =
+                              composerSlash.items[composerSlashIdx] ?? composerSlash.items[0];
+                            if (chosen) {
+                              setComposerText(`/${chosen.slug} `);
+                              setComposerSlashDismissed(true);
+                            }
+                            return;
+                          }
+                        }
                         if (e.key === "Enter" && !e.shiftKey) {
                           e.preventDefault();
                           void handleSend();
@@ -2373,8 +2582,8 @@ export default function App() {
                       }}
                       placeholder={
                         detail.session.status === "running"
-                          ? "実行中も追加指示をキューに積めます (Enter でキュー追加 / Shift+Enter で改行 / 画像添付可)..."
-                          : "続けてメッセージを送信 (Enter で送信 / Shift+Enter で改行 / スクショの Ctrl+V・D&D 可)..."
+                          ? "実行中も追加指示をキューに積めます (/ でスキル補完 · Enter でキュー追加)..."
+                          : "続けてメッセージを送信 (/ でスキル補完 · Enter で送信 · Shift+Enter で改行)..."
                       }
                       className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
@@ -2917,46 +3126,15 @@ export default function App() {
         </div>
       )}
 
-      {/* Skills Drawer Modal */}
-      {showSkills && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="max-h-[80vh] w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-              <div className="flex items-center gap-2 font-semibold text-white">
-                <BookOpen className="h-4 w-4 text-indigo-400" />
-                kovin-skills (pstack Playbooks & Principles)
-              </div>
-              <button type="button" onClick={() => setShowSkills(false)} className="text-slate-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="max-h-[65vh] space-y-5 overflow-y-auto p-5 text-xs">
-              <div>
-                <h3 className="mb-2 font-semibold text-indigo-300">Playbooks（作業手順）</h3>
-                <div className="space-y-2">
-                  {(meta?.skills.playbooks ?? []).map((s) => (
-                    <div key={s.name} className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                      <div className="font-medium text-white">{s.name}</div>
-                      <div className="mt-0.5 text-slate-400">{s.description}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <h3 className="mb-2 font-semibold text-emerald-300">Principles（原則・ガードレール）</h3>
-                <div className="space-y-2">
-                  {(meta?.skills.principles ?? []).map((s) => (
-                    <div key={s.name} className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                      <div className="font-medium text-white">{s.name}</div>
-                      <div className="mt-0.5 text-slate-400">{s.description}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Skills Drawer Modal (2-pane pstack viewer + slash quick insert) */}
+      <SkillsModal
+        open={showSkills}
+        catalog={activeSkillCatalog}
+        repoLoaded={Boolean(selectedId && sessionSkills?.sessionId === selectedId && sessionSkills.repoLoaded)}
+        sessionRepo={detail?.session.repo}
+        onClose={() => setShowSkills(false)}
+        onInsertSlashCommand={handleInsertSlashFromModal}
+      />
 
       {/* Delete Session Confirmation Modal */}
       {confirmDeleteSession && (

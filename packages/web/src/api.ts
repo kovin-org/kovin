@@ -10,6 +10,7 @@ import type {
   SessionDetail,
   SessionRecord,
   SessionSearchHit,
+  SessionSkillsResponse,
   SessionUsageCompact,
   SessionUsageSummary,
   SlackChannelsResponse,
@@ -137,6 +138,16 @@ export function fetchGitHubBranches(
 
 export function fetchSessionDetail(actorId: string, sessionId: string): Promise<SessionDetail> {
   return request<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`, actorId);
+}
+
+export function fetchSessionSkills(
+  actorId: string,
+  sessionId: string,
+): Promise<SessionSkillsResponse> {
+  return request<SessionSkillsResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/skills`,
+    actorId,
+  );
 }
 
 export function searchSessions(

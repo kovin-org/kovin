@@ -43,9 +43,15 @@ export interface SubmitImageInput extends UserImageRef {
   dataBase64: string;
 }
 import {
+  formatLoadedSkillDocument,
+  loadBuiltinSkills,
+  parseLeadingSlashSkill,
+} from "@kovin/skills";
+import {
   READ_ONLY_TOOL_NAMES,
   SUBAGENT_WRITE_TOOL_NAMES,
   createKovinSandboxExtension,
+  loadMergedSkillBundleFromSandbox,
 } from "./tools.js";
 import { resolveModelContextWindow } from "./models.js";
 
@@ -145,7 +151,17 @@ interface ManagedHarness {
   seenEntryIds: Set<number>;
   startedToolCalls: Set<string>;
   toolSummaryByCallId: Map<string, string>;
-  pendingUserSubmissions: Array<{ displayText: string; images: UserImageRef[] }>;
+  pendingUserSubmissions: Array<{
+    displayText: string;
+    images: UserImageRef[];
+    activatedSkill?: {
+      name: string;
+      slug: string;
+      kind: string;
+      source: string;
+      sourceLabel: string;
+    };
+  }>;
   subagentMcpToolNames: Set<string>;
   activeTurn: boolean;
   aborted: boolean;
@@ -172,6 +188,13 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
   }
   if (name === "list_files") {
     return typeof record.dir === "string" && record.dir.trim() ? clip(record.dir) : ".";
+  }
+  if (name === "load_skill" && typeof record.name === "string") {
+    const ref =
+      typeof record.reference === "string" && record.reference.trim()
+        ? ` (ref: ${clip(record.reference, 50)})`
+        : "";
+    return `${clip(record.name, 60)}${ref}`;
   }
   if (name === "write_artifact" && typeof record.path === "string") {
     return typeof record.title === "string" && record.title.trim()
@@ -761,6 +784,7 @@ export class KovinHarnessRuntime {
         entryId: Number(entry.id),
         text,
         ...(images.length > 0 ? { images } : {}),
+        ...(pending?.activatedSkill ? { activatedSkill: pending.activatedSkill } : {}),
       });
       return;
     }
@@ -1017,14 +1041,54 @@ export class KovinHarnessRuntime {
       mimeType,
       sizeBytes,
     }));
+
+    // Explicit `/slug` skill activation: expand matching SKILL.md directly into the turn prompt
+    // while keeping the persisted/displayed user chat bubble clean.
+    let llmPromptText = trimmedContent;
+    let activatedSkill:
+      | { name: string; slug: string; kind: string; source: string; sourceLabel: string }
+      | undefined;
+    if (trimmedContent.startsWith("/")) {
+      const session = this.options.store.getSession(sessionId);
+      const bundle = await loadMergedSkillBundleFromSandbox(
+        this.options.sandboxProvider,
+        session?.sandboxId,
+        loadBuiltinSkills(),
+      );
+      const parsedSlash = parseLeadingSlashSkill(bundle, trimmedContent);
+      if (parsedSlash) {
+        const formatted = formatLoadedSkillDocument(parsedSlash.skill);
+        activatedSkill = {
+          name: parsedSlash.skill.name,
+          slug: parsedSlash.skill.slug,
+          kind: parsedSlash.skill.kind,
+          source: parsedSlash.skill.source,
+          sourceLabel: parsedSlash.skill.sourceLabel,
+        };
+        const userGoal =
+          parsedSlash.remainingPrompt ||
+          `Apply ${parsedSlash.command} (${parsedSlash.skill.name}) to the current workspace/context.`;
+        llmPromptText = [
+          `[User explicitly invoked skill \`${parsedSlash.command}\` -> \`${parsedSlash.skill.name}\`. Follow these instructions directly without needing to call \`load_skill\` again for this skill.]`,
+          "",
+          formatted.text,
+          "",
+          "---",
+          "## User Request",
+          userGoal,
+        ].join("\n");
+      }
+    }
+
     managed.pendingUserSubmissions.push({
       displayText: trimmedContent,
       images: imageRefs,
+      ...(activatedSkill ? { activatedSkill } : {}),
     });
 
     let submissionContent: string | (TextContent | ImageContent)[];
     if (images.length > 0) {
-      const promptText = trimmedContent || "添付した画像を確認してください。";
+      const promptText = llmPromptText || "添付した画像を確認してください。";
       const fileList = images
         .map((img) => `- ${img.name} (${img.mimeType}) -> /${img.path}`)
         .join("\n");
@@ -1042,7 +1106,7 @@ export class KovinHarnessRuntime {
         ),
       ];
     } else {
-      submissionContent = trimmedContent;
+      submissionContent = llmPromptText;
     }
 
     let submission;

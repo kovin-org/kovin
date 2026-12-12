@@ -16,9 +16,12 @@ import {
   type SessionTranscriptResult,
 } from "@kovin/core";
 import {
+  formatLoadedSkillDocument,
   loadBuiltinSkills,
   mergeSkillsWithRepo,
   renderSkillBundlePrompt,
+  resolveSkillByName,
+  type MergedSkillBundle,
   type RepoSkillInputs,
 } from "@kovin/skills";
 
@@ -214,7 +217,48 @@ const searchPastSessionsParams = obj({
   limit: opt(num({ description: "Maximum matching hits to return (default 15, max 40)" })),
 });
 
-async function loadRepoSkillInputsFromSandbox(
+const loadSkillParams = obj({
+  name: str({
+    description:
+      "Skill or playbook name or slash slug from the catalog (e.g. 'playbook-bugfix', 'bugfix', 'skill-unslop', 'unslop', 'how', 'architect', 'tdd', 'verify-ui')",
+  }),
+  reference: opt(
+    str({
+      description:
+        "Optional Level-3 reference file path bundled inside the skill's references/ directory (e.g. 'checklist.md')",
+    }),
+  ),
+});
+
+async function readMarkdownTreeFromSandbox(
+  sandboxProvider: SandboxProvider,
+  sandboxId: string,
+  baseDir: string,
+): Promise<Record<string, string>> {
+  const prefix = baseDir.replace(/^\/+|\/+$/g, "");
+  const files: Record<string, string> = {};
+  try {
+    const entries = await sandboxProvider.listFiles(sandboxId, prefix);
+    for (const entry of entries) {
+      if (entry.kind !== "file" || !/\.(md|txt)$/i.test(entry.path)) continue;
+      const normalized = entry.path.replace(/\\/g, "/").replace(/^\.?\//, "");
+      const relInsideBase = normalized.startsWith(`${prefix}/`)
+        ? normalized.slice(prefix.length + 1)
+        : normalized;
+      const workspacePath = `${prefix}/${relInsideBase}`;
+      try {
+        files[relInsideBase] = await sandboxProvider.readFile(sandboxId, workspacePath);
+      } catch {
+        // skip unreadable files
+      }
+    }
+  } catch {
+    // directory does not exist in sandbox
+  }
+  return files;
+}
+
+export async function loadRepoSkillInputsFromSandbox(
   sandboxProvider: SandboxProvider,
   sandboxId: string,
 ): Promise<RepoSkillInputs> {
@@ -225,30 +269,39 @@ async function loadRepoSkillInputsFromSandbox(
     agentsMd = undefined;
   }
 
-  const kovinFiles: Record<string, string> = {};
-  try {
-    const entries = await sandboxProvider.listFiles(sandboxId, ".kovin");
-    for (const entry of entries) {
-      if (entry.kind === "file" && entry.path.endsWith(".md")) {
-        const relInsideKovin = entry.path.replace(/^\.kovin\//, "");
-        try {
-          kovinFiles[relInsideKovin] = await sandboxProvider.readFile(sandboxId, entry.path);
-        } catch {
-          // skip unreadable files
-        }
-      }
-    }
-  } catch {
-    // no .kovin directory
-  }
+  const [kovinFiles, agentsSkillFiles, claudeSkillFiles] = await Promise.all([
+    readMarkdownTreeFromSandbox(sandboxProvider, sandboxId, ".kovin"),
+    readMarkdownTreeFromSandbox(sandboxProvider, sandboxId, ".agents/skills"),
+    readMarkdownTreeFromSandbox(sandboxProvider, sandboxId, ".claude/skills"),
+  ]);
 
-  return { agentsMd, kovinFiles };
+  return {
+    agentsMd,
+    kovinFiles,
+    agentsSkillFiles,
+    claudeSkillFiles,
+  };
+}
+
+export async function loadMergedSkillBundleFromSandbox(
+  sandboxProvider: SandboxProvider,
+  sandboxId?: string,
+  builtinSkills: MergedSkillBundle = loadBuiltinSkills(),
+): Promise<MergedSkillBundle> {
+  if (!sandboxId) return builtinSkills;
+  try {
+    const repoInputs = await loadRepoSkillInputsFromSandbox(sandboxProvider, sandboxId);
+    return mergeSkillsWithRepo(builtinSkills, repoInputs);
+  } catch {
+    return builtinSkills;
+  }
 }
 
 export const READ_ONLY_TOOL_NAMES = [
   "read_file",
   "list_files",
   "bash",
+  "load_skill",
   "web_search",
   "web_fetch",
   "list_past_sessions",
@@ -261,6 +314,7 @@ export const SUBAGENT_WRITE_TOOL_NAMES = [
   "edit_file",
   "list_files",
   "bash",
+  "load_skill",
   "write_artifact",
   "web_search",
   "web_fetch",
@@ -272,17 +326,22 @@ export const SUBAGENT_WRITE_TOOL_NAMES = [
 export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Extension<ToolRegistration<any>> {
   const builtinSkills = loadBuiltinSkills();
 
-  const skillsSection = section("kovin-operating-system", async () => {
-    const session = callbacks.getSession();
-    let repoInputs: RepoSkillInputs | undefined;
+  const resolveCurrentBundle = async (): Promise<MergedSkillBundle> => {
     try {
       const sandboxId = await callbacks.getSandboxId();
-      repoInputs = await loadRepoSkillInputsFromSandbox(callbacks.sandboxProvider, sandboxId);
+      return await loadMergedSkillBundleFromSandbox(
+        callbacks.sandboxProvider,
+        sandboxId,
+        builtinSkills,
+      );
     } catch {
-      repoInputs = undefined;
+      return builtinSkills;
     }
+  };
 
-    const merged = mergeSkillsWithRepo(builtinSkills, repoInputs);
+  const skillsSection = section("kovin-operating-system", async () => {
+    const session = callbacks.getSession();
+    const merged = await resolveCurrentBundle();
     const skillPrompt = renderSkillBundlePrompt(merged);
 
     const allowedRepos = callbacks.getAllowedRepos();
@@ -1025,12 +1084,55 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     },
   });
 
+  const loadSkillTool = defineTool({
+    name: "load_skill",
+    description:
+      "Load the full SKILL.md instructions (or a bundled Level-3 references/* file) for a playbook, specialized skill, or principle from the catalog (supports built-in pstack skills plus repository .kovin/, .agents/skills/, and .claude/skills/).",
+    parameters: loadSkillParams,
+    replay: "safe",
+    async execute(args) {
+      const bundle = await resolveCurrentBundle();
+      const doc = resolveSkillByName(bundle, args.name);
+      if (!doc) {
+        const available = [
+          ...bundle.playbooks.map((p) => `/${p.slug} (${p.name})`),
+          ...bundle.skills.map((s) => `/${s.slug} (${s.name})`),
+        ];
+        return {
+          output: [
+            {
+              type: "text",
+              text: `Skill "${args.name}" not found. Available playbooks & skills: ${available.join(", ")}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const formatted = formatLoadedSkillDocument(doc, args.reference);
+      return {
+        output: [{ type: "text", text: formatted.text }],
+        isError: formatted.isError,
+        details: {
+          name: doc.name,
+          slug: doc.slug,
+          kind: doc.kind,
+          source: doc.source,
+          sourceLabel: doc.sourceLabel,
+          reference: args.reference ?? null,
+          availableReferences: formatted.availableReferences,
+        },
+      };
+    },
+  });
+
   const tools: ToolRegistration<any>[] = [
     bashTool,
     readFileTool,
     writeFileTool,
     editFileTool,
     listFilesTool,
+    loadSkillTool,
     writeArtifactTool,
     exposePreviewTool,
     captureScreenshotTool,

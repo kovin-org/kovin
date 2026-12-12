@@ -1,6 +1,7 @@
 ---
 name: playbook-review
-description: Code review playbook — evaluate diffs for correctness, security boundaries, edge cases, test adequacy, and adherence to repository principles.
+slug: review
+description: Code review playbook — evaluate diffs for correctness, security boundaries, edge cases, test adequacy, and slop/maintainability. Use when reviewing a Pull Request, branch diff, or pending changes.
 kind: playbook
 ---
 

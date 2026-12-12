@@ -38,12 +38,13 @@ import {
   KovinHarnessRuntime,
   createKovinModels,
   listFeaturedProviders,
+  loadMergedSkillBundleFromSandbox,
   resolveModelContextWindow,
   type SubmitImageInput,
 } from "@kovin/harness";
 import { KovinOutboundProxy, KovinPreviewProxy } from "@kovin/proxy";
 import { DockerSandboxProvider, LocalMockSandboxProvider } from "@kovin/sandbox-docker";
-import { loadBuiltinSkills } from "@kovin/skills";
+import { loadBuiltinSkills, serializeSkillCatalog, type SerializedSkillCatalog } from "@kovin/skills";
 import {
   SlackSocketTriggerAdapter,
   type SlackLinkChallengeInput,
@@ -1048,19 +1049,46 @@ export class KovinControlPlane {
         subagentModel: this.config.llm.subagentModel,
       },
       providers,
-      skills: {
-        playbooks: skills.playbooks.map((s) => ({
-          name: s.name,
-          description: s.description,
-          kind: s.kind,
-        })),
-        principles: skills.principles.map((s) => ({
-          name: s.name,
-          description: s.description,
-          kind: s.kind,
-        })),
-      },
+      skills: serializeSkillCatalog(skills),
       mcpServers: this.mcpManager.listStatusesForActor(actor),
+    };
+  }
+
+  /**
+   * Return the merged skill catalog for a specific session (built-in pstack skills
+   * merged with repository `.kovin/`, `.agents/skills/`, `.claude/skills/`, and `AGENTS.md`
+   * when the session's sandbox is currently running). Does not wake paused sandboxes.
+   */
+  async getSessionSkills(
+    actor: Actor,
+    sessionId: string,
+  ): Promise<{ sessionId: string; repoLoaded: boolean; skills: SerializedSkillCatalog }> {
+    const session = this.requireViewAccess(actor, sessionId);
+    const builtin = loadBuiltinSkills();
+    if (!session.sandboxId) {
+      return {
+        sessionId: session.id,
+        repoLoaded: false,
+        skills: serializeSkillCatalog(builtin),
+      };
+    }
+    const status = await this.sandboxProvider.getStatus(session.sandboxId);
+    if (status !== "running") {
+      return {
+        sessionId: session.id,
+        repoLoaded: false,
+        skills: serializeSkillCatalog(builtin),
+      };
+    }
+    const merged = await loadMergedSkillBundleFromSandbox(
+      this.sandboxProvider,
+      session.sandboxId,
+      builtin,
+    );
+    return {
+      sessionId: session.id,
+      repoLoaded: true,
+      skills: serializeSkillCatalog(merged),
     };
   }
 

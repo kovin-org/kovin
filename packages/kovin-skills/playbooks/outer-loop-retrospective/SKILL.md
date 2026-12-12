@@ -1,6 +1,7 @@
 ---
 name: playbook-outer-loop
-description: Outer Loop retrospective — analyze recent kovin session transcripts for human corrections, repeated tool failures, and missing repository knowledge, then produce a focused retrospective report and/or a reviewable PR updating AGENTS.md or .kovin/ skills.
+slug: outer-loop
+description: Outer Loop retrospective — analyze recent kovin session transcripts for human corrections, repeated tool failures, and missing repository knowledge, then produce a focused retrospective report and/or a reviewable PR updating AGENTS.md, .kovin/, or kovin skills. Use for session retrospectives or self-improvement runs.
 kind: playbook
 ---
 

@@ -2448,4 +2448,170 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(olTmp, { recursive: true, force: true });
     }
   });
+
+  it("supports pstack load_skill progressive disclosure, .agents/skills Level-3 refs, /slash expansion, and RBAC session skills API", async () => {
+    const skTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-pstack-skills-test-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = skTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-sk";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-sk";
+    config.llm.subagentModel = "faux-sub";
+
+    const faux = fauxProvider({
+      provider: "faux-sk",
+      models: [{ id: "faux-main" }, { id: "faux-sub" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const sandboxProvider = new LocalMockSandboxProvider({ rootDir: path.join(skTmp, "sbx") });
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      // 1. /api/meta returns 3-layer pstack skill catalog with slugs & bodies
+      const metaRes = await app.request("/api/meta", {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(metaRes.status).toBe(200);
+      const metaBody = (await metaRes.json()) as {
+        skills: {
+          playbooks: Array<{ name: string; slug: string; body: string }>;
+          principles: Array<{ name: string; slug: string; body: string }>;
+          skills: Array<{ name: string; slug: string; body: string }>;
+        };
+      };
+      expect(metaBody.skills.playbooks.some((p) => p.slug === "refactor")).toBe(true);
+      expect(metaBody.skills.skills.some((s) => s.slug === "unslop" && s.body.includes("Unslop"))).toBe(
+        true,
+      );
+      expect(metaBody.skills.principles.some((p) => p.slug === "root-cause-first")).toBe(true);
+
+      // 2. Create employee session and place an open-standard `.agents/skills/` skill inside sandbox
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "pstack Skills Verification",
+          visibility: "team",
+          classification: "employee",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as {
+        session: { id: string; sandboxId: string };
+      };
+
+      await sandboxProvider.writeFile(
+        session.sandboxId,
+        ".agents/skills/custom-deploy/SKILL.md",
+        [
+          "---",
+          "name: custom-deploy",
+          "description: Deploy service with zero-downtime checks",
+          "---",
+          "# Custom Deploy Skill",
+          "Run canary verification and consult references/checklist.md.",
+        ].join("\n"),
+      );
+      await sandboxProvider.writeFile(
+        session.sandboxId,
+        ".agents/skills/custom-deploy/references/checklist.md",
+        "# Canary Checklist\n- Verify error rate < 0.1%\n- Verify DB migration rollback script",
+      );
+
+      // 3. GET /api/sessions/:id/skills merges repo skills and enforces RBAC
+      const partnerDenied = await app.request(`/api/sessions/${session.id}/skills`, {
+        headers: { "x-kovin-actor": "user-partner" },
+      });
+      expect(partnerDenied.status).toBe(403);
+
+      const sessSkillsRes = await app.request(`/api/sessions/${session.id}/skills`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(sessSkillsRes.status).toBe(200);
+      const sessSkills = (await sessSkillsRes.json()) as {
+        repoLoaded: boolean;
+        skills: {
+          skills: Array<{
+            name: string;
+            slug: string;
+            sourceLabel: string;
+            references: string[];
+          }>;
+        };
+      };
+      expect(sessSkills.repoLoaded).toBe(true);
+      const customDeploy = sessSkills.skills.skills.find((s) => s.slug === "custom-deploy");
+      expect(customDeploy?.sourceLabel).toBe(".agents/skills");
+      expect(customDeploy?.references).toEqual(["checklist.md"]);
+
+      // 4. Agent uses `load_skill` for builtin slug, repo Level 2, and repo Level 3 reference
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("load_skill", { name: "unslop" }),
+            fauxToolCall("load_skill", { name: "custom-deploy" }),
+            fauxToolCall("load_skill", { name: "custom-deploy", reference: "checklist.md" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Loaded unslop and custom-deploy with canary checklist."),
+        fauxAssistantMessage("Reproducing login token expiration bug using playbook-bugfix."),
+      ]);
+
+      const turn1Res = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "Check unslop and custom-deploy rules", wait: true }),
+      });
+      expect(turn1Res.status).toBe(202);
+
+      const eventsAfterTurn1 = cp.store.listEvents(session.id);
+      const loadToolEnds = eventsAfterTurn1.filter(
+        (e) => e.kind === "tool_end" && e.payload.name === "load_skill",
+      );
+      expect(loadToolEnds).toHaveLength(3);
+      expect(loadToolEnds[0].payload.isError).toBe(false);
+      expect(String(loadToolEnds[0].payload.output ?? "")).toContain("Skill: Unslop");
+      expect(loadToolEnds[1].payload.isError).toBe(false);
+      expect(String(loadToolEnds[1].payload.output ?? "")).toContain("Custom Deploy Skill");
+      expect(String(loadToolEnds[1].payload.output ?? "")).toContain("checklist.md");
+      expect(loadToolEnds[2].payload.isError).toBe(false);
+      expect(String(loadToolEnds[2].payload.output ?? "")).toContain("Verify error rate < 0.1%");
+
+      // 5. Explicit `/bugfix ...` slash invocation keeps clean user text + activatedSkill metadata
+      const turn2Res = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "/bugfix Login fails when refresh token expires",
+          wait: true,
+        }),
+      });
+      expect(turn2Res.status).toBe(202);
+
+      const userEvents = cp.store.listEvents(session.id).filter((e) => e.kind === "user");
+      const slashUserEvt = userEvents[userEvents.length - 1];
+      expect(slashUserEvt.payload.text).toBe("/bugfix Login fails when refresh token expires");
+      expect(slashUserEvt.payload.activatedSkill).toMatchObject({
+        name: "playbook-bugfix",
+        slug: "bugfix",
+        kind: "playbook",
+      });
+    } finally {
+      await cp.stop();
+      fs.rmSync(skTmp, { recursive: true, force: true });
+    }
+  });
 });
