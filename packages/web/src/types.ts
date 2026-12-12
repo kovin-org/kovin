@@ -157,6 +157,9 @@ export interface SessionRecord {
   provider: string;
   modelId: string;
   thinkingLevel?: ThinkingLevel;
+  durableConversationId?: string;
+  forkedFromSessionId?: string;
+  forkedAtEntryId?: number;
   sandboxId?: string;
   sandboxStatus: "creating" | "running" | "paused" | "stopped" | "error";
   sandboxImage: "base" | "browser";
@@ -173,6 +176,9 @@ export interface SessionEventRecord {
     | "user"
     | "assistant"
     | "assistant_delta"
+    | "thinking"
+    | "thinking_delta"
+    | "fork"
     | "tool_start"
     | "tool_end"
     | "subagent_start"

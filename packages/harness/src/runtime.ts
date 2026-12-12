@@ -19,7 +19,10 @@ import {
   UserEntry,
   createRegistry,
   type Conversation,
+  type ConversationId,
   type ConversationView,
+  type Cursor,
+  type EntryId,
   type EntryRecord,
   type LiveState,
   type Storage,
@@ -169,6 +172,7 @@ interface ManagedHarness {
   compactingActive: boolean;
   queuedMessages: QueuedTurnItem[];
   lastDeltaText: string;
+  lastDeltaThinking: string;
 }
 
 function summarizeToolArgs(name: string, args: unknown): string | undefined {
@@ -270,6 +274,22 @@ function extractTextFromContent(content: unknown): string {
     })
     .filter(Boolean)
     .join("\n");
+}
+
+function extractThinkingFromContent(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (block && typeof block === "object" && "type" in block) {
+        const typed = block as { type: string; thinking?: string };
+        if (typed.type === "thinking" && typeof typed.thinking === "string") {
+          return typed.thinking;
+        }
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function stripCompactionSummaryWrapper(raw: string): string {
@@ -412,18 +432,30 @@ export class KovinHarnessRuntime {
     );
     openedHarness = harness;
 
-    const rootConversation = await harness.root(BACKGROUND_CONTEXT, {
-      agent: {
-        model: {
-          provider: session.provider,
-          modelId: session.modelId,
+    let rootConversation: Conversation | undefined;
+    if (session.durableConversationId) {
+      const parsedId = Number(session.durableConversationId);
+      if (Number.isFinite(parsedId)) {
+        rootConversation = await harness.conversation(
+          parsedId as ConversationId,
+          BACKGROUND_CONTEXT,
+        );
+      }
+    }
+    if (!rootConversation) {
+      rootConversation = await harness.root(BACKGROUND_CONTEXT, {
+        agent: {
+          model: {
+            provider: session.provider,
+            modelId: session.modelId,
+          },
+          ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          extensions: [sandboxExtension],
         },
-        ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
-        extensions: [sandboxExtension],
-      },
-    });
+      });
+    }
 
-    // Ensure model and reasoning effort match current session config if reopened
+    // Ensure model, reasoning effort, and sandbox extension match current session config if reopened or forked
     await rootConversation.configure(
       {
         model: {
@@ -431,6 +463,7 @@ export class KovinHarnessRuntime {
           modelId: session.modelId,
         },
         ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+        extensions: [sandboxExtension],
       },
       BACKGROUND_CONTEXT,
     );
@@ -454,6 +487,7 @@ export class KovinHarnessRuntime {
       compactingActive: false,
       queuedMessages: [],
       lastDeltaText: "",
+      lastDeltaThinking: "",
     };
 
     const handleView = (view: ConversationView, isInitial: boolean) => {
@@ -484,6 +518,22 @@ export class KovinHarnessRuntime {
           }
         }
         if (live.generation?.message) {
+          const partialThinking = redactProxyTokens(
+            extractThinkingFromContent(live.generation.message.content),
+          );
+          if (partialThinking && partialThinking !== state.lastDeltaThinking) {
+            state.lastDeltaThinking = partialThinking;
+            // Stream ephemeral thinking delta without bloating SQLite event log
+            this.options.onEvent?.({
+              id: `tdelta_${Date.now()}`,
+              sessionId,
+              seq: -1,
+              kind: "thinking_delta",
+              payload: { text: partialThinking },
+              createdAt: new Date().toISOString(),
+            });
+          }
+
           const partialText = redactProxyTokens(extractTextFromContent(live.generation.message.content));
           if (partialText && partialText !== state.lastDeltaText) {
             state.lastDeltaText = partialText;
@@ -629,6 +679,8 @@ export class KovinHarnessRuntime {
     let totalInserted = 0;
 
     for (const session of this.options.store.listSessions()) {
+      // Forked sessions clone the parent's durable SQLite; skip backfill so parent turns aren't double-counted.
+      if (session.forkedFromSessionId) continue;
       if (this.options.store.countSessionUsageRecords(session.id) > 0) continue;
       const durablePath = path.join(this.options.dataDir, "durable", `${session.id}.sqlite`);
       if (!fs.existsSync(durablePath)) continue;
@@ -793,6 +845,8 @@ export class KovinHarnessRuntime {
     }
 
     if (AssistantEntry.is(entry)) {
+      state.lastDeltaText = "";
+      state.lastDeltaThinking = "";
       const msg = entry.model?.[0] as AssistantMessage | undefined;
       if (msg) {
         // Always record usage for EVERY LLM turn, including pure tool-call turns without prose text
@@ -805,6 +859,8 @@ export class KovinHarnessRuntime {
         });
       }
       const text = msg ? extractTextFromContent(msg.content).trim() : "";
+      const rawThinking = msg ? extractThinkingFromContent(msg.content).trim() : "";
+      const thinking = rawThinking ? redactProxyTokens(rawThinking).slice(0, 12_000) : "";
       const toolCalls = Array.isArray(msg?.content)
         ? msg.content
             .filter((b): b is Extract<AssistantMessage["content"][number], { type: "toolCall" }> => b.type === "toolCall")
@@ -816,14 +872,21 @@ export class KovinHarnessRuntime {
           state.toolSummaryByCallId.set(tc.id, redactProxyTokens(summary));
         }
       }
-      // Skip emitting empty assistant bubbles on pure tool-call turns
       if (text) {
         this.emitAndPersist(sessionId, "assistant", {
           entryId: Number(entry.id),
           text: redactProxyTokens(text),
+          ...(thinking ? { thinking } : {}),
           toolCalls,
           stopReason: msg?.stopReason,
           usage: msg?.usage,
+        });
+      } else if (thinking) {
+        // Persist intermediate reasoning on pure tool-call turns so users can inspect thinking steps
+        this.emitAndPersist(sessionId, "thinking", {
+          entryId: Number(entry.id),
+          thinking,
+          toolCalls,
         });
       }
       return;
@@ -864,7 +927,8 @@ export class KovinHarnessRuntime {
     const subModelId = this.options.subagentModel || session?.modelId || "gpt-6-luna";
 
     // Filter tools from installed extension so subagents cannot recursively spawn subagents
-    const snap = await harness.root(BACKGROUND_CONTEXT);
+    const snap =
+      this.managed.get(sessionId)?.rootConversation ?? (await harness.root(BACKGROUND_CONTEXT));
     const rootAgent = await snap.agent(BACKGROUND_CONTEXT);
     const subagentMcpToolNames = this.managed.get(sessionId)?.subagentMcpToolNames;
     const filteredTools = rootAgent.tools.filter(
@@ -1031,6 +1095,7 @@ export class KovinHarnessRuntime {
     managed.activeTurn = true;
     managed.aborted = false;
     managed.lastDeltaText = "";
+    managed.lastDeltaThinking = "";
 
     if (options?.emitRunningStatus !== false) {
       this.options.store.updateSession(sessionId, { status: "running" });
@@ -1397,6 +1462,149 @@ export class KovinHarnessRuntime {
     const managed = await this.ensureSessionHarness(sessionId);
     const view = await managed.rootConversation.context(BACKGROUND_CONTEXT);
     return view.messages;
+  }
+
+  /**
+   * Atomically snapshot a parent session's durable SQLite database (`VACUUM INTO`) into a new
+   * child session database and call `pi-durable`'s native `Conversation.fork(at)` so the child
+   * starts with the exact conversation context up to `atEntryId` (or the latest entry when omitted)
+   * without mutating the parent session.
+   */
+  async forkSessionDurableStorage(params: {
+    parentSessionId: string;
+    childSessionId: string;
+    atEntryId?: number;
+    provider: string;
+    modelId: string;
+    thinkingLevel?: ThinkingLevel;
+  }): Promise<{ durableConversationId?: string; atEntryId?: number }> {
+    if (this.options.useInMemoryDurableStorage) {
+      return {};
+    }
+
+    const durableDir = path.join(this.options.dataDir, "durable");
+    const parentDbPath = path.join(durableDir, `${params.parentSessionId}.sqlite`);
+    if (!fs.existsSync(parentDbPath)) {
+      if (params.atEntryId !== undefined) {
+        throw new Error(`Fork point entry #${params.atEntryId} not found in parent session.`);
+      }
+      return {};
+    }
+
+    fs.mkdirSync(durableDir, { recursive: true });
+    const childDbPath = path.join(durableDir, `${params.childSessionId}.sqlite`);
+    const cleanupChildFiles = () => {
+      for (const file of [childDbPath, `${childDbPath}-wal`, `${childDbPath}-shm`]) {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+    cleanupChildFiles();
+
+    // Atomic hot copy via VACUUM INTO (safe even while parent's WAL-mode Harness is open)
+    const srcDb = new DatabaseSync(parentDbPath);
+    try {
+      const escapedDest = childDbPath.replace(/'/g, "''");
+      srcDb.exec(`VACUUM INTO '${escapedDest}'`);
+    } finally {
+      srcDb.close();
+    }
+
+    const parentSession = this.options.store.getSession(params.parentSessionId);
+    const storage = await openNodeSqliteStorage(childDbPath);
+    const tempHarness = await Harness.open(
+      storage,
+      {
+        models: this.options.models,
+        registry: createRegistry(),
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    try {
+      let sourceConv: Conversation | undefined;
+      if (parentSession?.durableConversationId) {
+        const parsedId = Number(parentSession.durableConversationId);
+        if (Number.isFinite(parsedId)) {
+          sourceConv = await tempHarness.conversation(
+            parsedId as ConversationId,
+            BACKGROUND_CONTEXT,
+          );
+        }
+      }
+      if (!sourceConv) {
+        sourceConv = await tempHarness.root(BACKGROUND_CONTEXT);
+      }
+
+      let targetEntryId: EntryId | undefined;
+      if (params.atEntryId !== undefined) {
+        // Verify requested entryId exists on the source conversation's fork-aware history
+        let cursor: Cursor | undefined;
+        let found = false;
+        for (let pageCount = 0; pageCount < 20; pageCount++) {
+          const page = await sourceConv.entries(
+            { order: "descending" },
+            200,
+            cursor,
+            BACKGROUND_CONTEXT,
+          );
+          const match = page.items.find((e) => Number(e.id) === params.atEntryId);
+          if (match) {
+            targetEntryId = match.id;
+            found = true;
+            break;
+          }
+          if (!page.next) break;
+          cursor = page.next;
+        }
+        if (!found || targetEntryId === undefined) {
+          throw new Error(
+            `Fork point entry #${params.atEntryId} was not found in session ${params.parentSessionId}.`,
+          );
+        }
+      } else {
+        const latestPage = await sourceConv.entries(
+          { order: "descending" },
+          1,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+        if (latestPage.items.length === 0) {
+          await tempHarness.close(BACKGROUND_CONTEXT);
+          cleanupChildFiles();
+          return {};
+        }
+        targetEntryId = latestPage.items[0].id;
+      }
+
+      const forkedConv = await sourceConv.fork(
+        targetEntryId,
+        {
+          ownership: { kind: "ownerless" },
+          agent: {
+            model: {
+              provider: params.provider,
+              modelId: params.modelId,
+            },
+            ...(params.thinkingLevel ? { thinkingLevel: params.thinkingLevel } : {}),
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      await tempHarness.close(BACKGROUND_CONTEXT);
+      return {
+        durableConversationId: String(forkedConv.id),
+        atEntryId: Number(targetEntryId),
+      };
+    } catch (err) {
+      await tempHarness.close(BACKGROUND_CONTEXT).catch(() => {});
+      cleanupChildFiles();
+      throw err;
+    }
   }
 
   async closeSession(

@@ -136,6 +136,16 @@ export interface CreateSessionInput {
   images?: UserImageAttachmentInput[];
 }
 
+export interface ForkSessionInput {
+  atEntryId?: number;
+  title?: string;
+  visibility?: SessionVisibility;
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel;
+  initialPrompt?: string;
+}
+
 export interface GitHubRepoOption {
   fullName: string;
   owner: string;
@@ -1606,6 +1616,145 @@ export class KovinControlPlane {
     });
 
     return { session: updated, supportedThinkingLevels };
+  }
+
+  /**
+   * Fork an existing session (at a specific durable entryId or from its latest tip) into a new
+   * independent kovin session with its own copied durable SQLite history and isolated sandbox.
+   * Always preserves the parent's information classification to prevent classification downgrades.
+   */
+  async forkSession(
+    actor: Actor,
+    parentSessionId: string,
+    input: ForkSessionInput = {},
+    options?: { waitInitialPrompt?: boolean },
+  ): Promise<SessionRecord> {
+    const parent = this.requireViewAccess(actor, parentSessionId);
+    const nextVisibility: SessionVisibility = input.visibility ?? parent.visibility;
+    // Security invariant: never downgrade information classification when branching a conversation
+    const classification = parent.classification;
+
+    const decision = this.policyEngine.canCreateSession(actor, {
+      visibility: nextVisibility,
+      classification,
+      repo: parent.repo,
+    });
+    if (!decision.allowed) {
+      this.store.recordAuditLog({
+        sessionId: parent.id,
+        actorId: actor.id,
+        action: "session.fork",
+        target: `${parent.id} -> ${nextVisibility}:${classification}`,
+        allowed: false,
+        reason: decision.reason,
+      });
+      throw new PolicyDeniedError(decision.reason ?? "Session fork denied by policy");
+    }
+
+    const requestedProvider = input.provider?.trim();
+    const requestedModelId = input.modelId?.trim();
+    const resolvedProvider = requestedProvider || parent.provider;
+    const resolvedModelId = requestedModelId || parent.modelId;
+
+    if (
+      (requestedProvider && requestedProvider !== parent.provider) ||
+      (requestedModelId && requestedModelId !== parent.modelId)
+    ) {
+      const check = await validateModelSelection(this.models, resolvedProvider, resolvedModelId);
+      if (!check.ok) {
+        throw new BadRequestError(check.reason);
+      }
+    }
+
+    const resolvedThinkingLevel = resolveEffectiveThinkingLevel(
+      this.models,
+      resolvedProvider,
+      resolvedModelId,
+      input.thinkingLevel ?? parent.thinkingLevel ?? this.config.llm.defaultThinkingLevel,
+    );
+
+    const defaultForkTitle = parent.title.startsWith("[Fork] ")
+      ? parent.title
+      : `[Fork] ${parent.title}`;
+    const title = (input.title?.trim() || defaultForkTitle).slice(0, 120);
+
+    const child = this.store.createSession({
+      title,
+      repo: parent.repo,
+      baseBranch: parent.baseBranch,
+      visibility: nextVisibility,
+      classification,
+      ownerId: actor.id,
+      ownerName: actor.name,
+      agentName: parent.agentName,
+      provider: resolvedProvider,
+      modelId: resolvedModelId,
+      thinkingLevel: resolvedThinkingLevel,
+      forkedFromSessionId: parent.id,
+      forkedAtEntryId: input.atEntryId,
+      sandboxStatus: "creating",
+      sandboxImage: parent.sandboxImage,
+      status: "idle",
+    });
+
+    let forkResult: { durableConversationId?: string; atEntryId?: number };
+    try {
+      forkResult = await this.runtime.forkSessionDurableStorage({
+        parentSessionId: parent.id,
+        childSessionId: child.id,
+        atEntryId: input.atEntryId,
+        provider: resolvedProvider,
+        modelId: resolvedModelId,
+        thinkingLevel: resolvedThinkingLevel,
+      });
+    } catch (err) {
+      this.store.deleteSession(child.id);
+      throw new BadRequestError(err instanceof Error ? err.message : String(err));
+    }
+
+    const effectiveAtEntryId = forkResult.atEntryId ?? input.atEntryId;
+    if (forkResult.durableConversationId || effectiveAtEntryId !== undefined) {
+      this.store.updateSession(child.id, {
+        durableConversationId: forkResult.durableConversationId,
+        forkedAtEntryId: effectiveAtEntryId,
+      });
+    }
+
+    this.store.copyEventsForFork(parent.id, child.id, effectiveAtEntryId);
+    this.store.appendEvent(child.id, "fork", {
+      parentSessionId: parent.id,
+      parentTitle: parent.title,
+      ...(effectiveAtEntryId !== undefined ? { atEntryId: effectiveAtEntryId } : {}),
+    });
+
+    this.store.recordAuditLog({
+      sessionId: child.id,
+      actorId: actor.id,
+      action: "session.fork",
+      target: parent.id,
+      allowed: true,
+      reason: `Forked from ${parent.id}${effectiveAtEntryId !== undefined ? ` at entry #${effectiveAtEntryId}` : " (latest)"} (${resolvedProvider}/${resolvedModelId}${resolvedThinkingLevel ? ` · effort=${resolvedThinkingLevel}` : ""})`,
+    });
+
+    try {
+      await this.ensureSandboxForSession(child.id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.store.updateSession(child.id, { sandboxStatus: "error", status: "failed" });
+      this.store.appendEvent(child.id, "error", {
+        stage: "sandbox_create",
+        message,
+      });
+      return this.store.getSession(child.id)!;
+    }
+
+    if (input.initialPrompt?.trim()) {
+      await this.runtime.submitMessage(child.id, input.initialPrompt.trim(), {
+        wait: options?.waitInitialPrompt ?? false,
+      });
+    }
+
+    return this.store.getSession(child.id)!;
   }
 
   searchSessionsForActor(

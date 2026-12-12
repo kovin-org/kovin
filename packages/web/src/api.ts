@@ -188,6 +188,29 @@ export function createSession(
   });
 }
 
+export function forkSession(
+  actorId: string,
+  sessionId: string,
+  body: {
+    atEntryId?: number;
+    title?: string;
+    visibility?: "personal" | "team";
+    provider?: string;
+    modelId?: string;
+    thinkingLevel?: ThinkingLevel;
+    initialPrompt?: string;
+  } = {},
+): Promise<{ session: SessionRecord }> {
+  return request<{ session: SessionRecord }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/fork`,
+    actorId,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
 export function sendMessage(
   actorId: string,
   sessionId: string,

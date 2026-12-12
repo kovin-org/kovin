@@ -5,6 +5,7 @@ import {
   ArchiveRestore,
   BookOpen,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   Gauge,
   GitBranch,
   GitCompare,
+  GitFork,
   GitPullRequest,
   Globe,
   Image as ImageIcon,
@@ -63,6 +65,7 @@ import {
   fetchSessionDetail,
   fetchSessionSkills,
   fetchSessions,
+  forkSession,
   pauseSandbox,
   readArtifact,
   readWorkspaceFile,
@@ -348,6 +351,20 @@ export default function App() {
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [sessionLoadError, setSessionLoadError] = useState<{ status: number; message: string } | null>(null);
   const [streamDelta, setStreamDelta] = useState<string>("");
+  const [streamThinking, setStreamThinking] = useState<string>("");
+  const [forkModal, setForkModal] = useState<{
+    sessionId: string;
+    parentTitle: string;
+    atEntryId?: number;
+    previewText?: string;
+  } | null>(null);
+  const [forkTitle, setForkTitle] = useState<string>("");
+  const [forkVisibility, setForkVisibility] = useState<"personal" | "team">("team");
+  const [forkProvider, setForkProvider] = useState<string>("");
+  const [forkModelId, setForkModelId] = useState<string>("");
+  const [forkThinkingLevel, setForkThinkingLevel] = useState<ThinkingLevel>("medium");
+  const [forkError, setForkError] = useState<string | null>(null);
+  const [forking, setForking] = useState<boolean>(false);
   const [rightTab, setRightTab] = useState<RightTab>("overview");
   const [filterVis, setFilterVis] = useState<"all" | "team" | "personal">("all");
   const [showArchived, setShowArchived] = useState<boolean>(false);
@@ -600,10 +617,13 @@ export default function App() {
     if (!selectedId || !authStatus || !authStatus.authenticated) {
       setDetail(null);
       setStreamDelta("");
+      setStreamThinking("");
       setCompactingSession(false);
       return;
     }
 
+    setStreamDelta("");
+    setStreamThinking("");
     setCompactingSession(false);
     void loadDetail(selectedId);
 
@@ -615,6 +635,10 @@ export default function App() {
     const handleEvent = (raw: MessageEvent) => {
       try {
         const evt = JSON.parse(raw.data) as SessionEventRecord;
+        if (evt.kind === "thinking_delta") {
+          setStreamThinking(String(evt.payload.text ?? ""));
+          return;
+        }
         if (evt.kind === "assistant_delta") {
           setStreamDelta(String(evt.payload.text ?? ""));
           return;
@@ -648,6 +672,14 @@ export default function App() {
         if (evt.kind === "compaction_status") {
           setCompactingSession(Boolean(evt.payload.active));
           return;
+        }
+        if (
+          evt.kind === "assistant" ||
+          evt.kind === "thinking" ||
+          evt.kind === "tool_start" ||
+          evt.kind === "status"
+        ) {
+          setStreamThinking("");
         }
         if (evt.kind === "assistant" || evt.kind === "status") {
           setStreamDelta("");
@@ -691,6 +723,9 @@ export default function App() {
       "user",
       "assistant",
       "assistant_delta",
+      "thinking",
+      "thinking_delta",
+      "fork",
       "tool_start",
       "tool_end",
       "subagent_start",
@@ -717,7 +752,7 @@ export default function App() {
 
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [detail?.events.length, streamDelta]);
+  }, [detail?.events.length, streamDelta, streamThinking]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -957,6 +992,82 @@ export default function App() {
     },
     [selectedId, updatingThinkingLevel, effectiveActor],
   );
+
+  const forkSelectedProviderMeta = useMemo(
+    () => usableProviders.find((p) => p.id === forkProvider),
+    [usableProviders, forkProvider],
+  );
+
+  const forkModelThinkingLevels = useMemo(() => {
+    const prov = meta?.providers.find((p) => p.id === forkProvider);
+    const levels = prov?.models.find((m) => m.id === forkModelId)?.thinkingLevels;
+    if (levels && levels.length > 0) return levels;
+    if (
+      detail &&
+      forkProvider === detail.session.provider &&
+      forkModelId === detail.session.modelId
+    ) {
+      return activeSessionThinkingLevels;
+    }
+    return [];
+  }, [meta?.providers, forkProvider, forkModelId, detail, activeSessionThinkingLevels]);
+
+  const openForkModal = useCallback(
+    (atEntryId?: number, previewText?: string) => {
+      if (!detail) return;
+      const sess = detail.session;
+      const defaultTitle = sess.title.startsWith("[Fork] ")
+        ? sess.title
+        : `[Fork] ${sess.title}`;
+      setForkTitle(defaultTitle);
+      setForkVisibility(sess.visibility);
+      setForkProvider(sess.provider);
+      setForkModelId(sess.modelId);
+      setForkThinkingLevel(
+        sess.thinkingLevel ?? meta?.defaultLlm.defaultThinkingLevel ?? "medium",
+      );
+      setForkError(null);
+      setForkModal({
+        sessionId: sess.id,
+        parentTitle: sess.title,
+        atEntryId,
+        previewText,
+      });
+    },
+    [detail, meta?.defaultLlm.defaultThinkingLevel],
+  );
+
+  async function handleConfirmFork(e?: React.FormEvent) {
+    e?.preventDefault();
+    if (!forkModal || forking) return;
+    setForkError(null);
+    setForking(true);
+    try {
+      const parentSess = detail?.session;
+      const changedModel =
+        Boolean(forkProvider && forkModelId) &&
+        (!parentSess ||
+          forkProvider !== parentSess.provider ||
+          forkModelId !== parentSess.modelId);
+      const { session } = await forkSession(effectiveActor, forkModal.sessionId, {
+        ...(forkModal.atEntryId !== undefined ? { atEntryId: forkModal.atEntryId } : {}),
+        title: forkTitle.trim() || undefined,
+        visibility: forkVisibility,
+        ...(changedModel ? { provider: forkProvider, modelId: forkModelId } : {}),
+        ...(forkModelThinkingLevels.length > 0 ? { thinkingLevel: forkThinkingLevel } : {}),
+      });
+      setForkModal(null);
+      const updated = await fetchSessions(effectiveActor);
+      setSessions(updated.sessions);
+      if (updated.usageBySession) setUsageBySession(updated.usageBySession);
+      setShowArchived(false);
+      openSession(session.id);
+    } catch (err) {
+      setForkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setForking(false);
+    }
+  }
 
   async function handleAddNewImages(files: FileList | File[]) {
     const { accepted, error } = await readImagesFromFiles(files, newImages.length);
@@ -1486,8 +1597,14 @@ export default function App() {
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-xs font-medium text-slate-100">
-                                {s.title}
+                              <span className="flex min-w-0 items-center gap-1 text-xs font-medium text-slate-100">
+                                {s.forkedFromSessionId && (
+                                  <GitFork
+                                    className="h-3 w-3 shrink-0 text-emerald-400"
+                                    aria-label="分岐セッション"
+                                  />
+                                )}
+                                <span className="truncate">{s.title}</span>
                               </span>
                               {s.status === "closed" ? (
                                 <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-400">
@@ -2090,13 +2207,13 @@ export default function App() {
           ) : (
             <>
               {/* Active Session Header */}
-              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/40 px-4 py-2.5">
-                <div className="min-w-0">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/40 px-4 py-2.5">
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <StatusDot status={detail.session.status} />
                     <h2 className="truncate text-sm font-semibold text-white">{detail.session.title}</h2>
                     {detail.session.status === "closed" && (
-                      <span className="shrink-0 rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                      <span className="shrink-0 whitespace-nowrap rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
                         アーカイブ済み
                       </span>
                     )}
@@ -2105,14 +2222,16 @@ export default function App() {
                       label={classificationMap.get(detail.session.classification)?.label}
                     />
                   </div>
-                  <div className="mt-0.5 flex items-center gap-3 text-[11px] text-slate-400">
-                    <span className="inline-flex items-center gap-1">
-                      <GitBranch className="h-3 w-3" />
-                      {detail.session.repo
-                        ? `${detail.session.repo} (${detail.session.baseBranch})`
-                        : "Org 横断ワークスペース"}
+                  <div className="mt-0.5 flex min-w-0 items-center gap-2.5 text-[11px] text-slate-400">
+                    <span className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap">
+                      <GitBranch className="h-3 w-3 shrink-0" />
+                      <span className="truncate">
+                        {detail.session.repo
+                          ? `${detail.session.repo} (${detail.session.baseBranch})`
+                          : "Org 横断ワークスペース"}
+                      </span>
                     </span>
-                    <span>
+                    <span className="truncate whitespace-nowrap">
                       {detail.session.provider}/{detail.session.modelId}
                     </span>
                     {detail.usage && detail.usage.turns > 0 && (
@@ -2120,9 +2239,9 @@ export default function App() {
                         type="button"
                         onClick={() => setRightTab("overview")}
                         title="クリックして右ペインでコスト・トークン内訳を表示"
-                        className="inline-flex items-center gap-1 rounded-full border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-indigo-400/60"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-indigo-400/60"
                       >
-                        <Coins className="h-2.5 w-2.5 text-amber-400" />
+                        <Coins className="h-2.5 w-2.5 shrink-0 text-amber-400" />
                         <span>{formatUsd(detail.usage.costTotal)}</span>
                         <span className="text-slate-500">·</span>
                         <span>{formatTokens(detail.usage.totalTokens)}</span>
@@ -2136,6 +2255,19 @@ export default function App() {
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={detail.session.status === "running" || forking}
+                    title={
+                      detail.session.status === "running"
+                        ? "実行中のセッションは完了後に分岐できます"
+                        : "このセッションの現在地点から別セッションへ分岐 (Fork)"
+                    }
+                    onClick={() => openForkModal()}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 disabled:opacity-40"
+                  >
+                    <GitFork className="h-3 w-3 shrink-0" /> Fork
+                  </button>
+                  <button
+                    type="button"
                     title="このセッションの URL をコピー"
                     onClick={() => {
                       void navigator.clipboard?.writeText(window.location.href).then(() => {
@@ -2143,15 +2275,15 @@ export default function App() {
                         setTimeout(() => setCopiedUrl(false), 1800);
                       });
                     }}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
                   >
                     {copiedUrl ? (
                       <>
-                        <Check className="h-3 w-3 text-emerald-400" /> コピー済み
+                        <Check className="h-3 w-3 shrink-0 text-emerald-400" /> コピー済み
                       </>
                     ) : (
                       <>
-                        <Link2 className="h-3 w-3" /> URLコピー
+                        <Link2 className="h-3 w-3 shrink-0" /> URLコピー
                       </>
                     )}
                   </button>
@@ -2159,9 +2291,9 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => void abortSession(effectiveActor, detail.session.id)}
-                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/20"
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/20"
                     >
-                      <Square className="h-3 w-3" /> 停止
+                      <Square className="h-3 w-3 shrink-0" /> 停止
                     </button>
                   )}
                   {detail.session.status !== "closed" &&
@@ -2173,9 +2305,9 @@ export default function App() {
                             loadDetail(detail.session.id),
                           )
                         }
-                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
                       >
-                        <Play className="h-3 w-3" /> Sandbox再開
+                        <Play className="h-3 w-3 shrink-0" /> Sandbox再開
                       </button>
                     ) : (
                       <button
@@ -2185,9 +2317,9 @@ export default function App() {
                             loadDetail(detail.session.id),
                           )
                         }
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
                       >
-                        <Pause className="h-3 w-3" /> 一時停止
+                        <Pause className="h-3 w-3 shrink-0" /> 一時停止
                       </button>
                     ))}
                   {meta &&
@@ -2199,9 +2331,9 @@ export default function App() {
                             disabled={managingSession}
                             onClick={() => void handleUnarchiveSession(detail.session.id)}
                             title="アーカイブから復元"
-                            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
                           >
-                            <ArchiveRestore className="h-3 w-3" /> 復元
+                            <ArchiveRestore className="h-3 w-3 shrink-0" /> 復元
                           </button>
                         ) : (
                           <button
@@ -2209,9 +2341,9 @@ export default function App() {
                             disabled={managingSession}
                             onClick={() => void handleArchiveSession(detail.session.id)}
                             title="コンテナを停止してアーカイブ（履歴とボリュームは保持されます）"
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
                           >
-                            <Archive className="h-3 w-3" /> アーカイブ
+                            <Archive className="h-3 w-3 shrink-0" /> アーカイブ
                           </button>
                         )}
                         <button
@@ -2219,9 +2351,9 @@ export default function App() {
                           disabled={managingSession}
                           onClick={() => setConfirmDeleteSession(detail.session)}
                           title="セッション・コンテナ・ボリュームを完全削除"
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-400 hover:border-rose-500/50 hover:bg-rose-950/40 hover:text-rose-300 disabled:opacity-40"
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-400 hover:border-rose-500/50 hover:bg-rose-950/40 hover:text-rose-300 disabled:opacity-40"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Trash2 className="h-3 w-3 shrink-0" />
                         </button>
                       </>
                     )}
@@ -2231,7 +2363,7 @@ export default function App() {
               {/* Event Timeline */}
               <div className="flex-1 overflow-y-auto px-5 py-4">
                 <div className="mx-auto max-w-3xl space-y-3">
-                  {detail.events.length === 0 && !streamDelta && (
+                  {detail.events.length === 0 && !streamDelta && !streamThinking && (
                     <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
                       サンドボックスが起動しました。下の入力欄から作業を指示してください。
                     </div>
@@ -2312,6 +2444,77 @@ export default function App() {
                       );
                     }
 
+                    if (evt.kind === "thinking") {
+                      const thinkingText = String(evt.payload.thinking ?? "").trim();
+                      if (!thinkingText) return null;
+                      return (
+                        <details
+                          key={evt.id}
+                          className="group rounded-xl border border-violet-500/25 bg-violet-950/15 px-3.5 py-2 text-xs"
+                        >
+                          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-violet-200 select-none">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Brain className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+                              <span className="shrink-0 font-medium text-violet-300">思考プロセス</span>
+                              <span className="truncate text-[11px] text-violet-300/65">
+                                {thinkingText.replace(/\s+/g, " ").slice(0, 90)}
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-[10px] text-violet-400 group-open:hidden">
+                              表示 ▾
+                            </span>
+                            <span className="hidden shrink-0 text-[10px] text-violet-400 group-open:inline">
+                              閉じる ▴
+                            </span>
+                          </summary>
+                          <div className="mt-2 max-h-72 overflow-y-auto border-t border-violet-500/20 pt-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-violet-100/85">
+                            {thinkingText}
+                          </div>
+                        </details>
+                      );
+                    }
+
+                    if (evt.kind === "fork") {
+                      const parentSessionId =
+                        typeof evt.payload.parentSessionId === "string"
+                          ? evt.payload.parentSessionId
+                          : "";
+                      const parentTitle =
+                        typeof evt.payload.parentTitle === "string"
+                          ? evt.payload.parentTitle
+                          : parentSessionId;
+                      const atEntryId =
+                        typeof evt.payload.atEntryId === "number"
+                          ? evt.payload.atEntryId
+                          : undefined;
+                      return (
+                        <div
+                          key={evt.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2 text-xs text-emerald-200"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <GitFork className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <span className="font-medium">この時点から分岐しました</span>
+                            {atEntryId !== undefined && (
+                              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                                entry #{atEntryId}
+                              </span>
+                            )}
+                          </div>
+                          {parentSessionId && (
+                            <button
+                              type="button"
+                              onClick={() => openSession(parentSessionId)}
+                              className="inline-flex max-w-full items-center gap-1 truncate text-[11px] text-emerald-300 underline decoration-emerald-500/40 underline-offset-2 hover:text-emerald-100"
+                              title={`分岐元セッションを開く: ${parentTitle}`}
+                            >
+                              <span className="truncate">分岐元: {parentTitle}</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    }
+
                     if (evt.kind === "assistant") {
                       const rawText = String(evt.payload.text ?? "");
                       const text = rawText
@@ -2319,13 +2522,56 @@ export default function App() {
                         .filter((line) => !/^\[tool_call:\s*[^\]]+\]$/.test(line.trim()))
                         .join("\n")
                         .trim();
-                      if (!text) return null;
+                      const thinkingText =
+                        typeof evt.payload.thinking === "string" ? evt.payload.thinking.trim() : "";
+                      const rawEntryId = evt.payload.entryId;
+                      const entryId =
+                        typeof rawEntryId === "number" && Number.isFinite(rawEntryId) && rawEntryId > 0
+                          ? rawEntryId
+                          : undefined;
+                      if (!text && !thinkingText) return null;
                       return (
-                        <div key={evt.id} className="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
-                          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-indigo-400">
-                            <Bot className="h-3.5 w-3.5" /> kovin
+                        <div key={evt.id} className="group/asst rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
+                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium text-indigo-400">
+                              <Bot className="h-3.5 w-3.5" /> kovin
+                            </div>
+                            {entryId !== undefined && (
+                              <button
+                                type="button"
+                                disabled={detail.session.status === "running" || forking}
+                                onClick={() => openForkModal(entryId, text.slice(0, 140))}
+                                title="このメッセージ時点から別セッションへ分岐 (Fork)"
+                                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 transition hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 disabled:opacity-40"
+                              >
+                                <GitFork className="h-2.5 w-2.5" />
+                                ここから Fork
+                              </button>
+                            )}
                           </div>
-                          <MarkdownView content={text} />
+                          {thinkingText && (
+                            <details className="group/think mb-2.5 rounded-lg border border-violet-500/25 bg-violet-950/20 px-3 py-1.5 text-xs">
+                              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11px] text-violet-300 select-none">
+                                <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                                  <Brain className="h-3 w-3 shrink-0 text-violet-400" />
+                                  <span>思考プロセス</span>
+                                  <span className="truncate font-normal text-violet-300/60">
+                                    ({thinkingText.length.toLocaleString()} 文字)
+                                  </span>
+                                </span>
+                                <span className="shrink-0 text-[10px] text-violet-400 group-open/think:hidden">
+                                  表示 ▾
+                                </span>
+                                <span className="hidden shrink-0 text-[10px] text-violet-400 group-open/think:inline">
+                                  閉じる ▴
+                                </span>
+                              </summary>
+                              <div className="mt-2 max-h-72 overflow-y-auto border-t border-violet-500/20 pt-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-violet-100/85">
+                                {thinkingText}
+                              </div>
+                            </details>
+                          )}
+                          {text && <MarkdownView content={text} />}
                         </div>
                       );
                     }
@@ -2572,6 +2818,17 @@ export default function App() {
                     return null;
                   });
                   })()}
+
+                  {streamThinking && (
+                    <div className="rounded-xl border border-violet-500/35 bg-violet-950/20 px-4 py-3">
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-violet-300">
+                        <Brain className="h-3.5 w-3.5 animate-pulse text-violet-400" /> 思考中...
+                      </div>
+                      <div className="max-h-60 overflow-y-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-violet-100/85">
+                        {streamThinking}
+                      </div>
+                    </div>
+                  )}
 
                   {streamDelta && (
                     <div className="rounded-xl border border-indigo-500/30 bg-slate-900/70 px-4 py-3">
@@ -3046,6 +3303,29 @@ export default function App() {
                       <dt className="text-slate-400">開始日時</dt>
                       <dd className="text-slate-300">{formatTime(detail.session.createdAt)}</dd>
                     </div>
+                    {detail.session.forkedFromSessionId && (
+                      <div className="flex items-start justify-between gap-2 border-t border-slate-800/80 pt-2">
+                        <dt className="shrink-0 text-slate-400">分岐元</dt>
+                        <dd className="min-w-0 text-right">
+                          <button
+                            type="button"
+                            onClick={() => openSession(detail.session.forkedFromSessionId!)}
+                            className="inline-flex max-w-full items-center gap-1 text-emerald-300 underline decoration-emerald-500/40 underline-offset-2 hover:text-emerald-200"
+                          >
+                            <GitFork className="h-3 w-3 shrink-0" />
+                            <span className="truncate">
+                              {sessions.find((s) => s.id === detail.session.forkedFromSessionId)
+                                ?.title ?? detail.session.forkedFromSessionId}
+                            </span>
+                          </button>
+                          {detail.session.forkedAtEntryId !== undefined && (
+                            <div className="font-mono text-[10px] text-slate-500">
+                              entry #{detail.session.forkedAtEntryId}
+                            </div>
+                          )}
+                        </dd>
+                      </div>
+                    )}
                   </dl>
                 </div>
 
@@ -3584,6 +3864,211 @@ export default function App() {
         onClose={() => setShowSearchModal(false)}
         onSelectSession={(sid) => openSession(sid)}
       />
+
+      {/* Fork Session Modal */}
+      {forkModal && detail && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={() => !forking && setForkModal(null)}
+        >
+          <form
+            onSubmit={handleConfirmFork}
+            className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <GitFork className="h-4 w-4 text-emerald-400" />
+                <h3 className="text-sm font-semibold text-white">セッションを分岐 (Fork)</h3>
+              </div>
+              <button
+                type="button"
+                disabled={forking}
+                onClick={() => setForkModal(null)}
+                className="text-slate-400 hover:text-white disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 px-5 py-4 text-xs">
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/20 px-3.5 py-2.5 text-emerald-200">
+                <div className="flex flex-wrap items-center gap-2 font-medium">
+                  <span>
+                    {forkModal.atEntryId !== undefined
+                      ? `指定メッセージ時点 (entry #${forkModal.atEntryId}) から分岐`
+                      : "現在の最新地点から分岐"}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-emerald-200/75">
+                  元のセッションは変更されません。この時点までの会話履歴を引き継ぎ、新しい独立したサンドボックスで別方針を試せます。
+                </p>
+                {forkModal.previewText && (
+                  <div className="mt-2 truncate rounded-lg border border-emerald-500/20 bg-slate-950/70 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                    “{forkModal.previewText}”
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                  新しいセッション名
+                </label>
+                <input
+                  type="text"
+                  value={forkTitle}
+                  onChange={(e) => setForkTitle(e.target.value)}
+                  maxLength={120}
+                  placeholder="[Fork] ..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    公開範囲
+                  </label>
+                  <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setForkVisibility("team")}
+                      className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium transition ${
+                        forkVisibility === "team"
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      <Users className="h-3 w-3" /> チーム
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setForkVisibility("personal")}
+                      className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium transition ${
+                        forkVisibility === "personal"
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      <Lock className="h-3 w-3" /> 個人
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    情報区分（自動継承）
+                  </label>
+                  <div className="flex h-[34px] items-center rounded-lg border border-slate-800 bg-slate-950/60 px-2.5">
+                    <ClassificationBadge
+                      classification={detail.session.classification}
+                      label={classificationMap.get(detail.session.classification)?.label}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {usableProviders.length > 0 && (
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                      モデル
+                    </label>
+                    <select
+                      aria-label="Fork モデル"
+                      value={`${forkProvider}::${forkModelId}`}
+                      onChange={(e) => {
+                        const [p, m] = e.target.value.split("::");
+                        if (!p || !m) return;
+                        setForkProvider(p);
+                        setForkModelId(m);
+                        const nextLevels =
+                          usableProviders
+                            .find((prov) => prov.id === p)
+                            ?.models.find((mdl) => mdl.id === m)?.thinkingLevels ?? [];
+                        if (nextLevels.length > 0 && !nextLevels.includes(forkThinkingLevel)) {
+                          setForkThinkingLevel(
+                            nextLevels.includes("medium") ? "medium" : nextLevels[0],
+                          );
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    >
+                      {!forkSelectedProviderMeta?.models.some((m) => m.id === forkModelId) &&
+                        forkProvider &&
+                        forkModelId && (
+                          <option value={`${forkProvider}::${forkModelId}`}>
+                            {forkModelId} (現在)
+                          </option>
+                        )}
+                      {usableProviders.map((p) => (
+                        <optgroup key={p.id} label={p.name}>
+                          {p.models.map((m) => (
+                            <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
+                              {m.id}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {forkModelThinkingLevels.length > 0 && (
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                      推論強度 (Effort)
+                    </label>
+                    <select
+                      aria-label="Fork 推論強度"
+                      value={
+                        forkModelThinkingLevels.includes(forkThinkingLevel)
+                          ? forkThinkingLevel
+                          : forkModelThinkingLevels.includes("medium")
+                            ? "medium"
+                            : forkModelThinkingLevels[0]
+                      }
+                      onChange={(e) => setForkThinkingLevel(e.target.value as ThinkingLevel)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    >
+                      {forkModelThinkingLevels.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {EFFORT_LABELS[lvl] ?? lvl}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {forkError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-[11px] text-rose-200">
+                  {forkError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-800 bg-slate-950/60 px-5 py-3">
+              <button
+                type="button"
+                disabled={forking}
+                onClick={() => setForkModal(null)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+              >
+                キャンセル
+              </button>
+              <button
+                type="submit"
+                disabled={forking}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <GitFork className="h-3.5 w-3.5" />
+                {forking ? "分岐を作成中..." : "分岐して新しいセッションを作成"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Artifact Viewer Modal */}
       {artifactModal && (

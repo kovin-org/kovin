@@ -47,6 +47,12 @@ export interface SessionRecord {
   provider: string;
   modelId: string;
   thinkingLevel?: ThinkingLevel;
+  /** Durable pi-durable conversation ID inside `<dataDir>/durable/<id>.sqlite` (set for forked sessions; root when omitted). */
+  durableConversationId?: string;
+  /** Parent kovin session ID when this session was created via Fork. */
+  forkedFromSessionId?: string;
+  /** Durable entry ID in the parent session from which this session branched. */
+  forkedAtEntryId?: number;
   sandboxId?: string;
   sandboxStatus: SandboxStatus;
   sandboxImage: "base" | "browser";
@@ -59,6 +65,9 @@ export type SessionEventKind =
   | "user"
   | "assistant"
   | "assistant_delta"
+  | "thinking"
+  | "thinking_delta"
+  | "fork"
   | "tool_start"
   | "tool_end"
   | "subagent_start"

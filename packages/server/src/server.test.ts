@@ -2781,4 +2781,249 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(mdlTmp, { recursive: true, force: true });
     }
   });
+
+  it("persists thinking blocks (both tool-call & final turns) and forks sessions mid-conversation with RBAC & isolation", async () => {
+    const forkTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-fork-e2e-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = forkTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-fork";
+    config.llm.defaultModel = "faux-reasoner";
+    config.llm.subagentProvider = "faux-fork";
+    config.llm.subagentModel = "faux-reasoner";
+    config.github.allowedRepos = ["acme/*"];
+
+    const faux = fauxProvider({
+      provider: "faux-fork",
+      models: [{ id: "faux-reasoner", reasoning: true }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    // 1. Parent Turn 1: pure tool-call thinking step -> final assistant reply with thinking
+    // 2. Parent Turn 2: parent-only direction
+    // 3. Forked child Turn 2B: divergent branch from Turn 1
+    // 4. Forked child Turn 3: after closing/reopening durable harness
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          { type: "thinking", thinking: "First inspect the workspace files carefully." },
+          fauxToolCall("list_files", { dir: "." }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([
+        { type: "thinking", thinking: "Now summarize Turn 1 clearly for the user." },
+        { type: "text", text: "Turn 1 baseline completed." },
+      ]),
+      fauxAssistantMessage([
+        { type: "thinking", thinking: "Taking Parent Path A." },
+        { type: "text", text: "Parent Path A response." },
+      ]),
+      fauxAssistantMessage([
+        { type: "thinking", thinking: "Taking Forked Path B from Turn 1." },
+        { type: "text", text: "Forked Path B response." },
+      ]),
+      fauxAssistantMessage([
+        { type: "thinking", thinking: "Continuing forked conversation after reopen." },
+        { type: "text", text: "Forked Turn 3 after reopen." },
+      ]),
+    ]);
+
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider: new LocalMockSandboxProvider({ rootDir: path.join(forkTmp, "sbx") }),
+      enableScheduler: false,
+      startProxies: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      // Create parent session (employee team) and run Turn 1
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "Fork Parent Investigation",
+          visibility: "team",
+          classification: "employee",
+          thinkingLevel: "medium",
+          initialPrompt: "Inspect the repo for Turn 1",
+          waitInitialPrompt: true,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { session: parent } = (await createRes.json()) as {
+        session: { id: string; sandboxId?: string };
+      };
+
+      const detail1Res = await app.request(`/api/sessions/${parent.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const detail1 = (await detail1Res.json()) as {
+        events: Array<{ kind: string; payload: Record<string, unknown> }>;
+      };
+
+      // Verify standalone persisted thinking event on pure tool-call turn
+      const toolThinkingEvt = detail1.events.find((e) => e.kind === "thinking");
+      expect(toolThinkingEvt).toBeDefined();
+      expect(String(toolThinkingEvt?.payload.thinking ?? "")).toContain(
+        "First inspect the workspace files carefully.",
+      );
+
+      // Verify assistant event carries persisted thinking + entryId
+      const turn1AsstEvt = detail1.events.find(
+        (e) => e.kind === "assistant" && String(e.payload.text ?? "").includes("Turn 1 baseline"),
+      );
+      expect(turn1AsstEvt).toBeDefined();
+      expect(String(turn1AsstEvt?.payload.thinking ?? "")).toContain(
+        "Now summarize Turn 1 clearly",
+      );
+      const turn1EntryId = Number(turn1AsstEvt?.payload.entryId);
+      expect(Number.isFinite(turn1EntryId) && turn1EntryId > 0).toBe(true);
+
+      // Run Turn 2 on parent (Path A)
+      const msg2Res = await app.request(`/api/sessions/${parent.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "Go down Path A", wait: true }),
+      });
+      expect(msg2Res.status).toBe(202);
+
+      // Security check: partner cannot fork an employee-classified session -> 403
+      const deniedForkRes = await app.request(`/api/sessions/${parent.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-partner" },
+        body: JSON.stringify({ atEntryId: turn1EntryId }),
+      });
+      expect(deniedForkRes.status).toBe(403);
+
+      // Invalid fork entryId -> 400 and no orphaned session left behind
+      const beforeCount = cp.store.listSessions().length;
+      const badForkRes = await app.request(`/api/sessions/${parent.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ atEntryId: 999999 }),
+      });
+      expect(badForkRes.status).toBe(400);
+      expect(cp.store.listSessions().length).toBe(beforeCount);
+
+      // Fork parent from Turn 1 into a personal branch with higher reasoning effort
+      const forkRes = await app.request(`/api/sessions/${parent.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          atEntryId: turn1EntryId,
+          title: "Alternative Path B",
+          visibility: "personal",
+          thinkingLevel: "high",
+        }),
+      });
+      expect(forkRes.status).toBe(201);
+      const { session: child } = (await forkRes.json()) as {
+        session: {
+          id: string;
+          title: string;
+          visibility: string;
+          classification: string;
+          thinkingLevel?: string;
+          durableConversationId?: string;
+          forkedFromSessionId?: string;
+          forkedAtEntryId?: number;
+          sandboxId?: string;
+        };
+      };
+
+      expect(child.id).not.toBe(parent.id);
+      expect(child.title).toBe("Alternative Path B");
+      expect(child.visibility).toBe("personal");
+      // Classification MUST stay employee (never downgraded)
+      expect(child.classification).toBe("employee");
+      expect(child.thinkingLevel).toBe("high");
+      expect(child.forkedFromSessionId).toBe(parent.id);
+      expect(child.forkedAtEntryId).toBe(turn1EntryId);
+      expect(child.durableConversationId).toBeTruthy();
+      expect(child.sandboxId).toBeTruthy();
+      expect(child.sandboxId).not.toBe(parent.sandboxId);
+
+      // Child timeline inherits Turn 1 + fork banner, WITHOUT Parent Path A!
+      const childDetailBefore = cp.getSessionDetail(
+        { id: "user-employee", name: "Employee", role: "employee", classifications: ["partner", "employee"] },
+        child.id,
+      );
+      expect(
+        childDetailBefore.events.some(
+          (e) => e.kind === "assistant" && String(e.payload.text ?? "").includes("Turn 1 baseline"),
+        ),
+      ).toBe(true);
+      expect(
+        childDetailBefore.events.some(
+          (e) => e.kind === "assistant" && String(e.payload.text ?? "").includes("Parent Path A"),
+        ),
+      ).toBe(false);
+      const forkMarker = childDetailBefore.events.find((e) => e.kind === "fork");
+      expect(forkMarker).toBeDefined();
+      expect(forkMarker?.payload.parentSessionId).toBe(parent.id);
+      expect(forkMarker?.payload.atEntryId).toBe(turn1EntryId);
+      expect(
+        cp.store
+          .listAuditLogs(child.id)
+          .some((a) => a.action === "session.fork" && a.allowed && a.target === parent.id),
+      ).toBe(true);
+
+      // Run divergent Turn 2B on forked child
+      const childMsgRes = await app.request(`/api/sessions/${child.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "Go down Path B instead", wait: true }),
+      });
+      expect(childMsgRes.status).toBe(202);
+
+      // Close and reopen forked child's durable harness, then send Turn 3 to verify reopen via durableConversationId
+      await cp.runtime.closeSession(child.id);
+      const childMsg3Res = await app.request(`/api/sessions/${child.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "Follow up after restart", wait: true }),
+      });
+      expect(childMsg3Res.status).toBe(202);
+
+      // Verify durable transcripts are completely diverged and isolated
+      const childMsgs = await cp.runtime.getTranscriptMessages(child.id);
+      const childTranscriptStr = JSON.stringify(childMsgs);
+      expect(childTranscriptStr).toContain("Turn 1 baseline completed.");
+      expect(childTranscriptStr).toContain("Forked Path B response.");
+      expect(childTranscriptStr).toContain("Forked Turn 3 after reopen.");
+      expect(childTranscriptStr).not.toContain("Parent Path A response.");
+
+      const parentMsgs = await cp.runtime.getTranscriptMessages(parent.id);
+      const parentTranscriptStr = JSON.stringify(parentMsgs);
+      expect(parentTranscriptStr).toContain("Turn 1 baseline completed.");
+      expect(parentTranscriptStr).toContain("Parent Path A response.");
+      expect(parentTranscriptStr).not.toContain("Forked Path B response.");
+
+      // Fork from latest tip (omitting atEntryId) on a forked session (grandchild fork!)
+      const tipForkRes = await app.request(`/api/sessions/${child.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({}),
+      });
+      expect(tipForkRes.status).toBe(201);
+      const { session: grandchild } = (await tipForkRes.json()) as {
+        session: { id: string; title: string; forkedFromSessionId?: string; durableConversationId?: string };
+      };
+      expect(grandchild.forkedFromSessionId).toBe(child.id);
+      expect(grandchild.title).toBe("[Fork] Alternative Path B");
+      expect(grandchild.durableConversationId).toBeTruthy();
+      const grandchildMsgs = await cp.runtime.getTranscriptMessages(grandchild.id);
+      expect(JSON.stringify(grandchildMsgs)).toContain("Forked Turn 3 after reopen.");
+    } finally {
+      await cp.stop();
+      fs.rmSync(forkTmp, { recursive: true, force: true });
+    }
+  });
 });

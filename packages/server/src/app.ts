@@ -47,6 +47,17 @@ const updateThinkingLevelBodySchema = z.object({
   thinkingLevel: thinkingLevelSchema,
 });
 
+const forkSessionBodySchema = z.object({
+  atEntryId: z.number().int().positive().optional(),
+  title: z.string().max(200).optional(),
+  visibility: z.enum(["personal", "team"]).optional(),
+  provider: z.string().min(1).optional(),
+  modelId: z.string().min(1).optional(),
+  thinkingLevel: thinkingLevelSchema.optional(),
+  initialPrompt: z.string().optional(),
+  waitInitialPrompt: z.boolean().optional(),
+});
+
 const sendMessageBodySchema = z
   .object({
     content: z.string().default(""),
@@ -695,6 +706,21 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
       parsed.thinkingLevel,
     );
     return c.json(result);
+  });
+
+  app.post("/api/sessions/:id/fork", async (c) => {
+    const actor = c.get("actor");
+    let rawBody: unknown = {};
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      rawBody = {};
+    }
+    const parsed = forkSessionBodySchema.parse(rawBody ?? {});
+    const session = await controlPlane.forkSession(actor, c.req.param("id"), parsed, {
+      waitInitialPrompt: parsed.waitInitialPrompt,
+    });
+    return c.json({ session }, 201);
   });
 
   app.post("/api/sessions/:id/compact", async (c) => {

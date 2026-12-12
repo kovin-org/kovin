@@ -67,6 +67,9 @@ export class KovinStore {
         provider TEXT NOT NULL,
         model_id TEXT NOT NULL,
         thinking_level TEXT,
+        durable_conversation_id TEXT,
+        forked_from_session_id TEXT,
+        forked_at_entry_id INTEGER,
         sandbox_id TEXT,
         sandbox_status TEXT NOT NULL,
         sandbox_image TEXT NOT NULL,
@@ -263,6 +266,15 @@ export class KovinStore {
     if (!sessionCols.some((col) => col.name === "thinking_level")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN thinking_level TEXT;");
     }
+    if (!sessionCols.some((col) => col.name === "durable_conversation_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN durable_conversation_id TEXT;");
+    }
+    if (!sessionCols.some((col) => col.name === "forked_from_session_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN forked_from_session_id TEXT;");
+    }
+    if (!sessionCols.some((col) => col.name === "forked_at_entry_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN forked_at_entry_id INTEGER;");
+    }
     const hasLegacyPlainCol = sessionCols.some((col) => col.name === "proxy_token");
     if (hasLegacyPlainCol) {
       const legacyRows = this.db
@@ -309,6 +321,16 @@ export class KovinStore {
       provider: String(row.provider),
       modelId: String(row.model_id),
       thinkingLevel,
+      durableConversationId: row.durable_conversation_id
+        ? String(row.durable_conversation_id)
+        : undefined,
+      forkedFromSessionId: row.forked_from_session_id
+        ? String(row.forked_from_session_id)
+        : undefined,
+      forkedAtEntryId:
+        row.forked_at_entry_id !== null && row.forked_at_entry_id !== undefined
+          ? Number(row.forked_at_entry_id)
+          : undefined,
       sandboxId: row.sandbox_id ? String(row.sandbox_id) : undefined,
       sandboxStatus: row.sandbox_status as SandboxStatus,
       sandboxImage: row.sandbox_image as "base" | "browser",
@@ -326,9 +348,10 @@ export class KovinStore {
     const stmt = this.db.prepare(`
       INSERT INTO sessions (
         id, title, repo, base_branch, working_branch, visibility, classification,
-        owner_id, owner_name, agent_name, provider, model_id, thinking_level, sandbox_id,
-        sandbox_status, sandbox_image, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        owner_id, owner_name, agent_name, provider, model_id, thinking_level,
+        durable_conversation_id, forked_from_session_id, forked_at_entry_id,
+        sandbox_id, sandbox_status, sandbox_image, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       id,
@@ -344,6 +367,9 @@ export class KovinStore {
       input.provider,
       input.modelId,
       input.thinkingLevel ?? null,
+      input.durableConversationId ?? null,
+      input.forkedFromSessionId ?? null,
+      input.forkedAtEntryId ?? null,
       input.sandboxId ?? null,
       input.sandboxStatus,
       input.sandboxImage,
@@ -398,6 +424,8 @@ export class KovinStore {
         | "provider"
         | "modelId"
         | "thinkingLevel"
+        | "durableConversationId"
+        | "forkedAtEntryId"
       >
     >,
   ): SessionRecord | undefined {
@@ -415,6 +443,8 @@ export class KovinStore {
           provider = ?,
           model_id = ?,
           thinking_level = ?,
+          durable_conversation_id = ?,
+          forked_at_entry_id = ?,
           updated_at = ?
         WHERE id = ?`,
       )
@@ -427,6 +457,12 @@ export class KovinStore {
         patch.provider ?? current.provider,
         patch.modelId ?? current.modelId,
         patch.thinkingLevel !== undefined ? patch.thinkingLevel ?? null : current.thinkingLevel ?? null,
+        patch.durableConversationId !== undefined
+          ? patch.durableConversationId ?? null
+          : current.durableConversationId ?? null,
+        patch.forkedAtEntryId !== undefined
+          ? patch.forkedAtEntryId ?? null
+          : current.forkedAtEntryId ?? null,
         now,
         id,
       );
@@ -470,6 +506,74 @@ export class KovinStore {
       payload: JSON.parse(String(row.payload)) as Record<string, unknown>,
       createdAt: String(row.created_at),
     }));
+  }
+
+  /**
+   * Copy persisted timeline events from a parent session into a forked child session up to
+   * (and including) `upToEntryId` (or all copyable events when omitted). Transient `status`
+   * lifecycle banners are skipped so the child timeline starts cleanly at the fork point.
+   */
+  copyEventsForFork(
+    parentSessionId: string,
+    childSessionId: string,
+    upToEntryId?: number,
+  ): number {
+    const events = this.listEvents(parentSessionId);
+    if (events.length === 0) return 0;
+
+    let cutoffIndex = events.length - 1;
+    if (upToEntryId !== undefined && Number.isFinite(upToEntryId)) {
+      let exactMatchIdx = -1;
+      let lastLeqIdx = -1;
+      for (let i = 0; i < events.length; i++) {
+        const rawEntryId = events[i].payload?.entryId;
+        const entryNum = typeof rawEntryId === "number" ? rawEntryId : Number(rawEntryId);
+        if (Number.isFinite(entryNum)) {
+          if (entryNum === upToEntryId) {
+            exactMatchIdx = i;
+          }
+          if (entryNum <= upToEntryId) {
+            lastLeqIdx = i;
+          }
+        }
+      }
+      if (exactMatchIdx >= 0) {
+        cutoffIndex = exactMatchIdx;
+      } else if (lastLeqIdx >= 0) {
+        cutoffIndex = lastLeqIdx;
+      } else {
+        return 0;
+      }
+    }
+
+    const skipKinds = new Set<SessionEventKind>([
+      "status",
+      "assistant_delta",
+      "thinking_delta",
+      "usage",
+      "queue",
+      "compaction_status",
+    ]);
+
+    const insertStmt = this.db.prepare(
+      "INSERT INTO session_events (id, session_id, seq, kind, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    let seq = 0;
+    for (let i = 0; i <= cutoffIndex; i++) {
+      const evt = events[i];
+      if (skipKinds.has(evt.kind)) continue;
+      seq += 1;
+      const id = `evt_${crypto.randomBytes(6).toString("hex")}`;
+      insertStmt.run(
+        id,
+        childSessionId,
+        seq,
+        evt.kind,
+        JSON.stringify(evt.payload),
+        evt.createdAt,
+      );
+    }
+    return seq;
   }
 
   createSubagent(input: Omit<SubagentRecord, "id" | "createdAt" | "updatedAt">): SubagentRecord {
@@ -1683,7 +1787,7 @@ export class KovinStore {
         `SELECT seq, kind, payload, created_at
          FROM session_events
          WHERE session_id = ?
-           AND kind IN ('user', 'assistant', 'tool_end', 'compaction', 'error', 'subagent_end', 'pr')
+           AND kind IN ('user', 'assistant', 'tool_end', 'compaction', 'fork', 'error', 'subagent_end', 'pr')
          ORDER BY seq ASC`,
       )
       .all(sessionId) as Array<{
@@ -1753,6 +1857,20 @@ export class KovinStore {
           createdAt: String(row.created_at),
           reason: typeof payload.reason === "string" ? payload.reason : undefined,
           text: summaryText || undefined,
+        });
+      } else if (row.kind === "fork") {
+        if (onlyErrors) continue;
+        const parentSessionId =
+          typeof payload.parentSessionId === "string" ? payload.parentSessionId : "";
+        const parentTitle =
+          typeof payload.parentTitle === "string" ? payload.parentTitle : "";
+        const atEntryId =
+          payload.atEntryId !== undefined ? ` (entry #${String(payload.atEntryId)})` : "";
+        entries.push({
+          seq: Number(row.seq),
+          kind: "fork",
+          createdAt: String(row.created_at),
+          text: `Forked from ${parentTitle || parentSessionId}${atEntryId}`.trim(),
         });
       } else if (row.kind === "error") {
         const message =
