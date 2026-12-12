@@ -30,6 +30,7 @@ import {
   type SessionSearchHit,
   type SessionTranscriptResult,
   type SessionVisibility,
+  type ThinkingLevel,
   type TriggerAdapter,
   type TriggerSessionRequest,
   type UserImageAttachmentInput,
@@ -39,7 +40,10 @@ import {
   createKovinModels,
   listFeaturedProviders,
   loadMergedSkillBundleFromSandbox,
+  resolveEffectiveThinkingLevel,
   resolveModelContextWindow,
+  resolveSupportedThinkingLevels,
+  validateModelSelection,
   type SubmitImageInput,
 } from "@kovin/harness";
 import { KovinOutboundProxy, KovinPreviewProxy } from "@kovin/proxy";
@@ -127,6 +131,7 @@ export interface CreateSessionInput {
   sandboxImage?: "base" | "browser";
   provider?: string;
   modelId?: string;
+  thinkingLevel?: ThinkingLevel;
   initialPrompt?: string;
   images?: UserImageAttachmentInput[];
 }
@@ -1029,8 +1034,22 @@ export class KovinControlPlane {
 
   async getMeta(actor: Actor) {
     const actors = await this.authProvider.listActors();
-    const providers = await listFeaturedProviders(this.models);
+    const providers = await listFeaturedProviders(this.models, { onlyConfigured: true });
     const skills = loadBuiltinSkills();
+
+    // Ensure defaultLlm exposed to UI resolves to an actually usable provider/model when possible
+    let defaultProvider = this.config.llm.defaultProvider;
+    let defaultModelId = this.config.llm.defaultModel;
+    const configuredDefaultProvider = providers.find((p) => p.id === defaultProvider);
+    if (configuredDefaultProvider) {
+      if (!configuredDefaultProvider.models.some((m) => m.id === defaultModelId)) {
+        defaultModelId = configuredDefaultProvider.models[0]?.id ?? defaultModelId;
+      }
+    } else if (providers.length > 0) {
+      defaultProvider = providers[0].id;
+      defaultModelId = providers[0].models[0]?.id ?? defaultModelId;
+    }
+
     return {
       actor,
       actors,
@@ -1043,8 +1062,15 @@ export class KovinControlPlane {
       protectedBranches: this.config.github.protectedBranches,
       allowedConnectDomains: this.config.proxy.allowedConnectDomains,
       defaultLlm: {
-        provider: this.config.llm.defaultProvider,
-        modelId: this.config.llm.defaultModel,
+        provider: defaultProvider,
+        modelId: defaultModelId,
+        defaultThinkingLevel:
+          resolveEffectiveThinkingLevel(
+            this.models,
+            defaultProvider,
+            defaultModelId,
+            this.config.llm.defaultThinkingLevel,
+          ) ?? this.config.llm.defaultThinkingLevel,
         subagentProvider: this.config.llm.subagentProvider,
         subagentModel: this.config.llm.subagentModel,
       },
@@ -1420,6 +1446,22 @@ export class KovinControlPlane {
       throw new PolicyDeniedError(decision.reason ?? "Session creation denied by policy");
     }
 
+    const resolvedProvider = input.provider?.trim() || this.config.llm.defaultProvider;
+    const resolvedModelId = input.modelId?.trim() || this.config.llm.defaultModel;
+    if (input.provider?.trim() || input.modelId?.trim()) {
+      const check = await validateModelSelection(this.models, resolvedProvider, resolvedModelId);
+      if (!check.ok) {
+        throw new BadRequestError(check.reason);
+      }
+    }
+
+    const resolvedThinkingLevel = resolveEffectiveThinkingLevel(
+      this.models,
+      resolvedProvider,
+      resolvedModelId,
+      input.thinkingLevel ?? this.config.llm.defaultThinkingLevel,
+    );
+
     const session = this.store.createSession({
       title: deriveSessionTitle(input),
       repo: cleanRepo,
@@ -1429,8 +1471,9 @@ export class KovinControlPlane {
       ownerId: actor.id,
       ownerName: actor.name,
       agentName: "kovin",
-      provider: input.provider ?? this.config.llm.defaultProvider,
-      modelId: input.modelId ?? this.config.llm.defaultModel,
+      provider: resolvedProvider,
+      modelId: resolvedModelId,
+      thinkingLevel: resolvedThinkingLevel,
       sandboxStatus: "creating",
       sandboxImage: input.sandboxImage ?? "base",
       status: "idle",
@@ -1499,7 +1542,70 @@ export class KovinControlPlane {
         defaultModelId: session.modelId,
       }),
       queuedMessages: this.runtime.listQueuedMessages(sessionId),
+      supportedThinkingLevels: resolveSupportedThinkingLevels(
+        this.models,
+        session.provider,
+        session.modelId,
+      ),
     };
+  }
+
+  async updateSessionThinkingLevel(
+    actor: Actor,
+    sessionId: string,
+    thinkingLevel: ThinkingLevel,
+  ): Promise<{ session: SessionRecord; supportedThinkingLevels: ThinkingLevel[] }> {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to update this session.");
+    }
+    if (session.status === "closed") {
+      throw new BadRequestError("Archived sessions cannot be updated. Unarchive the session first.");
+    }
+    const supportedThinkingLevels = resolveSupportedThinkingLevels(
+      this.models,
+      session.provider,
+      session.modelId,
+    );
+    if (supportedThinkingLevels.length === 0) {
+      throw new BadRequestError(
+        `Model "${session.modelId}" does not support configurable reasoning effort.`,
+      );
+    }
+    const effective = resolveEffectiveThinkingLevel(
+      this.models,
+      session.provider,
+      session.modelId,
+      thinkingLevel,
+    );
+    if (!effective) {
+      throw new BadRequestError(
+        `Model "${session.modelId}" does not support reasoning effort "${thinkingLevel}".`,
+      );
+    }
+
+    const updated = this.store.updateSession(sessionId, { thinkingLevel: effective })!;
+    await this.runtime.setSessionThinkingLevel(sessionId, effective);
+
+    this.store.recordAuditLog({
+      sessionId,
+      actorId: actor.id,
+      action: "session.thinking_level",
+      target: `${session.provider}/${session.modelId}`,
+      allowed: true,
+      reason: `Updated reasoning effort: ${session.thinkingLevel ?? "(default)"} -> ${effective}`,
+    });
+
+    this.broadcast(sessionId, {
+      id: `effort_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId,
+      seq: -1,
+      kind: "status",
+      payload: { status: updated.status, thinkingLevel: effective },
+      createdAt: new Date().toISOString(),
+    });
+
+    return { session: updated, supportedThinkingLevels };
   }
 
   searchSessionsForActor(
@@ -2368,6 +2474,19 @@ export class KovinControlPlane {
       throw new BadRequestError(err instanceof Error ? err.message : String(err));
     }
 
+    const jobProvider = input.provider?.trim() || undefined;
+    const jobModelId = input.modelId?.trim() || undefined;
+    if (jobProvider || jobModelId) {
+      const check = await validateModelSelection(
+        this.models,
+        jobProvider ?? this.config.llm.defaultProvider,
+        jobModelId ?? this.config.llm.defaultModel,
+      );
+      if (!check.ok) {
+        throw new BadRequestError(check.reason);
+      }
+    }
+
     const enabled = input.enabled ?? true;
     const job = this.store.createScheduledJob({
       name,
@@ -2378,8 +2497,8 @@ export class KovinControlPlane {
       baseBranch: input.baseBranch?.trim() || "main",
       visibility: input.visibility,
       classification: input.classification,
-      provider: input.provider?.trim() || undefined,
-      modelId: input.modelId?.trim() || undefined,
+      provider: jobProvider,
+      modelId: jobModelId,
       slackChannelId: slackTarget.channelId,
       slackChannelName: slackTarget.channelName,
       prompt,
@@ -2438,6 +2557,21 @@ export class KovinControlPlane {
     });
     if (!decision.allowed) {
       throw new PolicyDeniedError(decision.reason ?? "Scheduled job update denied by policy.");
+    }
+
+    if (patch.provider !== undefined || patch.modelId !== undefined) {
+      const nextProvider =
+        (patch.provider !== undefined ? patch.provider.trim() : existing.provider) ||
+        this.config.llm.defaultProvider;
+      const nextModelId =
+        (patch.modelId !== undefined ? patch.modelId.trim() : existing.modelId) ||
+        this.config.llm.defaultModel;
+      if ((patch.provider && patch.provider.trim()) || (patch.modelId && patch.modelId.trim())) {
+        const check = await validateModelSelection(this.models, nextProvider, nextModelId);
+        if (!check.ok) {
+          throw new BadRequestError(check.reason);
+        }
+      }
     }
 
     const rawSlackChannelId =

@@ -14,6 +14,7 @@ import type {
   SessionUsageCompact,
   SessionUsageSummary,
   SlackChannelsResponse,
+  ThinkingLevel,
   UsageAnalyticsResponse,
   UserImageAttachmentInput,
   WorkspaceChangesResponse,
@@ -176,6 +177,7 @@ export function createSession(
     sandboxImage?: "base" | "browser";
     provider?: string;
     modelId?: string;
+    thinkingLevel?: ThinkingLevel;
     initialPrompt?: string;
     images?: UserImageAttachmentInput[];
   },
@@ -337,6 +339,21 @@ export function archiveSession(
     `/api/sessions/${encodeURIComponent(sessionId)}/archive`,
     actorId,
     { method: "POST" },
+  );
+}
+
+export function updateSessionThinkingLevel(
+  actorId: string,
+  sessionId: string,
+  thinkingLevel: ThinkingLevel,
+): Promise<{ session: SessionRecord; supportedThinkingLevels: ThinkingLevel[] }> {
+  return request<{ session: SessionRecord; supportedThinkingLevels: ThinkingLevel[] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/thinking-level`,
+    actorId,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ thinkingLevel }),
+    },
   );
 }
 

@@ -26,6 +26,8 @@ const userImageAttachmentSchema = z.object({
   dataBase64: z.string().min(1).max(7_500_000),
 });
 
+const thinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
 const createSessionBodySchema = z.object({
   title: z.string().max(200).optional(),
   repo: z.string().max(200).optional(),
@@ -35,9 +37,14 @@ const createSessionBodySchema = z.object({
   sandboxImage: z.enum(["base", "browser"]).optional(),
   provider: z.string().min(1).optional(),
   modelId: z.string().min(1).optional(),
+  thinkingLevel: thinkingLevelSchema.optional(),
   initialPrompt: z.string().optional(),
   images: z.array(userImageAttachmentSchema).max(4).optional(),
   waitInitialPrompt: z.boolean().optional(),
+});
+
+const updateThinkingLevelBodySchema = z.object({
+  thinkingLevel: thinkingLevelSchema,
 });
 
 const sendMessageBodySchema = z
@@ -677,6 +684,17 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const actor = c.get("actor");
     await controlPlane.abortSession(actor, c.req.param("id"));
     return c.json({ ok: true });
+  });
+
+  app.patch("/api/sessions/:id/thinking-level", async (c) => {
+    const actor = c.get("actor");
+    const parsed = updateThinkingLevelBodySchema.parse(await c.req.json());
+    const result = await controlPlane.updateSessionThinkingLevel(
+      actor,
+      c.req.param("id"),
+      parsed.thinkingLevel,
+    );
+    return c.json(result);
   });
 
   app.post("/api/sessions/:id/compact", async (c) => {

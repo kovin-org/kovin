@@ -8,6 +8,18 @@ export type SessionStatus = "idle" | "running" | "paused" | "failed" | "closed";
 
 export type SandboxStatus = "creating" | "running" | "paused" | "stopped" | "error";
 
+export const THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
 export interface Actor {
   id: string;
   name: string;
@@ -34,6 +46,7 @@ export interface SessionRecord {
   agentName: string;
   provider: string;
   modelId: string;
+  thinkingLevel?: ThinkingLevel;
   sandboxId?: string;
   sandboxStatus: SandboxStatus;
   sandboxImage: "base" | "browser";

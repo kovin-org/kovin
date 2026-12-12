@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hashProxyToken, redactProxyTokens } from "./policy.js";
+import { THINKING_LEVELS } from "./types.js";
 import type {
   ArtifactRecord,
   AuditLogRecord,
@@ -26,6 +27,7 @@ import type {
   SessionUsageCompact,
   SessionUsageSummary,
   SubagentRecord,
+  ThinkingLevel,
   TopSessionUsage,
   UsageAnalytics,
   UsageRecordInput,
@@ -64,6 +66,7 @@ export class KovinStore {
         agent_name TEXT NOT NULL,
         provider TEXT NOT NULL,
         model_id TEXT NOT NULL,
+        thinking_level TEXT,
         sandbox_id TEXT,
         sandbox_status TEXT NOT NULL,
         sandbox_image TEXT NOT NULL,
@@ -257,6 +260,9 @@ export class KovinStore {
     if (!hasHashCol) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN proxy_token_hash TEXT;");
     }
+    if (!sessionCols.some((col) => col.name === "thinking_level")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN thinking_level TEXT;");
+    }
     const hasLegacyPlainCol = sessionCols.some((col) => col.name === "proxy_token");
     if (hasLegacyPlainCol) {
       const legacyRows = this.db
@@ -285,6 +291,10 @@ export class KovinStore {
 
   private mapSession(row: Record<string, unknown>): SessionRecord {
     const rawRepo = row.repo ? String(row.repo).trim() : "";
+    const rawThinking = row.thinking_level ? String(row.thinking_level).trim() : "";
+    const thinkingLevel = (THINKING_LEVELS as readonly string[]).includes(rawThinking)
+      ? (rawThinking as ThinkingLevel)
+      : undefined;
     return {
       id: String(row.id),
       title: String(row.title),
@@ -298,6 +308,7 @@ export class KovinStore {
       agentName: String(row.agent_name),
       provider: String(row.provider),
       modelId: String(row.model_id),
+      thinkingLevel,
       sandboxId: row.sandbox_id ? String(row.sandbox_id) : undefined,
       sandboxStatus: row.sandbox_status as SandboxStatus,
       sandboxImage: row.sandbox_image as "base" | "browser",
@@ -315,9 +326,9 @@ export class KovinStore {
     const stmt = this.db.prepare(`
       INSERT INTO sessions (
         id, title, repo, base_branch, working_branch, visibility, classification,
-        owner_id, owner_name, agent_name, provider, model_id, sandbox_id,
+        owner_id, owner_name, agent_name, provider, model_id, thinking_level, sandbox_id,
         sandbox_status, sandbox_image, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       id,
@@ -332,6 +343,7 @@ export class KovinStore {
       input.agentName,
       input.provider,
       input.modelId,
+      input.thinkingLevel ?? null,
       input.sandboxId ?? null,
       input.sandboxStatus,
       input.sandboxImage,
@@ -378,7 +390,14 @@ export class KovinStore {
     patch: Partial<
       Pick<
         SessionRecord,
-        "title" | "workingBranch" | "sandboxId" | "sandboxStatus" | "status" | "provider" | "modelId"
+        | "title"
+        | "workingBranch"
+        | "sandboxId"
+        | "sandboxStatus"
+        | "status"
+        | "provider"
+        | "modelId"
+        | "thinkingLevel"
       >
     >,
   ): SessionRecord | undefined {
@@ -395,6 +414,7 @@ export class KovinStore {
           status = ?,
           provider = ?,
           model_id = ?,
+          thinking_level = ?,
           updated_at = ?
         WHERE id = ?`,
       )
@@ -406,6 +426,7 @@ export class KovinStore {
         patch.status ?? current.status,
         patch.provider ?? current.provider,
         patch.modelId ?? current.modelId,
+        patch.thinkingLevel !== undefined ? patch.thinkingLevel ?? null : current.thinkingLevel ?? null,
         now,
         id,
       );

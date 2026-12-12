@@ -29,6 +29,8 @@ export interface ClassificationInfo {
   level: number;
 }
 
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface ProviderSummary {
   id: string;
   name: string;
@@ -37,7 +39,12 @@ export interface ProviderSummary {
   authType?: "api_key" | "oauth";
   supportsOAuth: boolean;
   supportsApiKey: boolean;
-  models: Array<{ id: string; name: string; contextWindow?: number }>;
+  models: Array<{
+    id: string;
+    name: string;
+    contextWindow?: number;
+    thinkingLevels?: ThinkingLevel[];
+  }>;
 }
 
 export interface SkillMeta {
@@ -127,6 +134,7 @@ export interface KovinMeta {
   defaultLlm: {
     provider: string;
     modelId: string;
+    defaultThinkingLevel?: ThinkingLevel;
     subagentProvider: string;
     subagentModel: string;
   };
@@ -148,6 +156,7 @@ export interface SessionRecord {
   agentName: string;
   provider: string;
   modelId: string;
+  thinkingLevel?: ThinkingLevel;
   sandboxId?: string;
   sandboxStatus: "creating" | "running" | "paused" | "stopped" | "error";
   sandboxImage: "base" | "browser";
@@ -455,4 +464,5 @@ export interface SessionDetail {
   auditLogs: AuditLogRecord[];
   usage?: SessionUsageSummary;
   queuedMessages?: QueuedMessageRecord[];
+  supportedThinkingLevels?: ThinkingLevel[];
 }

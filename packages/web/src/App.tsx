@@ -13,6 +13,7 @@ import {
   ExternalLink,
   FileCode2,
   FileText,
+  Gauge,
   GitBranch,
   GitCompare,
   GitPullRequest,
@@ -70,6 +71,7 @@ import {
   sendMessage,
   unarchiveSession,
   unlinkIdentity,
+  updateSessionThinkingLevel,
 } from "./api.ts";
 import { CodeView, DiffView } from "./DiffView.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
@@ -98,6 +100,7 @@ import type {
   SessionSkillsResponse,
   SessionUsageCompact,
   SessionUsageSummary,
+  ThinkingLevel,
   UserImageAttachmentInput,
   UserImageRef,
   WorkspaceFileContentResponse,
@@ -105,6 +108,16 @@ import type {
 } from "./types.ts";
 
 type RightTab = "overview" | "changes" | "subagents" | "outputs" | "audit";
+
+const EFFORT_LABELS: Record<ThinkingLevel, string> = {
+  off: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "X-High",
+  max: "Max",
+};
 
 const MAX_USER_IMAGES = 4;
 const MAX_USER_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -377,6 +390,8 @@ export default function App() {
   const [newClassification, setNewClassification] = useState<string>("employee");
   const [newProvider, setNewProvider] = useState<string>("");
   const [newModelId, setNewModelId] = useState<string>("");
+  const [newThinkingLevel, setNewThinkingLevel] = useState<ThinkingLevel>("medium");
+  const [updatingThinkingLevel, setUpdatingThinkingLevel] = useState<boolean>(false);
   const [newPrompt, setNewPrompt] = useState("");
   const [newImages, setNewImages] = useState<DraftImage[]>([]);
   const [newDragOver, setNewDragOver] = useState(false);
@@ -477,10 +492,6 @@ export default function App() {
       setSessions(s.sessions);
       setUsageBySession(s.usageBySession ?? {});
       setGlobalError(null);
-      if (!newProvider && m.defaultLlm.provider) {
-        setNewProvider(m.defaultLlm.provider);
-        setNewModelId(m.defaultLlm.modelId);
-      }
       // Adjust default classification for current persona if current choice isn't held
       if (!m.actor.classifications.includes(newClassification)) {
         const held = m.classifications.filter((c) => m.actor.classifications.includes(c.id));
@@ -490,7 +501,7 @@ export default function App() {
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : String(err));
     }
-  }, [newClassification, newProvider]);
+  }, [newClassification]);
 
   const effectiveActor = authStatus?.provider === "oidc" ? "" : actorId;
 
@@ -849,9 +860,102 @@ export default function App() {
     return meta.classifications.filter((c) => meta.actor.classifications.includes(c.id));
   }, [meta]);
 
+  const usableProviders = useMemo(
+    () => (meta?.providers ?? []).filter((p) => p.configured && p.models.length > 0),
+    [meta?.providers],
+  );
+
   const selectedProviderMeta = useMemo(
-    () => meta?.providers.find((p) => p.id === newProvider),
-    [meta, newProvider],
+    () => usableProviders.find((p) => p.id === newProvider) ?? usableProviders[0],
+    [usableProviders, newProvider],
+  );
+
+  // Keep (newProvider, newModelId) strictly within currently authenticated/usable providers & models
+  const defaultLlmProvider = meta?.defaultLlm.provider;
+  const defaultLlmModelId = meta?.defaultLlm.modelId;
+  useEffect(() => {
+    if (usableProviders.length === 0) {
+      setNewProvider("");
+      setNewModelId("");
+      return;
+    }
+    const currentProv = usableProviders.find((p) => p.id === newProvider);
+    if (currentProv) {
+      if (!currentProv.models.some((m) => m.id === newModelId)) {
+        const fallbackModel =
+          currentProv.id === defaultLlmProvider &&
+          defaultLlmModelId &&
+          currentProv.models.some((m) => m.id === defaultLlmModelId)
+            ? defaultLlmModelId
+            : currentProv.models[0].id;
+        setNewModelId(fallbackModel);
+      }
+      return;
+    }
+    const preferredProv =
+      usableProviders.find((p) => p.id === defaultLlmProvider) ?? usableProviders[0];
+    const preferredModel =
+      preferredProv.id === defaultLlmProvider &&
+      defaultLlmModelId &&
+      preferredProv.models.some((m) => m.id === defaultLlmModelId)
+        ? defaultLlmModelId
+        : preferredProv.models[0].id;
+    setNewProvider(preferredProv.id);
+    setNewModelId(preferredModel);
+  }, [usableProviders, newProvider, newModelId, defaultLlmProvider, defaultLlmModelId]);
+
+  const selectedModelMeta = useMemo(
+    () => selectedProviderMeta?.models.find((m) => m.id === newModelId),
+    [selectedProviderMeta, newModelId],
+  );
+  const selectedModelThinkingLevels = selectedModelMeta?.thinkingLevels ?? [];
+  const defaultThinkingLevel = meta?.defaultLlm.defaultThinkingLevel;
+
+  // Keep newThinkingLevel strictly within the currently selected model's supported levels
+  useEffect(() => {
+    if (selectedModelThinkingLevels.length === 0) return;
+    if (!selectedModelThinkingLevels.includes(newThinkingLevel)) {
+      const preferred =
+        defaultThinkingLevel && selectedModelThinkingLevels.includes(defaultThinkingLevel)
+          ? defaultThinkingLevel
+          : selectedModelThinkingLevels.includes("medium")
+            ? "medium"
+            : selectedModelThinkingLevels[0];
+      setNewThinkingLevel(preferred);
+    }
+  }, [selectedModelThinkingLevels, newThinkingLevel, defaultThinkingLevel]);
+
+  const activeSessionThinkingLevels = useMemo(() => {
+    if (!detail) return [];
+    if (detail.supportedThinkingLevels && detail.supportedThinkingLevels.length > 0) {
+      return detail.supportedThinkingLevels;
+    }
+    const prov = meta?.providers.find((p) => p.id === detail.session.provider);
+    return prov?.models.find((m) => m.id === detail.session.modelId)?.thinkingLevels ?? [];
+  }, [detail, meta?.providers]);
+
+  const handleChangeSessionThinkingLevel = useCallback(
+    async (nextLevel: ThinkingLevel) => {
+      if (!selectedId || updatingThinkingLevel) return;
+      setUpdatingThinkingLevel(true);
+      try {
+        const res = await updateSessionThinkingLevel(effectiveActor, selectedId, nextLevel);
+        setDetail((prev) =>
+          prev && prev.session.id === selectedId
+            ? {
+                ...prev,
+                session: res.session,
+                supportedThinkingLevels: res.supportedThinkingLevels,
+              }
+            : prev,
+        );
+      } catch (err) {
+        setGlobalError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUpdatingThinkingLevel(false);
+      }
+    },
+    [selectedId, updatingThinkingLevel, effectiveActor],
   );
 
   async function handleAddNewImages(files: FileList | File[]) {
@@ -889,6 +993,8 @@ export default function App() {
         sandboxImage: "base",
         provider: newProvider || undefined,
         modelId: newModelId || undefined,
+        thinkingLevel:
+          selectedModelThinkingLevels.length > 0 ? newThinkingLevel : undefined,
         initialPrompt: newPrompt.trim() || undefined,
         images: toImageInputs(newImages),
       });
@@ -1744,7 +1850,81 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Advanced options toggle (Model / Custom Branch) */}
+                      {/* Direct Usable Model Picker Pill */}
+                      {usableProviders.length > 0 ? (
+                        <div
+                          title={`認証済みの利用可能なモデルのみ選択できます (${newProvider})`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                        >
+                          <Bot className="h-3 w-3 shrink-0 text-indigo-400" />
+                          <select
+                            aria-label="使用モデル"
+                            value={`${newProvider}::${newModelId}`}
+                            onChange={(e) => {
+                              const [pId, mId] = e.target.value.split("::");
+                              if (pId) setNewProvider(pId);
+                              if (mId) setNewModelId(mId);
+                            }}
+                            className="max-w-[165px] bg-transparent font-mono text-[11px] text-slate-100 focus:outline-none"
+                          >
+                            {usableProviders.length === 1
+                              ? usableProviders[0].models.map((m) => (
+                                  <option
+                                    key={m.id}
+                                    value={`${usableProviders[0].id}::${m.id}`}
+                                    className="bg-slate-900 text-slate-100"
+                                  >
+                                    {m.id}
+                                  </option>
+                                ))
+                              : usableProviders.map((p) => (
+                                  <optgroup key={p.id} label={p.id} className="bg-slate-900 text-slate-300">
+                                    {p.models.map((m) => (
+                                      <option
+                                        key={`${p.id}::${m.id}`}
+                                        value={`${p.id}::${m.id}`}
+                                        className="bg-slate-900 text-slate-100"
+                                      >
+                                        {m.id}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                ))}
+                          </select>
+                        </div>
+                      ) : (
+                        <span
+                          title="認証済みの LLM プロバイダがありません。kovin login または API キーを設定してください"
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200"
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
+                          <span>LLM 未認証</span>
+                        </span>
+                      )}
+
+                      {/* Direct Effort (ThinkingLevel) Picker Pill */}
+                      {selectedModelThinkingLevels.length > 0 && (
+                        <div
+                          title="推論強度（Reasoning Effort）— セッション開始後も途中で変更できます"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                        >
+                          <Gauge className="h-3 w-3 shrink-0 text-sky-400" />
+                          <select
+                            aria-label="推論強度"
+                            value={newThinkingLevel}
+                            onChange={(e) => setNewThinkingLevel(e.target.value as ThinkingLevel)}
+                            className="bg-transparent font-mono text-[11px] text-slate-100 focus:outline-none"
+                          >
+                            {selectedModelThinkingLevels.map((lvl) => (
+                              <option key={lvl} value={lvl} className="bg-slate-900 text-slate-100">
+                                {EFFORT_LABELS[lvl] ?? lvl}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {/* Advanced options toggle (Model details / Custom Branch) */}
                       <button
                         type="button"
                         onClick={() => setShowAdvanced((v) => !v)}
@@ -1755,7 +1935,7 @@ export default function App() {
                         }`}
                       >
                         <Settings2 className="h-3 w-3" />
-                        <span>モデル・詳細</span>
+                        <span>詳細</span>
                         {showAdvanced ? (
                           <ChevronUp className="h-3 w-3" />
                         ) : (
@@ -1766,7 +1946,11 @@ export default function App() {
 
                     <button
                       type="submit"
-                      disabled={creating || (!newPrompt.trim() && newImages.length === 0 && !newRepo.trim())}
+                      disabled={
+                        creating ||
+                        usableProviders.length === 0 ||
+                        (!newPrompt.trim() && newImages.length === 0 && !newRepo.trim())
+                      }
                       className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 disabled:opacity-40"
                     >
                       <Send className="h-3.5 w-3.5" />
@@ -1778,42 +1962,88 @@ export default function App() {
                   {showAdvanced && (
                     <div className="space-y-3 rounded-b-2xl border-t border-slate-800 bg-slate-950/80 p-4 text-xs">
                       <div>
-                        <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                          モデル ({newProvider || meta?.defaultLlm.provider})
-                        </label>
-                        <div className="flex gap-2">
-                          <select
-                            aria-label="LLM プロバイダ"
-                            value={newProvider}
-                            onChange={(e) => {
-                              const pId = e.target.value;
-                              setNewProvider(pId);
-                              const firstModel =
-                                meta?.providers.find((p) => p.id === pId)?.models[0]?.id ?? "";
-                              setNewModelId(firstModel);
-                            }}
-                            className="w-1/2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
-                          >
-                            {(meta?.providers ?? []).map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.id} {p.configured ? "✓" : ""}
-                              </option>
-                            ))}
-                          </select>
-                          <select
-                            aria-label="モデル"
-                            value={newModelId}
-                            onChange={(e) => setNewModelId(e.target.value)}
-                            className="w-1/2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
-                          >
-                            {(selectedProviderMeta?.models ?? []).map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.id}
-                              </option>
-                            ))}
-                          </select>
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <label className="text-[11px] font-medium text-slate-400">
+                            利用可能なモデル（認証済みプロバイダのみ）
+                          </label>
+                          {selectedProviderMeta && (
+                            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                              <Check className="h-2.5 w-2.5" />
+                              {selectedProviderMeta.id}
+                              {selectedProviderMeta.authType === "oauth"
+                                ? " (OAuth)"
+                                : selectedProviderMeta.authType === "api_key"
+                                  ? " (API Key)"
+                                  : ""}
+                            </span>
+                          )}
                         </div>
+                        {usableProviders.length === 0 ? (
+                          <div className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+                            認証済みの LLM プロバイダがありません。<code className="rounded bg-slate-900 px-1">kovin login</code> を実行するか、API キー環境変数を設定してください。
+                          </div>
+                        ) : (
+                          <div className="flex gap-2">
+                            {usableProviders.length > 1 && (
+                              <select
+                                aria-label="LLM プロバイダ"
+                                value={newProvider}
+                                onChange={(e) => {
+                                  const pId = e.target.value;
+                                  setNewProvider(pId);
+                                  const firstModel =
+                                    usableProviders.find((p) => p.id === pId)?.models[0]?.id ?? "";
+                                  setNewModelId(firstModel);
+                                }}
+                                className="w-1/2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
+                              >
+                                {usableProviders.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.id} ({p.authType === "oauth" ? "OAuth" : p.authType === "api_key" ? "API Key" : "ready"})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <select
+                              aria-label="モデル"
+                              value={newModelId}
+                              onChange={(e) => setNewModelId(e.target.value)}
+                              className={`${usableProviders.length > 1 ? "w-1/2" : "w-full"} rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-white focus:border-indigo-500 focus:outline-none`}
+                            >
+                              {(selectedProviderMeta?.models ?? []).map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.id}
+                                  {m.contextWindow ? ` (${formatTokens(m.contextWindow)} ctx)` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </div>
+
+                      {selectedModelThinkingLevels.length > 0 && (
+                        <div>
+                          <label className="mb-1.5 block text-[11px] font-medium text-slate-400">
+                            推論強度 (Effort)
+                          </label>
+                          <div className="flex flex-wrap gap-1.5">
+                            {selectedModelThinkingLevels.map((lvl) => (
+                              <button
+                                key={lvl}
+                                type="button"
+                                onClick={() => setNewThinkingLevel(lvl)}
+                                className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+                                  newThinkingLevel === lvl
+                                    ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                                    : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                {EFFORT_LABELS[lvl] ?? lvl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {newRepo.trim() && (
                         <div>
@@ -2610,6 +2840,44 @@ export default function App() {
                         <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
                           {detail.session.modelId}
                         </span>
+                        {activeSessionThinkingLevels.length > 0 && (
+                          <div
+                            title="次のターンから適用される推論強度 (Effort) を切り替え"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                          >
+                            <Gauge className="h-3 w-3 shrink-0 text-sky-400" />
+                            <select
+                              aria-label="セッション推論強度"
+                              disabled={
+                                updatingThinkingLevel || detail.session.status === "closed"
+                              }
+                              value={
+                                detail.session.thinkingLevel &&
+                                activeSessionThinkingLevels.includes(detail.session.thinkingLevel)
+                                  ? detail.session.thinkingLevel
+                                  : activeSessionThinkingLevels.includes("medium")
+                                    ? "medium"
+                                    : activeSessionThinkingLevels[0]
+                              }
+                              onChange={(e) =>
+                                void handleChangeSessionThinkingLevel(
+                                  e.target.value as ThinkingLevel,
+                                )
+                              }
+                              className="bg-transparent font-mono text-[11px] text-slate-200 focus:outline-none disabled:opacity-50"
+                            >
+                              {activeSessionThinkingLevels.map((lvl) => (
+                                <option
+                                  key={lvl}
+                                  value={lvl}
+                                  className="bg-slate-900 text-slate-100"
+                                >
+                                  {EFFORT_LABELS[lvl] ?? lvl}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-2">
@@ -2727,6 +2995,15 @@ export default function App() {
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-400">エージェント</dt>
                       <dd className="font-medium text-slate-100">{detail.session.agentName}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-400">モデル / Effort</dt>
+                      <dd className="font-mono text-[11px] text-slate-200">
+                        {detail.session.modelId}
+                        {detail.session.thinkingLevel
+                          ? ` · ${EFFORT_LABELS[detail.session.thinkingLevel] ?? detail.session.thinkingLevel}`
+                          : ""}
+                      </dd>
                     </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-400">公開範囲</dt>

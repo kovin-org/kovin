@@ -96,6 +96,9 @@ export const kovinConfigSchema = z.object({
     .object({
       defaultProvider: z.string().default("openai-codex"),
       defaultModel: z.string().default("gpt-6.2-sol"),
+      defaultThinkingLevel: z
+        .enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+        .default("medium"),
       subagentProvider: z.string().default("openai-codex"),
       subagentModel: z.string().default("gpt-6-luna"),
     })

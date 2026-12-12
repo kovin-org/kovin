@@ -36,6 +36,7 @@ import {
   type SessionRecord,
   type SessionSearchHit,
   type SessionTranscriptResult,
+  type ThinkingLevel,
   type UserImageRef,
 } from "@kovin/core";
 
@@ -417,17 +418,19 @@ export class KovinHarnessRuntime {
           provider: session.provider,
           modelId: session.modelId,
         },
+        ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
         extensions: [sandboxExtension],
       },
     });
 
-    // Ensure model matches current session config if reopened
+    // Ensure model and reasoning effort match current session config if reopened
     await rootConversation.configure(
       {
         model: {
           provider: session.provider,
           modelId: session.modelId,
         },
+        ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
       },
       BACKGROUND_CONTEXT,
     );
@@ -1268,6 +1271,22 @@ export class KovinHarnessRuntime {
       queuePosition: 0,
       queue: this.serializeQueue(managed),
     };
+  }
+
+  /**
+   * Update the reasoning effort (`thinkingLevel`) on a live session's durable conversation
+   * so the next turn immediately runs with the new effort level without resetting history.
+   */
+  async setSessionThinkingLevel(
+    sessionId: string,
+    thinkingLevel: ThinkingLevel | null,
+  ): Promise<void> {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return;
+    await managed.rootConversation.configure(
+      { thinkingLevel },
+      BACKGROUND_CONTEXT,
+    );
   }
 
   async abortSession(sessionId: string): Promise<void> {

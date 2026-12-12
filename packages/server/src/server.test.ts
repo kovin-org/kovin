@@ -2614,4 +2614,171 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(skTmp, { recursive: true, force: true });
     }
   });
+
+  it("exposes only configured/usable providers in /api/meta (newest models first, including gpt-6.3-astra) and rejects unconfigured selections", async () => {
+    const mdlTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-usable-models-test-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = mdlTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "openai-codex";
+    config.llm.defaultModel = "gpt-6.2-sol";
+
+    const { createKovinModels } = await import("@kovin/harness");
+    // Persist an OAuth credential for ONLY openai-codex (leaving openai, anthropic, google unconfigured)
+    fs.writeFileSync(
+      path.join(mdlTmp, "pi-credentials.json"),
+      JSON.stringify({
+        "openai-codex": {
+          type: "oauth",
+          access: "test-access-token",
+          refresh: "test-refresh-token",
+          expires: Date.now() + 3600_000,
+        },
+      }),
+      "utf8",
+    );
+    const { models } = createKovinModels({ dataDir: mdlTmp });
+
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider: new LocalMockSandboxProvider({ rootDir: path.join(mdlTmp, "sbx") }),
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      const metaRes = await app.request("/api/meta", {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(metaRes.status).toBe(200);
+      const meta = (await metaRes.json()) as {
+        providers: Array<{
+          id: string;
+          configured: boolean;
+          models: Array<{ id: string; thinkingLevels?: string[] }>;
+        }>;
+        defaultLlm: { provider: string; modelId: string; defaultThinkingLevel: string };
+      };
+
+      // ONLY configured provider (openai-codex) is exposed; unauthenticated providers are hidden
+      expect(meta.providers.map((p) => p.id)).toEqual(["openai-codex"]);
+      expect(meta.providers[0].configured).toBe(true);
+      // Newest model (gpt-6.3-astra from pi-ai 1.10.0) is present, sorted first, and exposes effort levels
+      expect(meta.providers[0].models[0]?.id).toBe("gpt-6.3-astra");
+      expect(meta.providers[0].models[0]?.thinkingLevels).toEqual([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]);
+      expect(meta.defaultLlm.defaultThinkingLevel).toBe("medium");
+      expect(meta.providers[0].models.some((m) => m.id === "gpt-6.2-sol")).toBe(true);
+
+      // Selecting an unconfigured provider -> 400 Bad Request
+      const unauthRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "Unconfigured provider attempt",
+          visibility: "team",
+          classification: "employee",
+          provider: "anthropic",
+          modelId: "claude-opus-5",
+        }),
+      });
+      expect(unauthRes.status).toBe(400);
+
+      // Selecting an unknown model on configured provider -> 400 Bad Request
+      const unknownModelRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "Unknown model attempt",
+          visibility: "team",
+          classification: "employee",
+          provider: "openai-codex",
+          modelId: "gpt-999-nonexistent",
+        }),
+      });
+      expect(unknownModelRes.status).toBe(400);
+
+      // Selecting gpt-6.3-astra with thinkingLevel="high" on configured openai-codex -> 201 Created
+      const okRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "GPT-6.3 Astra Session",
+          visibility: "team",
+          classification: "employee",
+          provider: "openai-codex",
+          modelId: "gpt-6.3-astra",
+          thinkingLevel: "high",
+        }),
+      });
+      expect(okRes.status).toBe(201);
+      const okBody = (await okRes.json()) as {
+        session: { id: string; provider: string; modelId: string; thinkingLevel?: string };
+      };
+      expect(okBody.session.provider).toBe("openai-codex");
+      expect(okBody.session.modelId).toBe("gpt-6.3-astra");
+      expect(okBody.session.thinkingLevel).toBe("high");
+
+      // Partner cannot change effort on an employee session (403)
+      const deniedEffortRes = await app.request(
+        `/api/sessions/${okBody.session.id}/thinking-level`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", "x-kovin-actor": "user-partner" },
+          body: JSON.stringify({ thinkingLevel: "xhigh" }),
+        },
+      );
+      expect(deniedEffortRes.status).toBe(403);
+
+      // Employee updates effort mid-session -> persisted, audit-logged, and returned in detail
+      const patchEffortRes = await app.request(
+        `/api/sessions/${okBody.session.id}/thinking-level`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+          body: JSON.stringify({ thinkingLevel: "xhigh" }),
+        },
+      );
+      expect(patchEffortRes.status).toBe(200);
+      const patchedBody = (await patchEffortRes.json()) as {
+        session: { thinkingLevel?: string };
+        supportedThinkingLevels: string[];
+      };
+      expect(patchedBody.session.thinkingLevel).toBe("xhigh");
+      expect(patchedBody.supportedThinkingLevels).toEqual([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]);
+
+      const detailRes = await app.request(`/api/sessions/${okBody.session.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const detailBody = (await detailRes.json()) as {
+        session: { thinkingLevel?: string };
+        supportedThinkingLevels: string[];
+      };
+      expect(detailBody.session.thinkingLevel).toBe("xhigh");
+      expect(detailBody.supportedThinkingLevels).toContain("xhigh");
+      expect(
+        cp.store
+          .listAuditLogs(okBody.session.id)
+          .some((a) => a.action === "session.thinking_level" && a.allowed),
+      ).toBe(true);
+    } finally {
+      await cp.stop();
+      fs.rmSync(mdlTmp, { recursive: true, force: true });
+    }
+  });
 });
