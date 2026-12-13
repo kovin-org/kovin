@@ -275,6 +275,9 @@ export class KovinStore {
     if (!sessionCols.some((col) => col.name === "forked_at_entry_id")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN forked_at_entry_id INTEGER;");
     }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sessions_forked_from ON sessions(forked_from_session_id);",
+    );
     const hasLegacyPlainCol = sessionCols.some((col) => col.name === "proxy_token");
     if (hasLegacyPlainCol) {
       const legacyRows = this.db
@@ -391,6 +394,13 @@ export class KovinStore {
     const rows = this.db
       .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")
       .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  listForkChildren(parentSessionId: string): SessionRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE forked_from_session_id = ? ORDER BY created_at ASC")
+      .all(parentSessionId) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
   }
 

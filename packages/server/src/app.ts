@@ -62,6 +62,7 @@ const sendMessageBodySchema = z
   .object({
     content: z.string().default(""),
     images: z.array(userImageAttachmentSchema).max(4).optional(),
+    mode: z.enum(["queue", "steer"]).optional(),
     wait: z.boolean().optional(),
   })
   .refine(
@@ -653,7 +654,18 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const result = await controlPlane.sendMessage(actor, c.req.param("id"), parsed.content, {
       wait: parsed.wait,
       images: parsed.images,
+      mode: parsed.mode,
     });
+    return c.json(result, 202);
+  });
+
+  app.post("/api/sessions/:id/queue/:queueId/steer", async (c) => {
+    const actor = c.get("actor");
+    const result = await controlPlane.promoteQueuedMessageToSteer(
+      actor,
+      c.req.param("id"),
+      c.req.param("queueId"),
+    );
     return c.json(result, 202);
   });
 

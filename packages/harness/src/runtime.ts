@@ -32,6 +32,7 @@ import {
   redactProxyTokens,
   type KovinStore,
   type McpToolDescriptor,
+  type MessageDispatchMode,
   type QueuedMessageRecord,
   type SandboxProvider,
   type SessionEventRecord,
@@ -158,6 +159,8 @@ interface ManagedHarness {
   pendingUserSubmissions: Array<{
     displayText: string;
     images: UserImageRef[];
+    steered?: boolean;
+    steerId?: string;
     activatedSkill?: {
       name: string;
       slug: string;
@@ -171,6 +174,8 @@ interface ManagedHarness {
   aborted: boolean;
   compactingActive: boolean;
   queuedMessages: QueuedTurnItem[];
+  pendingSteers: QueuedMessageRecord[];
+  activeSteerWaits: Set<Promise<void>>;
   lastDeltaText: string;
   lastDeltaThinking: string;
 }
@@ -486,6 +491,8 @@ export class KovinHarnessRuntime {
       aborted: false,
       compactingActive: false,
       queuedMessages: [],
+      pendingSteers: [],
+      activeSteerWaits: new Set(),
       lastDeltaText: "",
       lastDeltaThinking: "",
     };
@@ -835,10 +842,18 @@ export class KovinHarnessRuntime {
       const pending = state.pendingUserSubmissions.shift();
       const text = pending ? pending.displayText : extractedText;
       const images = pending?.images ?? [];
+      if (pending?.steerId) {
+        const idx = state.pendingSteers.findIndex((s) => s.id === pending.steerId);
+        if (idx >= 0) {
+          state.pendingSteers.splice(idx, 1);
+          this.emitQueueSnapshot(sessionId, state);
+        }
+      }
       this.emitAndPersist(sessionId, "user", {
         entryId: Number(entry.id),
         text,
         ...(images.length > 0 ? { images } : {}),
+        ...(pending?.steered ? { steered: true } : {}),
         ...(pending?.activatedSkill ? { activatedSkill: pending.activatedSkill } : {}),
       });
       return;
@@ -1046,7 +1061,10 @@ export class KovinHarnessRuntime {
       sessionId,
       seq: -1,
       kind: "queue",
-      payload: { queue: this.serializeQueue(managed) },
+      payload: {
+        queue: this.serializeQueue(managed),
+        pendingSteers: [...managed.pendingSteers],
+      },
       createdAt: new Date().toISOString(),
     });
   }
@@ -1057,21 +1075,79 @@ export class KovinHarnessRuntime {
     return this.serializeQueue(managed);
   }
 
+  listPendingSteers(sessionId: string): QueuedMessageRecord[] {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return [];
+    return [...managed.pendingSteers];
+  }
+
   cancelQueuedMessage(
     sessionId: string,
     queueId: string,
-  ): { removed: boolean; queue: QueuedMessageRecord[] } {
+  ): { removed: boolean; queue: QueuedMessageRecord[]; pendingSteers: QueuedMessageRecord[] } {
     const managed = this.managed.get(sessionId);
-    if (!managed) return { removed: false, queue: [] };
+    if (!managed) return { removed: false, queue: [], pendingSteers: [] };
     const idx = managed.queuedMessages.findIndex((q) => q.id === queueId);
     if (idx < 0) {
-      return { removed: false, queue: this.serializeQueue(managed) };
+      return {
+        removed: false,
+        queue: this.serializeQueue(managed),
+        pendingSteers: [...managed.pendingSteers],
+      };
     }
     const [removed] = managed.queuedMessages.splice(idx, 1);
     removed?.resolve?.();
     const queue = this.serializeQueue(managed);
     this.emitQueueSnapshot(sessionId, managed);
-    return { removed: true, queue };
+    return { removed: true, queue, pendingSteers: [...managed.pendingSteers] };
+  }
+
+  /**
+   * Promote a queued follow-up message directly into an active mid-turn steering instruction
+   * (preserving any attached images) so it takes effect at the next tool boundary.
+   */
+  async promoteQueuedMessageToSteer(
+    sessionId: string,
+    queueId: string,
+  ): Promise<{
+    promoted: boolean;
+    submissionId?: string;
+    steered: boolean;
+    queue: QueuedMessageRecord[];
+    pendingSteers: QueuedMessageRecord[];
+  }> {
+    const managed = this.managed.get(sessionId);
+    if (!managed) {
+      return { promoted: false, steered: false, queue: [], pendingSteers: [] };
+    }
+    const idx = managed.queuedMessages.findIndex((q) => q.id === queueId);
+    if (idx < 0) {
+      return {
+        promoted: false,
+        steered: false,
+        queue: this.serializeQueue(managed),
+        pendingSteers: [...managed.pendingSteers],
+      };
+    }
+    const [item] = managed.queuedMessages.splice(idx, 1);
+    this.emitQueueSnapshot(sessionId, managed);
+    try {
+      const res = await this.submitMessage(sessionId, item.content, {
+        images: item.images,
+        mode: "steer",
+      });
+      item.resolve?.();
+      return {
+        promoted: true,
+        submissionId: res.submissionId,
+        steered: res.steered,
+        queue: res.queue,
+        pendingSteers: res.pendingSteers,
+      };
+    } catch (err) {
+      item.reject?.(err);
+      throw err;
+    }
   }
 
   clearQueuedMessages(sessionId: string): QueuedMessageRecord[] {
@@ -1085,23 +1161,22 @@ export class KovinHarnessRuntime {
     return [];
   }
 
-  private async executeTurn(
-    managed: ManagedHarness,
+  private async prepareSubmissionInput(
+    sessionId: string,
     content: string,
     images: SubmitImageInput[],
-    options?: { emitRunningStatus?: boolean; onSettled?: () => void; onFailed?: (err: unknown) => void },
-  ): Promise<{ submissionId: string; settlePromise: Promise<void> }> {
-    const sessionId = managed.sessionId;
-    managed.activeTurn = true;
-    managed.aborted = false;
-    managed.lastDeltaText = "";
-    managed.lastDeltaThinking = "";
-
-    if (options?.emitRunningStatus !== false) {
-      this.options.store.updateSession(sessionId, { status: "running" });
-      this.emitAndPersist(sessionId, "status", { status: "running" });
-    }
-
+  ): Promise<{
+    trimmedContent: string;
+    imageRefs: UserImageRef[];
+    activatedSkill?: {
+      name: string;
+      slug: string;
+      kind: string;
+      source: string;
+      sourceLabel: string;
+    };
+    submissionContent: string | (TextContent | ImageContent)[];
+  }> {
     const trimmedContent = content.trim();
     const imageRefs: UserImageRef[] = images.map(({ path: p, name, mimeType, sizeBytes }) => ({
       path: p,
@@ -1148,12 +1223,6 @@ export class KovinHarnessRuntime {
       }
     }
 
-    managed.pendingUserSubmissions.push({
-      displayText: trimmedContent,
-      images: imageRefs,
-      ...(activatedSkill ? { activatedSkill } : {}),
-    });
-
     let submissionContent: string | (TextContent | ImageContent)[];
     if (images.length > 0) {
       const promptText = llmPromptText || "添付した画像を確認してください。";
@@ -1176,6 +1245,35 @@ export class KovinHarnessRuntime {
     } else {
       submissionContent = llmPromptText;
     }
+
+    return { trimmedContent, imageRefs, activatedSkill, submissionContent };
+  }
+
+  private async executeTurn(
+    managed: ManagedHarness,
+    content: string,
+    images: SubmitImageInput[],
+    options?: { emitRunningStatus?: boolean; onSettled?: () => void; onFailed?: (err: unknown) => void },
+  ): Promise<{ submissionId: string; settlePromise: Promise<void> }> {
+    const sessionId = managed.sessionId;
+    managed.activeTurn = true;
+    managed.aborted = false;
+    managed.lastDeltaText = "";
+    managed.lastDeltaThinking = "";
+
+    if (options?.emitRunningStatus !== false) {
+      this.options.store.updateSession(sessionId, { status: "running" });
+      this.emitAndPersist(sessionId, "status", { status: "running" });
+    }
+
+    const { trimmedContent, imageRefs, activatedSkill, submissionContent } =
+      await this.prepareSubmissionInput(sessionId, content, images);
+
+    managed.pendingUserSubmissions.push({
+      displayText: trimmedContent,
+      images: imageRefs,
+      ...(activatedSkill ? { activatedSkill } : {}),
+    });
 
     let submission;
     try {
@@ -1202,6 +1300,14 @@ export class KovinHarnessRuntime {
           return;
         }
         if (managed.aborted) {
+          managed.activeTurn = false;
+          return;
+        }
+        // Wait for any in-flight mid-turn steers to finish settling before draining queue or going idle
+        while (managed.activeSteerWaits.size > 0 && !managed.aborted) {
+          await Promise.allSettled([...managed.activeSteerWaits]);
+        }
+        if (!this.options.store.getSession(sessionId) || managed.aborted) {
           managed.activeTurn = false;
           return;
         }
@@ -1243,9 +1349,10 @@ export class KovinHarnessRuntime {
         if (!this.options.store.getSession(sessionId)) return;
         if (managed.aborted) return;
         // Clear pending queue on hard failure so failed turns do not cascade unexpectedly
-        if (managed.queuedMessages.length > 0) {
+        if (managed.queuedMessages.length > 0 || managed.pendingSteers.length > 0) {
           const dropped = managed.queuedMessages.splice(0, managed.queuedMessages.length);
           for (const d of dropped) d.reject?.(err);
+          managed.pendingSteers.splice(0, managed.pendingSteers.length);
           this.emitQueueSnapshot(sessionId, managed);
         }
         this.options.store.updateSession(sessionId, { status: "failed" });
@@ -1260,18 +1367,22 @@ export class KovinHarnessRuntime {
 
   /**
    * Submit a user message (with optional multimodal images) to the durable root conversation.
-   * When a turn is already running, enqueues the message and automatically runs it after the
-   * current turn completes (emitting live `queue` updates to Web UI subscribers).
+   * When a turn is already running:
+   * - `mode: "steer"` injects the instruction directly into `pi-durable`'s steering inbox
+   *   (`whenBusy: "steer"`), taking effect at the very next tool boundary without aborting.
+   * - `mode: "queue"` (default) enqueues the message to run automatically after the current turn completes.
    */
   async submitMessage(
     sessionId: string,
     content: string,
-    options?: { wait?: boolean; images?: SubmitImageInput[] },
+    options?: { wait?: boolean; images?: SubmitImageInput[]; mode?: MessageDispatchMode },
   ): Promise<{
     submissionId: string;
     queued: boolean;
+    steered: boolean;
     queuePosition: number;
     queue: QueuedMessageRecord[];
+    pendingSteers: QueuedMessageRecord[];
   }> {
     const managed = await this.ensureSessionHarness(sessionId);
     const images = options?.images ?? [];
@@ -1284,6 +1395,84 @@ export class KovinHarnessRuntime {
     }));
 
     if (managed.activeTurn) {
+      if (options?.mode === "steer") {
+        // Synchronously hold the active-turn gate before any await so executeTurn cannot go idle early
+        let releaseSteerGate!: () => void;
+        const steerGate = new Promise<void>((resolve) => {
+          releaseSteerGate = resolve;
+        });
+        managed.activeSteerWaits.add(steerGate);
+
+        const steerId = `st_${crypto.randomBytes(6).toString("hex")}`;
+        const pendingSteerRecord: QueuedMessageRecord = {
+          id: steerId,
+          sessionId,
+          content: trimmedContent,
+          images: imageRefs,
+          createdAt: new Date().toISOString(),
+        };
+        managed.pendingSteers.push(pendingSteerRecord);
+        this.emitQueueSnapshot(sessionId, managed);
+
+        try {
+          const prepared = await this.prepareSubmissionInput(sessionId, trimmedContent, images);
+          managed.pendingUserSubmissions.push({
+            displayText: prepared.trimmedContent,
+            images: prepared.imageRefs,
+            steered: true,
+            steerId,
+            ...(prepared.activatedSkill ? { activatedSkill: prepared.activatedSkill } : {}),
+          });
+
+          const submission = await managed.rootConversation.submit(
+            {
+              type: "input",
+              content: prepared.submissionContent,
+              whenBusy: "steer",
+            },
+            BACKGROUND_CONTEXT,
+          );
+
+          const settlePromise = submission
+            .wait(BACKGROUND_CONTEXT)
+            .then(
+              () => {},
+              () => {},
+            )
+            .finally(() => {
+              const remIdx = managed.pendingSteers.findIndex((s) => s.id === steerId);
+              if (remIdx >= 0) {
+                managed.pendingSteers.splice(remIdx, 1);
+                this.emitQueueSnapshot(sessionId, managed);
+              }
+              managed.activeSteerWaits.delete(steerGate);
+              releaseSteerGate();
+            });
+
+          if (options.wait) {
+            await settlePromise;
+          }
+
+          return {
+            submissionId: String(submission.id),
+            queued: false,
+            steered: true,
+            queuePosition: 0,
+            queue: this.serializeQueue(managed),
+            pendingSteers: [...managed.pendingSteers],
+          };
+        } catch (err) {
+          const remIdx = managed.pendingSteers.findIndex((s) => s.id === steerId);
+          if (remIdx >= 0) {
+            managed.pendingSteers.splice(remIdx, 1);
+            this.emitQueueSnapshot(sessionId, managed);
+          }
+          managed.activeSteerWaits.delete(steerGate);
+          releaseSteerGate();
+          throw err;
+        }
+      }
+
       let resolveWaiter: (() => void) | undefined;
       let rejectWaiter: ((err: unknown) => void) | undefined;
       const waitPromise = options?.wait
@@ -1305,7 +1494,6 @@ export class KovinHarnessRuntime {
       };
       managed.queuedMessages.push(item);
       const queuePosition = managed.queuedMessages.length;
-      const queue = this.serializeQueue(managed);
       this.emitQueueSnapshot(sessionId, managed);
 
       if (waitPromise) {
@@ -1315,8 +1503,10 @@ export class KovinHarnessRuntime {
       return {
         submissionId: item.id,
         queued: true,
+        steered: false,
         queuePosition,
         queue: this.serializeQueue(managed),
+        pendingSteers: [...managed.pendingSteers],
       };
     }
 
@@ -1333,8 +1523,10 @@ export class KovinHarnessRuntime {
     return {
       submissionId,
       queued: false,
+      steered: false,
       queuePosition: 0,
       queue: this.serializeQueue(managed),
+      pendingSteers: [...managed.pendingSteers],
     };
   }
 
@@ -1358,11 +1550,12 @@ export class KovinHarnessRuntime {
     const managed = this.managed.get(sessionId);
     if (!managed) return;
     managed.aborted = true;
-    if (managed.queuedMessages.length > 0) {
+    if (managed.queuedMessages.length > 0 || managed.pendingSteers.length > 0) {
       const dropped = managed.queuedMessages.splice(0, managed.queuedMessages.length);
       for (const item of dropped) {
         item.resolve?.();
       }
+      managed.pendingSteers.splice(0, managed.pendingSteers.length);
       this.emitQueueSnapshot(sessionId, managed);
     }
     await managed.rootConversation.abort(BACKGROUND_CONTEXT);

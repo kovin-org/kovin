@@ -205,6 +205,30 @@ export interface QueuedMessageRecord {
   createdAt: string;
 }
 
+export type MessageDispatchMode = "queue" | "steer";
+
+export interface ForkParentSummary {
+  id: string;
+  title: string;
+  status: SessionRecord["status"];
+}
+
+export interface ForkChildSummary {
+  id: string;
+  title: string;
+  status: SessionRecord["status"];
+  visibility: "personal" | "team";
+  classification: string;
+  ownerId: string;
+  ownerName: string;
+  provider: string;
+  modelId: string;
+  thinkingLevel?: ThinkingLevel;
+  forkedAtEntryId?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SessionSearchHit {
   sessionId: string;
   sessionTitle: string;
@@ -470,5 +494,8 @@ export interface SessionDetail {
   auditLogs: AuditLogRecord[];
   usage?: SessionUsageSummary;
   queuedMessages?: QueuedMessageRecord[];
+  pendingSteers?: QueuedMessageRecord[];
+  forkParent?: ForkParentSummary;
+  forkChildren?: ForkChildSummary[];
   supportedThinkingLevels?: ThinkingLevel[];
 }

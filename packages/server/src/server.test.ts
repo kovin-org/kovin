@@ -3026,4 +3026,272 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(forkTmp, { recursive: true, force: true });
     }
   });
+
+  it("supports mid-turn steering (whenBusy: steer), queue-to-steer promotion, and RBAC-filtered forkChildren/forkParent tree links", async () => {
+    const steerTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-steer-forktree-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = steerTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-steer";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-steer";
+    config.llm.subagentModel = "faux-main";
+
+    let releaseTool1!: () => void;
+    const tool1Gate = new Promise<void>((r) => {
+      releaseTool1 = r;
+    });
+    let markTool1Started!: () => void;
+    const tool1Started = new Promise<void>((r) => {
+      markTool1Started = r;
+    });
+
+    const baseProvider = new LocalMockSandboxProvider({ rootDir: path.join(steerTmp, "sbx") });
+    const gatedProvider = Object.assign(
+      Object.create(Object.getPrototypeOf(baseProvider)),
+      baseProvider,
+      {
+        async exec(
+          sandboxId: string,
+          command: string,
+          opts?: Parameters<typeof baseProvider.exec>[2],
+        ) {
+          if (command.includes("HOLD_STEER_STEP")) {
+            markTool1Started();
+            await tool1Gate;
+            return { exitCode: 0, stdout: "tool1-done", stderr: "" };
+          }
+          return baseProvider.exec(sandboxId, command, opts);
+        },
+      },
+    );
+
+    const faux = fauxProvider({
+      provider: "faux-steer",
+      models: [{ id: "faux-main", reasoning: true }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    // 1. Turn 1 calls held bash tool
+    // 2. After steer injection at postTools boundary, assistant pivots directly to steered plan
+    // 3. After promoted queue-to-steer message (or queued follow-up), assistant completes
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "echo HOLD_STEER_STEP" })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Pivoted immediately via mid-turn steer!"),
+      fauxAssistantMessage("Handled promoted steer follow-up!"),
+      fauxAssistantMessage("Drained remaining queued follow-up!"),
+    ]);
+
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider: gatedProvider,
+      enableScheduler: false,
+      startProxies: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-me" },
+        body: JSON.stringify({
+          title: "Steer & Fork Tree Parent",
+          visibility: "team",
+          classification: "employee",
+          initialPrompt: "Run initial investigation",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { session: parent } = (await createRes.json()) as { session: { id: string } };
+
+      await tool1Started;
+
+      // 1. Send direct mid-turn steering instruction while tool is executing
+      const steerRes = await app.request(`/api/sessions/${parent.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-me" },
+        body: JSON.stringify({
+          content: "Pivot right now to Plan B!",
+          mode: "steer",
+        }),
+      });
+      expect(steerRes.status).toBe(202);
+      const steerBody = (await steerRes.json()) as {
+        queued: boolean;
+        steered: boolean;
+        pendingSteers: Array<{ id: string; content: string }>;
+      };
+      expect(steerBody.queued).toBe(false);
+      expect(steerBody.steered).toBe(true);
+      expect(steerBody.pendingSteers.some((s) => s.content.includes("Pivot right now"))).toBe(true);
+
+      // 2. Enqueue two follow-ups, then promote the first queued item to Steer!
+      const q1Res = await app.request(`/api/sessions/${parent.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-me" },
+        body: JSON.stringify({ content: "Promoted urgent check", mode: "queue" }),
+      });
+      const q1Body = (await q1Res.json()) as { submissionId: string; queued: boolean };
+      expect(q1Body.queued).toBe(true);
+
+      const q2Res = await app.request(`/api/sessions/${parent.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-me" },
+        body: JSON.stringify({ content: "Run this after everything finishes", mode: "queue" }),
+      });
+      expect(q2Res.status).toBe(202);
+
+      const promoteRes = await app.request(
+        `/api/sessions/${parent.id}/queue/${q1Body.submissionId}/steer`,
+        {
+          method: "POST",
+          headers: { "x-kovin-actor": "user-me" },
+        },
+      );
+      expect(promoteRes.status).toBe(202);
+      const promoteBody = (await promoteRes.json()) as {
+        promoted: boolean;
+        steered: boolean;
+        queue: Array<{ content: string }>;
+        pendingSteers: Array<{ content: string }>;
+      };
+      expect(promoteBody.promoted).toBe(true);
+      expect(promoteBody.steered).toBe(true);
+      expect(promoteBody.queue).toHaveLength(1);
+      expect(promoteBody.queue[0].content).toBe("Run this after everything finishes");
+      expect(promoteBody.pendingSteers.some((s) => s.content === "Promoted urgent check")).toBe(
+        true,
+      );
+
+      // Release tool and wait for session to finish all steered & queued work
+      releaseTool1();
+      const deadline = Date.now() + 8000;
+      let detailAfter:
+        | {
+            session: { status: string };
+            events: Array<{ kind: string; payload: Record<string, unknown> }>;
+            queuedMessages: unknown[];
+            pendingSteers: unknown[];
+          }
+        | undefined;
+      while (Date.now() < deadline) {
+        const res = await app.request(`/api/sessions/${parent.id}`, {
+          headers: { "x-kovin-actor": "user-me" },
+        });
+        const body = (await res.json()) as typeof detailAfter;
+        if (
+          body &&
+          body.session.status === "idle" &&
+          body.queuedMessages.length === 0 &&
+          body.pendingSteers.length === 0 &&
+          body.events.some(
+            (e) =>
+              e.kind === "assistant" &&
+              String(e.payload.text ?? "").includes("Drained remaining queued follow-up!"),
+          )
+        ) {
+          detailAfter = body;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(detailAfter).toBeDefined();
+
+      // Verify exact sequence: tool_end -> steered user -> pivoted assistant -> remaining queued user -> final assistant
+      const evts = detailAfter!.events;
+      const toolEndIdx = evts.findIndex((e) => e.kind === "tool_end");
+      const steerUserIdx = evts.findIndex(
+        (e) => e.kind === "user" && String(e.payload.text ?? "") === "Pivot right now to Plan B!",
+      );
+      const pivotAsstIdx = evts.findIndex(
+        (e) =>
+          e.kind === "assistant" &&
+          String(e.payload.text ?? "").includes("Pivoted immediately via mid-turn steer!"),
+      );
+      const queuedUserIdx = evts.findIndex(
+        (e) =>
+          e.kind === "user" &&
+          String(e.payload.text ?? "") === "Run this after everything finishes",
+      );
+
+      expect(toolEndIdx).toBeGreaterThan(-1);
+      expect(steerUserIdx).toBeGreaterThan(toolEndIdx);
+      expect(evts[steerUserIdx]?.payload.steered).toBe(true);
+      expect(pivotAsstIdx).toBeGreaterThan(steerUserIdx);
+      expect(queuedUserIdx).toBeGreaterThan(pivotAsstIdx);
+
+      // 3. Verify Fork Tree bidirectional links + RBAC filtering on forkChildren
+      const pivotEntryId = Number(evts[pivotAsstIdx]?.payload.entryId);
+      expect(Number.isFinite(pivotEntryId) && pivotEntryId > 0).toBe(true);
+
+      const personalForkRes = await app.request(`/api/sessions/${parent.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-me" },
+        body: JSON.stringify({
+          atEntryId: pivotEntryId,
+          title: "Owner Personal Branch",
+          visibility: "personal",
+        }),
+      });
+      expect(personalForkRes.status).toBe(201);
+      const { session: personalChild } = (await personalForkRes.json()) as {
+        session: { id: string };
+      };
+
+      const teamForkRes = await app.request(`/api/sessions/${parent.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-me" },
+        body: JSON.stringify({
+          atEntryId: pivotEntryId,
+          title: "Shared Team Branch",
+          visibility: "team",
+        }),
+      });
+      expect(teamForkRes.status).toBe(201);
+      const { session: teamChild } = (await teamForkRes.json()) as {
+        session: { id: string };
+      };
+
+      // Owner (`user-me`) sees BOTH personal & team forkChildren on parent
+      const ownerParentRes = await app.request(`/api/sessions/${parent.id}`, {
+        headers: { "x-kovin-actor": "user-me" },
+      });
+      const ownerParent = (await ownerParentRes.json()) as {
+        forkChildren: Array<{ id: string; title: string; forkedAtEntryId?: number }>;
+      };
+      expect(ownerParent.forkChildren.map((c) => c.id)).toEqual([personalChild.id, teamChild.id]);
+      expect(ownerParent.forkChildren[0].forkedAtEntryId).toBe(pivotEntryId);
+
+      // Teammate (`user-employee`) viewing the team parent MUST NOT see `user-me`'s personal fork!
+      const mateParentRes = await app.request(`/api/sessions/${parent.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(mateParentRes.status).toBe(200);
+      const mateParent = (await mateParentRes.json()) as {
+        forkChildren: Array<{ id: string; title: string }>;
+      };
+      expect(mateParent.forkChildren.map((c) => c.id)).toEqual([teamChild.id]);
+      expect(mateParent.forkChildren.some((c) => c.id === personalChild.id)).toBe(false);
+
+      // Child detail exposes `forkParent` back-link
+      const childDetailRes = await app.request(`/api/sessions/${teamChild.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const childDetail = (await childDetailRes.json()) as {
+        forkParent?: { id: string; title: string };
+      };
+      expect(childDetail.forkParent?.id).toBe(parent.id);
+      expect(childDetail.forkParent?.title).toBe("Steer & Fork Tree Parent");
+    } finally {
+      await cp.stop();
+      fs.rmSync(steerTmp, { recursive: true, force: true });
+    }
+  });
 });

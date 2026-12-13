@@ -4,6 +4,7 @@ import type {
   GitHubReposResponse,
   KovinMeta,
   McpServerStatus,
+  MessageDispatchMode,
   QueuedMessageRecord,
   ScheduledJobRecord,
   ScheduledJobRunRecord,
@@ -216,17 +217,22 @@ export function sendMessage(
   sessionId: string,
   content: string,
   images?: UserImageAttachmentInput[],
+  mode?: MessageDispatchMode,
 ): Promise<{
   submissionId: string;
   queued?: boolean;
+  steered?: boolean;
   queuePosition?: number;
   queue?: QueuedMessageRecord[];
+  pendingSteers?: QueuedMessageRecord[];
 }> {
   return request<{
     submissionId: string;
     queued?: boolean;
+    steered?: boolean;
     queuePosition?: number;
     queue?: QueuedMessageRecord[];
+    pendingSteers?: QueuedMessageRecord[];
   }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
     actorId,
@@ -235,6 +241,7 @@ export function sendMessage(
       body: JSON.stringify({
         content,
         ...(images && images.length > 0 ? { images } : {}),
+        ...(mode ? { mode } : {}),
       }),
     },
   );
@@ -244,11 +251,43 @@ export function cancelQueuedMessage(
   actorId: string,
   sessionId: string,
   queueId: string,
-): Promise<{ removed: boolean; queue: QueuedMessageRecord[] }> {
-  return request<{ removed: boolean; queue: QueuedMessageRecord[] }>(
+): Promise<{
+  removed: boolean;
+  queue: QueuedMessageRecord[];
+  pendingSteers?: QueuedMessageRecord[];
+}> {
+  return request<{
+    removed: boolean;
+    queue: QueuedMessageRecord[];
+    pendingSteers?: QueuedMessageRecord[];
+  }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}`,
     actorId,
     { method: "DELETE" },
+  );
+}
+
+export function promoteQueuedMessageToSteer(
+  actorId: string,
+  sessionId: string,
+  queueId: string,
+): Promise<{
+  promoted: boolean;
+  submissionId?: string;
+  steered: boolean;
+  queue: QueuedMessageRecord[];
+  pendingSteers: QueuedMessageRecord[];
+}> {
+  return request<{
+    promoted: boolean;
+    submissionId?: string;
+    steered: boolean;
+    queue: QueuedMessageRecord[];
+    pendingSteers: QueuedMessageRecord[];
+  }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}/steer`,
+    actorId,
+    { method: "POST" },
   );
 }
 

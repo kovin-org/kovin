@@ -18,9 +18,11 @@ import {
   type AuthProvider,
   type ClassificationId,
   type ExternalIdentityLinkRecord,
+  type ForkChildSummary,
   type GitHubCredentialProvider,
   type KovinConfig,
   type McpServerStatus,
+  type MessageDispatchMode,
   type SandboxProvider,
   type ScheduledJobRecord,
   type ScheduledJobRunRecord,
@@ -1538,6 +1540,35 @@ export class KovinControlPlane {
       session.provider,
       session.modelId,
     );
+    const forkChildren: ForkChildSummary[] = this.store
+      .listForkChildren(sessionId)
+      .filter((child) => this.policyEngine.canViewSession(actor, child))
+      .map((child) => ({
+        id: child.id,
+        title: child.title,
+        status: child.status,
+        visibility: child.visibility,
+        classification: child.classification,
+        ownerId: child.ownerId,
+        ownerName: child.ownerName,
+        provider: child.provider,
+        modelId: child.modelId,
+        thinkingLevel: child.thinkingLevel,
+        forkedAtEntryId: child.forkedAtEntryId,
+        createdAt: child.createdAt,
+        updatedAt: child.updatedAt,
+      }));
+    const rawParent = session.forkedFromSessionId
+      ? this.store.getSession(session.forkedFromSessionId)
+      : undefined;
+    const forkParent =
+      rawParent && this.policyEngine.canViewSession(actor, rawParent)
+        ? {
+            id: rawParent.id,
+            title: rawParent.title,
+            status: rawParent.status,
+          }
+        : undefined;
     return {
       session,
       events: this.store.listEvents(sessionId),
@@ -1552,6 +1583,9 @@ export class KovinControlPlane {
         defaultModelId: session.modelId,
       }),
       queuedMessages: this.runtime.listQueuedMessages(sessionId),
+      pendingSteers: this.runtime.listPendingSteers(sessionId),
+      forkParent,
+      forkChildren,
       supportedThinkingLevels: resolveSupportedThinkingLevels(
         this.models,
         session.provider,
@@ -1943,7 +1977,7 @@ export class KovinControlPlane {
     actor: Actor,
     sessionId: string,
     content: string,
-    options?: { wait?: boolean; images?: UserImageAttachmentInput[] },
+    options?: { wait?: boolean; images?: UserImageAttachmentInput[]; mode?: MessageDispatchMode },
   ) {
     const session = this.requireViewAccess(actor, sessionId);
     if (!this.policyEngine.canInteractWithSession(actor, session)) {
@@ -1957,6 +1991,7 @@ export class KovinControlPlane {
     return this.runtime.submitMessage(sessionId, content, {
       wait: options?.wait,
       images: savedImages,
+      mode: options?.mode,
     });
   }
 
@@ -1966,6 +2001,14 @@ export class KovinControlPlane {
       throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
     }
     return this.runtime.cancelQueuedMessage(sessionId, queueId);
+  }
+
+  async promoteQueuedMessageToSteer(actor: Actor, sessionId: string, queueId: string) {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
+    }
+    return this.runtime.promoteQueuedMessageToSteer(sessionId, queueId);
   }
 
   clearQueuedMessages(actor: Actor, sessionId: string) {

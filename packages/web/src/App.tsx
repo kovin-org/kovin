@@ -47,6 +47,7 @@ import {
   Trash2,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import {
   ApiError,
@@ -67,6 +68,7 @@ import {
   fetchSessions,
   forkSession,
   pauseSandbox,
+  promoteQueuedMessageToSteer,
   readArtifact,
   readWorkspaceFile,
   refreshMcpServers,
@@ -92,9 +94,11 @@ import {
 import { WorkspaceChangesPanel } from "./WorkspaceChangesPanel.tsx";
 import type {
   AuthStatus,
+  ForkChildSummary,
   GitHubRepoOption,
   KovinMeta,
   McpServerStatus,
+  MessageDispatchMode,
   QueuedMessageRecord,
   ScheduledJobRecord,
   SessionDetail,
@@ -420,6 +424,7 @@ export default function App() {
   const [composerText, setComposerText] = useState("");
   const [composerImages, setComposerImages] = useState<DraftImage[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
+  const [busyDispatchMode, setBusyDispatchMode] = useState<MessageDispatchMode>("steer");
   const [sending, setSending] = useState(false);
   const [compactingSession, setCompactingSession] = useState(false);
   const [newSlashIdx, setNewSlashIdx] = useState(0);
@@ -662,9 +667,16 @@ export default function App() {
         }
         if (evt.kind === "queue") {
           const liveQueue = evt.payload.queue as QueuedMessageRecord[] | undefined;
-          if (Array.isArray(liveQueue)) {
+          const liveSteers = evt.payload.pendingSteers as QueuedMessageRecord[] | undefined;
+          if (Array.isArray(liveQueue) || Array.isArray(liveSteers)) {
             setDetail((prev) =>
-              prev && prev.session.id === selectedId ? { ...prev, queuedMessages: liveQueue } : prev,
+              prev && prev.session.id === selectedId
+                ? {
+                    ...prev,
+                    ...(Array.isArray(liveQueue) ? { queuedMessages: liveQueue } : {}),
+                    ...(Array.isArray(liveSteers) ? { pendingSteers: liveSteers } : {}),
+                  }
+                : prev,
             );
           }
           return;
@@ -998,6 +1010,18 @@ export default function App() {
     [usableProviders, forkProvider],
   );
 
+  const forkChildrenByEntryId = useMemo(() => {
+    const map = new Map<number, ForkChildSummary[]>();
+    for (const child of detail?.forkChildren ?? []) {
+      if (typeof child.forkedAtEntryId === "number") {
+        const list = map.get(child.forkedAtEntryId) ?? [];
+        list.push(child);
+        map.set(child.forkedAtEntryId, list);
+      }
+    }
+    return map;
+  }, [detail?.forkChildren]);
+
   const forkModelThinkingLevels = useMemo(() => {
     const prov = meta?.providers.find((p) => p.id === forkProvider);
     const levels = prov?.models.find((m) => m.id === forkModelId)?.thinkingLevels;
@@ -1134,10 +1158,23 @@ export default function App() {
     setComposerImages([]);
     setSending(true);
     try {
-      const res = await sendMessage(effectiveActor, selectedId, text, toImageInputs(pendingImages));
-      if (Array.isArray(res.queue)) {
+      const dispatchMode = detail?.session.status === "running" ? busyDispatchMode : undefined;
+      const res = await sendMessage(
+        effectiveActor,
+        selectedId,
+        text,
+        toImageInputs(pendingImages),
+        dispatchMode,
+      );
+      if (Array.isArray(res.queue) || Array.isArray(res.pendingSteers)) {
         setDetail((prev) =>
-          prev && prev.session.id === selectedId ? { ...prev, queuedMessages: res.queue } : prev,
+          prev && prev.session.id === selectedId
+            ? {
+                ...prev,
+                ...(Array.isArray(res.queue) ? { queuedMessages: res.queue } : {}),
+                ...(Array.isArray(res.pendingSteers) ? { pendingSteers: res.pendingSteers } : {}),
+              }
+            : prev,
         );
       }
       if (detail?.session.status === "closed") {
@@ -2384,6 +2421,7 @@ export default function App() {
                               sourceLabel?: string;
                             })
                           : null;
+                      const steered = evt.payload.steered === true;
                       const userImages = Array.isArray(evt.payload.images)
                         ? (evt.payload.images as UserImageRef[]).filter(
                             (img) => img && typeof img.path === "string",
@@ -2391,20 +2429,36 @@ export default function App() {
                         : [];
                       return (
                         <div key={evt.id} className="flex justify-end">
-                          <div className="max-w-[85%] space-y-2 rounded-2xl rounded-tr-sm bg-indigo-600/90 px-4 py-2.5 text-xs leading-relaxed text-white">
-                            {activatedSkill?.slug && (
-                              <div className="flex items-center gap-1.5">
-                                <span className="inline-flex items-center gap-1 rounded-md border border-indigo-300/40 bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-100">
-                                  <Sparkles className="h-2.5 w-2.5 text-indigo-200" />
-                                  /{activatedSkill.slug}
-                                </span>
-                                {activatedSkill.name && (
-                                  <span className="font-mono text-[10px] text-indigo-100/75">
-                                    {activatedSkill.name}
-                                    {activatedSkill.sourceLabel && activatedSkill.sourceLabel !== "builtin"
-                                      ? ` · ${activatedSkill.sourceLabel}`
-                                      : ""}
+                          <div
+                            className={`max-w-[85%] space-y-2 rounded-2xl rounded-tr-sm px-4 py-2.5 text-xs leading-relaxed text-white ${
+                              steered
+                                ? "border border-sky-400/45 bg-sky-600/90"
+                                : "bg-indigo-600/90"
+                            }`}
+                          >
+                            {(steered || activatedSkill?.slug) && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {steered && (
+                                  <span className="inline-flex items-center gap-1 rounded-md border border-sky-200/45 bg-sky-950/50 px-1.5 py-0.5 text-[10px] font-medium text-sky-100">
+                                    <Zap className="h-2.5 w-2.5 text-sky-200" />
+                                    割り込み指示
                                   </span>
+                                )}
+                                {activatedSkill?.slug && (
+                                  <>
+                                    <span className="inline-flex items-center gap-1 rounded-md border border-indigo-300/40 bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-100">
+                                      <Sparkles className="h-2.5 w-2.5 text-indigo-200" />
+                                      /{activatedSkill.slug}
+                                    </span>
+                                    {activatedSkill.name && (
+                                      <span className="font-mono text-[10px] text-indigo-100/75">
+                                        {activatedSkill.name}
+                                        {activatedSkill.sourceLabel && activatedSkill.sourceLabel !== "builtin"
+                                          ? ` · ${activatedSkill.sourceLabel}`
+                                          : ""}
+                                      </span>
+                                    )}
+                                  </>
                                 )}
                               </div>
                             )}
@@ -2529,25 +2583,41 @@ export default function App() {
                         typeof rawEntryId === "number" && Number.isFinite(rawEntryId) && rawEntryId > 0
                           ? rawEntryId
                           : undefined;
+                      const branchChildren =
+                        entryId !== undefined ? forkChildrenByEntryId.get(entryId) ?? [] : [];
                       if (!text && !thinkingText) return null;
                       return (
                         <div key={evt.id} className="group/asst rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
-                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5 text-[11px] font-medium text-indigo-400">
                               <Bot className="h-3.5 w-3.5" /> kovin
                             </div>
-                            {entryId !== undefined && (
-                              <button
-                                type="button"
-                                disabled={detail.session.status === "running" || forking}
-                                onClick={() => openForkModal(entryId, text.slice(0, 140))}
-                                title="このメッセージ時点から別セッションへ分岐 (Fork)"
-                                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 transition hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 disabled:opacity-40"
-                              >
-                                <GitFork className="h-2.5 w-2.5" />
-                                ここから Fork
-                              </button>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {branchChildren.map((child) => (
+                                <button
+                                  key={child.id}
+                                  type="button"
+                                  onClick={() => openSession(child.id)}
+                                  title={`この時点から分岐したセッションを開く: ${child.title}`}
+                                  className="inline-flex max-w-44 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-950/40 px-2 py-0.5 text-[10px] text-emerald-300 transition hover:border-emerald-400/60 hover:bg-emerald-900/50 hover:text-emerald-100"
+                                >
+                                  <GitFork className="h-2.5 w-2.5 shrink-0" />
+                                  <span className="truncate">{child.title}</span>
+                                </button>
+                              ))}
+                              {entryId !== undefined && (
+                                <button
+                                  type="button"
+                                  disabled={detail.session.status === "running" || forking}
+                                  onClick={() => openForkModal(entryId, text.slice(0, 140))}
+                                  title="このメッセージ時点から別セッションへ分岐 (Fork)"
+                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 transition hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 disabled:opacity-40"
+                                >
+                                  <GitFork className="h-2.5 w-2.5" />
+                                  ここから Fork
+                                </button>
+                              )}
+                            </div>
                           </div>
                           {thinkingText && (
                             <details className="group/think mb-2.5 rounded-lg border border-violet-500/25 bg-violet-950/20 px-3 py-1.5 text-xs">
@@ -2885,6 +2955,39 @@ export default function App() {
                     </div>
                   )}
 
+                  {(detail.pendingSteers?.length ?? 0) > 0 && (
+                    <div className="rounded-xl border border-sky-500/35 bg-sky-950/25 px-3 py-2 text-xs">
+                      <div className="mb-1.5 flex items-center gap-1.5 font-medium text-sky-200">
+                        <Zap className="h-3.5 w-3.5 animate-pulse text-sky-400" />
+                        <span>割り込み反映待ち ({detail.pendingSteers!.length} 件)</span>
+                        <span className="text-[10px] font-normal text-sky-300/75">
+                          — 実行中のツール完了直後に自動で差し込まれます
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {detail.pendingSteers!.map((st) => (
+                          <div
+                            key={st.id}
+                            className="flex items-center gap-2 rounded-lg border border-sky-500/20 bg-slate-950/80 px-2.5 py-1.5"
+                          >
+                            <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                              Steer
+                            </span>
+                            <span className="truncate text-[11px] text-slate-200">
+                              {st.content || "（添付画像のみ）"}
+                            </span>
+                            {st.images.length > 0 && (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                                <ImageIcon className="h-2.5 w-2.5" />
+                                {st.images.length}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {(detail.queuedMessages?.length ?? 0) > 0 && (
                     <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs">
                       <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -2937,30 +3040,60 @@ export default function App() {
                                 </span>
                               )}
                             </div>
-                            <button
-                              type="button"
-                              title="キューから取り消す"
-                              aria-label="キューから取り消す"
-                              onClick={() => {
-                                if (!selectedId) return;
-                                void cancelQueuedMessage(effectiveActor, selectedId, q.id)
-                                  .then((r) =>
-                                    setDetail((prev) =>
-                                      prev && prev.session.id === selectedId
-                                        ? { ...prev, queuedMessages: r.queue }
-                                        : prev,
-                                    ),
-                                  )
-                                  .catch((err) =>
-                                    setGlobalError(
-                                      err instanceof Error ? err.message : String(err),
-                                    ),
-                                  );
-                              }}
-                              className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                title="今すぐ割り込み指示 (Steer) に昇格して次のツール完了直後に反映"
+                                onClick={() => {
+                                  if (!selectedId) return;
+                                  void promoteQueuedMessageToSteer(effectiveActor, selectedId, q.id)
+                                    .then((r) =>
+                                      setDetail((prev) =>
+                                        prev && prev.session.id === selectedId
+                                          ? {
+                                              ...prev,
+                                              queuedMessages: r.queue,
+                                              pendingSteers: r.pendingSteers,
+                                            }
+                                          : prev,
+                                      ),
+                                    )
+                                    .catch((err) =>
+                                      setGlobalError(
+                                        err instanceof Error ? err.message : String(err),
+                                      ),
+                                    );
+                                }}
+                                className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300 transition hover:bg-sky-500/25 hover:text-sky-100"
+                              >
+                                <Zap className="h-2.5 w-2.5" />
+                                今すぐ割り込む
+                              </button>
+                              <button
+                                type="button"
+                                title="キューから取り消す"
+                                aria-label="キューから取り消す"
+                                onClick={() => {
+                                  if (!selectedId) return;
+                                  void cancelQueuedMessage(effectiveActor, selectedId, q.id)
+                                    .then((r) =>
+                                      setDetail((prev) =>
+                                        prev && prev.session.id === selectedId
+                                          ? { ...prev, queuedMessages: r.queue }
+                                          : prev,
+                                      ),
+                                    )
+                                    .catch((err) =>
+                                      setGlobalError(
+                                        err instanceof Error ? err.message : String(err),
+                                      ),
+                                    );
+                                }}
+                                className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -3069,7 +3202,9 @@ export default function App() {
                       }}
                       placeholder={
                         detail.session.status === "running"
-                          ? "実行中も追加指示をキューに積めます (/ でスキル補完 · Enter でキュー追加)..."
+                          ? busyDispatchMode === "steer"
+                            ? "実行中に軌道修正できます（次のツール完了直後に割り込み反映 · Enter で送信）..."
+                            : "実行中も追加指示をキューに積めます（ターン完了後に実行 · Enter でキュー追加）..."
                           : "続けてメッセージを送信 (/ でスキル補完 · Enter で送信 · Shift+Enter で改行)..."
                       }
                       className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
@@ -3169,25 +3304,72 @@ export default function App() {
                             }
                           }}
                         />
+                        {detail.session.status === "running" && (
+                          <div
+                            role="group"
+                            aria-label="実行中の送信モード"
+                            className="inline-flex shrink-0 items-center rounded-xl border border-slate-700/80 bg-slate-900 p-0.5 text-[10px]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setBusyDispatchMode("steer")}
+                              title="現在のツール完了直後に割り込んで軌道修正 (Steer)"
+                              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium transition ${
+                                busyDispatchMode === "steer"
+                                  ? "bg-sky-600/30 text-sky-200 ring-1 ring-sky-500/50"
+                                  : "text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              <Zap className="h-2.5 w-2.5" /> 割り込み
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBusyDispatchMode("queue")}
+                              title="現在のターン完了後に自動実行するキューに追加"
+                              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium transition ${
+                                busyDispatchMode === "queue"
+                                  ? "bg-amber-600/30 text-amber-200 ring-1 ring-amber-500/50"
+                                  : "text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              <ListPlus className="h-2.5 w-2.5" /> キュー
+                            </button>
+                          </div>
+                        )}
                         <button
                           type="submit"
                           disabled={sending || (!composerText.trim() && composerImages.length === 0)}
                           title={
                             detail.session.status === "running"
-                              ? "現在のターン完了後に自動実行するキューへ追加"
+                              ? busyDispatchMode === "steer"
+                                ? "現在のツール完了直後に割り込んで反映 (Steer)"
+                                : "現在のターン完了後に自動実行するキューへ追加"
                               : "メッセージを送信"
                           }
-                          className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl text-white transition disabled:opacity-40 ${
+                          className={`flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl text-white transition disabled:opacity-40 ${
                             detail.session.status === "running"
-                              ? "bg-amber-600 px-3 hover:bg-amber-500"
+                              ? busyDispatchMode === "steer"
+                                ? "bg-sky-600 px-3 hover:bg-sky-500"
+                                : "bg-amber-600 px-3 hover:bg-amber-500"
                               : "w-8 bg-indigo-600 hover:bg-indigo-500"
                           }`}
                         >
                           {detail.session.status === "running" ? (
-                            <>
-                              <ListPlus className="h-3.5 w-3.5" />
-                              <span className="hidden text-[11px] font-medium sm:inline">キュー</span>
-                            </>
+                            busyDispatchMode === "steer" ? (
+                              <>
+                                <Zap className="h-3.5 w-3.5" />
+                                <span className="hidden text-[11px] font-medium sm:inline">
+                                  割り込む
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <ListPlus className="h-3.5 w-3.5" />
+                                <span className="hidden text-[11px] font-medium sm:inline">
+                                  キュー追加
+                                </span>
+                              </>
+                            )
                           ) : (
                             <Send className="h-3.5 w-3.5" />
                           )}
@@ -3314,8 +3496,10 @@ export default function App() {
                           >
                             <GitFork className="h-3 w-3 shrink-0" />
                             <span className="truncate">
-                              {sessions.find((s) => s.id === detail.session.forkedFromSessionId)
-                                ?.title ?? detail.session.forkedFromSessionId}
+                              {detail.forkParent?.title ??
+                                sessions.find((s) => s.id === detail.session.forkedFromSessionId)
+                                  ?.title ??
+                                detail.session.forkedFromSessionId}
                             </span>
                           </button>
                           {detail.session.forkedAtEntryId !== undefined && (
@@ -3328,6 +3512,58 @@ export default function App() {
                     )}
                   </dl>
                 </div>
+
+                {(detail.forkChildren?.length ?? 0) > 0 && (
+                  <div>
+                    <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      <GitFork className="h-3 w-3 text-emerald-400" />
+                      <span>このセッションからの分岐 ({detail.forkChildren!.length})</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {detail.forkChildren!.map((child) => (
+                        <button
+                          key={child.id}
+                          type="button"
+                          onClick={() => openSession(child.id)}
+                          className="flex w-full items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 text-left transition hover:border-emerald-500/45 hover:bg-emerald-950/20"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <GitFork className="h-3 w-3 shrink-0 text-emerald-400" />
+                              <span className="truncate font-medium text-slate-100">
+                                {child.title}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                              {child.visibility === "personal" ? (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Lock className="h-2.5 w-2.5" /> 個人
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-0.5 text-indigo-300/90">
+                                  <Users className="h-2.5 w-2.5" /> チーム
+                                </span>
+                              )}
+                              <span>·</span>
+                              <span className="truncate font-mono">{child.modelId}</span>
+                              {child.forkedAtEntryId !== undefined && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono text-emerald-400/90">
+                                    entry #{child.forkedAtEntryId}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <div className="mt-1 shrink-0">
+                            <StatusDot status={child.status} />
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <SessionUsageCard usage={detail.usage} />
 

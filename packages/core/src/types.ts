@@ -91,6 +91,24 @@ export interface QueuedMessageRecord {
   createdAt: string;
 }
 
+export type MessageDispatchMode = "queue" | "steer";
+
+export interface ForkChildSummary {
+  id: string;
+  title: string;
+  status: SessionStatus;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  ownerId: string;
+  ownerName: string;
+  provider: string;
+  modelId: string;
+  thinkingLevel?: ThinkingLevel;
+  forkedAtEntryId?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ScheduledJobRecord {
   id: string;
   name: string;
