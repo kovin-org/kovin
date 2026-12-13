@@ -101,7 +101,7 @@ export function RepoPicker({
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          title="事前 clone する GitHub リポジトリを選択（未指定なら Org 横断モード）"
+          title="作業対象の GitHub リポジトリを選択（未指定でも開始できます）"
           className={`inline-flex max-w-[230px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition ${
             value.trim()
               ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200 hover:bg-indigo-500/20"
@@ -110,7 +110,7 @@ export function RepoPicker({
         >
           <FolderGit2 className="h-3 w-3 shrink-0 text-indigo-400" />
           <span className="truncate font-mono">
-            {value.trim() ? value.trim() : "リポ: Org 横断"}
+            {value.trim() ? value.trim() : "リポジトリ指定なし"}
           </span>
           {!value.trim() && (
             <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
@@ -121,7 +121,7 @@ export function RepoPicker({
           <button
             type="button"
             onClick={() => onSelect("", "main")}
-            title="リポジトリ指定を解除（Org 横断モードに戻す）"
+            title="リポジトリ指定を解除"
             aria-label="リポジトリ指定を解除"
             className="inline-flex items-center rounded-r-lg border border-indigo-500/40 bg-indigo-500/10 px-1.5 py-1 text-indigo-300 hover:bg-indigo-500/25 hover:text-white"
           >
@@ -178,10 +178,10 @@ export function RepoPicker({
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 font-medium">
                   <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                  <span>未指定（Org 横断モード）</span>
+                  <span>リポジトリ指定なし</span>
                 </div>
                 <div className="mt-0.5 text-[10px] text-slate-400">
-                  空のワークスペースで開始し、必要なリポを会話中に clone
+                  空のワークスペースで開始し、必要なリポジトリを会話中に取得
                 </div>
               </div>
               {!value.trim() && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />}
@@ -201,7 +201,7 @@ export function RepoPicker({
               </div>
             ) : !configured ? (
               <div className="px-3 py-3 text-[11px] leading-relaxed text-slate-400">
-                GitHub PAT が未設定のため一覧を取得できません。上の欄に{" "}
+                GitHub 連携が未設定のため一覧を取得できません。上の欄に{" "}
                 <code className="text-slate-300">owner/repo</code> を直接入力して指定できます。
               </div>
             ) : filteredRepos.length === 0 && !canUseCustomSlug ? (

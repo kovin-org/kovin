@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   FolderGit2,
   GitBranch,
@@ -43,6 +44,11 @@ const CRON_PRESETS = [
   { label: "15分おき", expr: "*/15 * * * *" },
 ] as const;
 
+function formatScheduleLabel(cronExpr: string): string {
+  const matched = CRON_PRESETS.find((p) => p.expr === cronExpr.trim());
+  return matched ? matched.label : cronExpr;
+}
+
 interface RoutineTemplate {
   id: string;
   label: string;
@@ -54,28 +60,10 @@ interface RoutineTemplate {
 
 const ROUTINE_TEMPLATES: readonly RoutineTemplate[] = [
   {
-    id: "outer-loop-self-improve",
-    label: "Outer Loop（kovin 本体・組み込みスキルの自律改善 PR）",
-    badge: "Self-Improve",
-    name: "Outer Loop: kovin 本体・スキル自律改善",
-    cronExpr: "0 9 * * 1-5",
-    prompt: [
-      "`playbook-outer-loop`（Self-improvement mode）に従って、直近 24 時間の全 kovin セッションを振り返り、`kovin` 自身を改善するレビュー用 PR を検討してください。",
-      "",
-      "1. `list_past_sessions`（sinceHours: 24）で直近セッションを横断確認し、複数ターンの人間からの修正指摘・ツールエラー（toolErrorCount > 0）・失敗セッションを優先して `read_session_transcript` / `search_past_sessions` で分析する（必要に応じて読み取り専用サブエージェントで並列分析）。",
-      "2. 再現性が高く `kovin` 全体の品質や使い勝手を上げる改善点だけを 1〜2 件に絞って選定する：",
-      "   - 全リポ共通の振る舞い改善 → `packages/kovin-skills/playbooks/` または `principles/`、`AGENTS.md`",
-      "   - 明確なツール・サーバー・Slack・UI のバグや摩擦 → 該当パッケージの最小限の修正 + ユニットテスト",
-      "   - セキュリティ境界（ゼロクレデンシャル・RBAC・情報区分・個人隔離）を弱める変更は絶対にしない。",
-      "3. 有意義な改善点がある場合のみ、作業ブランチ（例: `kovin/outer-loop-YYYYMMDD`）を作成し、修正後に `pnpm build` / `pnpm typecheck` / `pnpm test` の全通過を確認してから、根拠となる過去セッション ID を明記した PR を作成する（改善不要なら PR は作らず「変更不要」と明記）。",
-      "4. 最後に、分析したセッション数・見つかった摩擦パターン（セッション ID 付き）・PR リンク（または変更不要の理由）を簡潔な日本語で報告してください。",
-    ].join("\n"),
-  },
-  {
     id: "outer-loop-daily",
-    label: "Outer Loop（対象リポの AGENTS.md / .kovin 改善 PR）",
-    badge: "Repo Rules",
-    name: "Outer Loop: 日次振り返り & AGENTS.md 改善",
+    label: "日次振り返り & ルール改善 PR",
+    badge: "リポ改善",
+    name: "日次振り返り & AGENTS.md 改善",
     cronExpr: "0 9 * * 1-5",
     prompt: [
       "`playbook-outer-loop`（Product-repo mode）に従って、直近 24 時間のセッションを振り返ってください。",
@@ -88,15 +76,33 @@ const ROUTINE_TEMPLATES: readonly RoutineTemplate[] = [
   },
   {
     id: "outer-loop-weekly",
-    label: "Outer Loop（週次振り返りレポート）",
-    badge: "Report",
-    name: "Outer Loop: 週次振り返りレポート",
+    label: "週次振り返りレポート",
+    badge: "レポート",
+    name: "週次振り返りレポート",
     cronExpr: "0 9 * * 1",
     prompt: [
       "`playbook-outer-loop` に従って、直近 7 日間（sinceHours: 168）のセッションを横断分析し、週次の振り返りレポートを作成してください。",
       "",
       "- `list_past_sessions` と `search_past_sessions` / `read_session_transcript` を使い、繰り返された人間の修正指摘・ツールエラー・環境上の詰まりポイントを整理してください。",
       "- PR の作成は行わず、次回以降の `AGENTS.md` / `.kovin/` やワークフロー改善の候補を優先度つきで 3〜5 点にまとめて報告してください（各項目に関連セッション ID を添える）。",
+    ].join("\n"),
+  },
+  {
+    id: "outer-loop-self-improve",
+    label: "kovin 本体・スキル改善 PR",
+    badge: "セルフ改善",
+    name: "kovin 本体・スキル自律改善",
+    cronExpr: "0 9 * * 1-5",
+    prompt: [
+      "`playbook-outer-loop`（Self-improvement mode）に従って、直近 24 時間の全 kovin セッションを振り返り、`kovin` 自身を改善するレビュー用 PR を検討してください。",
+      "",
+      "1. `list_past_sessions`（sinceHours: 24）で直近セッションを横断確認し、複数ターンの人間からの修正指摘・ツールエラー（toolErrorCount > 0）・失敗セッションを優先して `read_session_transcript` / `search_past_sessions` で分析する（必要に応じて読み取り専用サブエージェントで並列分析）。",
+      "2. 再現性が高く `kovin` 全体の品質や使い勝手を上げる改善点だけを 1〜2 件に絞って選定する：",
+      "   - 全リポ共通の振る舞い改善 → `packages/kovin-skills/playbooks/` または `principles/`、`AGENTS.md`",
+      "   - 明確なツール・サーバー・Slack・UI のバグや摩擦 → 該当パッケージの最小限の修正 + ユニットテスト",
+      "   - セキュリティ境界（ゼロクレデンシャル・RBAC・情報区分・個人隔離）を弱める変更は絶対にしない。",
+      "3. 有意義な改善点がある場合のみ、作業ブランチ（例: `kovin/outer-loop-YYYYMMDD`）を作成し、修正後に `pnpm build` / `pnpm typecheck` / `pnpm test` の全通過を確認してから、根拠となる過去セッション ID を明記した PR を作成する（改善不要なら PR は作らず「変更不要」と明記）。",
+      "4. 最後に、分析したセッション数・見つかった摩擦パターン（セッション ID 付き）・PR リンク（または変更不要の理由）を簡潔な日本語で報告してください。",
     ].join("\n"),
   },
 ];
@@ -364,6 +370,9 @@ export function RoutinesView({
   };
 
   const handleDelete = async (job: ScheduledJobRecord) => {
+    if (!window.confirm(`ルーティン「${job.name}」を削除しますか？`)) {
+      return;
+    }
     setBusyJobId(job.id);
     setError(null);
     try {
@@ -391,7 +400,7 @@ export function RoutinesView({
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            決まったスケジュール（Cron）で自動的にセッションを起動し、定期調査・保守・PR 作成を実行します。
+            定期スケジュールで自動的にセッションを起動し、調査・保守・PR 作成を実行します。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -406,25 +415,14 @@ export function RoutinesView({
             <span>更新</span>
           </button>
           {!formOpen && (
-            <>
-              <button
-                type="button"
-                onClick={() => applyTemplate(ROUTINE_TEMPLATES[0])}
-                title="Outer Loop（日次振り返り & ルール改善 PR）テンプレートで作成"
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-violet-300" />
-                <span>Outer Loop を作成</span>
-              </button>
-              <button
-                type="button"
-                onClick={openCreateForm}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-500"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>新規ルーティン</span>
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={openCreateForm}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-500"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新規ルーティン</span>
+            </button>
           )}
         </div>
       </div>
@@ -458,10 +456,10 @@ export function RoutinesView({
               </div>
 
               {!editingJobId && (
-                <div className="rounded-xl border border-violet-500/25 bg-violet-950/20 px-3 py-2.5">
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-violet-200">
-                    <Sparkles className="h-3.5 w-3.5 text-violet-400" />
-                    <span>テンプレートから入力（Outer Loop 自律改善）</span>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
+                    <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>テンプレートから入力</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {ROUTINE_TEMPLATES.map((tpl) => (
@@ -471,11 +469,11 @@ export function RoutinesView({
                         onClick={() => applyTemplate(tpl)}
                         className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
                           name === tpl.name
-                            ? "border-violet-400/60 bg-violet-500/20 text-violet-100"
-                            : "border-slate-700/80 bg-slate-950/80 text-slate-300 hover:border-violet-500/40 hover:text-white"
+                            ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-100"
+                            : "border-slate-700/80 bg-slate-900 text-slate-300 hover:border-indigo-500/40 hover:text-white"
                         }`}
                       >
-                        <span className="rounded bg-violet-500/20 px-1 py-0.5 font-mono text-[9px] text-violet-300">
+                        <span className="rounded bg-indigo-500/20 px-1 py-0.5 text-[9px] text-indigo-300">
                           {tpl.badge}
                         </span>
                         <span>{tpl.label}</span>
@@ -501,7 +499,7 @@ export function RoutinesView({
 
               <div>
                 <label className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                  実行スケジュール（5フィールド Cron 式: 分 時 日 月 曜日）
+                  実行スケジュール
                 </label>
                 <div className="mb-2 flex flex-wrap gap-1.5">
                   {CRON_PRESETS.map((preset) => (
@@ -509,34 +507,46 @@ export function RoutinesView({
                       key={preset.expr}
                       type="button"
                       onClick={() => setCronExpr(preset.expr)}
-                      className={`rounded-md border px-2 py-1 text-[10px] transition ${
+                      className={`rounded-md border px-2.5 py-1 text-[11px] transition ${
                         cronExpr.trim() === preset.expr
-                          ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200"
+                          ? "border-indigo-500/50 bg-indigo-500/15 font-medium text-indigo-200"
                           : "border-slate-800 bg-slate-950 text-slate-400 hover:text-white"
                       }`}
                     >
-                      {preset.label}{" "}
-                      <span className="font-mono text-[9px] opacity-70">({preset.expr})</span>
+                      {preset.label}
                     </button>
                   ))}
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <input
-                    type="text"
-                    required
-                    value={cronExpr}
-                    onChange={(e) => setCronExpr(e.target.value)}
-                    placeholder="0 9 * * 1-5"
-                    className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none sm:col-span-2"
-                  />
-                  <input
-                    type="text"
-                    value={timezone}
-                    onChange={(e) => setTimezone(e.target.value)}
-                    placeholder="Asia/Tokyo"
-                    className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
+                <details className="group rounded-lg border border-slate-800 bg-slate-950/50">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-[11px] text-slate-400 select-none hover:text-slate-200">
+                    <span>
+                      カスタム Cron / タイムゾーン{" "}
+                      <code className="ml-1 text-[10px] text-slate-500">
+                        ({cronExpr} · {timezone})
+                      </code>
+                    </span>
+                    <ChevronDown className="h-3.5 w-3.5 transition group-open:rotate-180" />
+                  </summary>
+                  <div className="grid grid-cols-1 gap-2 border-t border-slate-800/80 p-2.5 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      required
+                      aria-label="Cron 式"
+                      value={cronExpr}
+                      onChange={(e) => setCronExpr(e.target.value)}
+                      placeholder="0 9 * * 1-5"
+                      className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none sm:col-span-2"
+                    />
+                    <input
+                      type="text"
+                      aria-label="タイムゾーン"
+                      value={timezone}
+                      onChange={(e) => setTimezone(e.target.value)}
+                      placeholder="Asia/Tokyo"
+                      className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                </details>
               </div>
 
               {/* Target repository, branch, visibility, classification */}
@@ -588,21 +598,23 @@ export function RoutinesView({
                   </button>
                 </div>
 
-                <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-200">
-                  <Shield className="h-3 w-3 text-indigo-400" />
-                  <select
-                    aria-label="情報区分"
-                    value={classification}
-                    onChange={(e) => setClassification(e.target.value)}
-                    className="bg-transparent text-[11px] font-medium text-slate-100 focus:outline-none"
-                  >
-                    {allowedClassifications.map((c) => (
-                      <option key={c.id} value={c.id} className="bg-slate-900 text-slate-100">
-                        {c.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {allowedClassifications.length > 1 && (
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-200">
+                    <Shield className="h-3 w-3 text-indigo-400" />
+                    <select
+                      aria-label="情報区分"
+                      value={classification}
+                      onChange={(e) => setClassification(e.target.value)}
+                      className="bg-transparent text-[11px] font-medium text-slate-100 focus:outline-none"
+                    >
+                      {allowedClassifications.map((c) => (
+                        <option key={c.id} value={c.id} className="bg-slate-900 text-slate-100">
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
                 <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
                   <input
@@ -611,103 +623,93 @@ export function RoutinesView({
                     onChange={(e) => setEnabled(e.target.checked)}
                     className="rounded border-slate-700 bg-slate-950 text-indigo-500"
                   />
-                  作成直後から有効にする
+                  有効にする
                 </label>
               </div>
 
-              {/* Optional Slack Channel Notification Target */}
-              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                  <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
-                    <Hash className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Slack 自動投稿先チャンネル（任意）</span>
-                    {slackConnected ? (
-                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] text-emerald-300">
-                        Slack 接続中
-                      </span>
-                    ) : (
-                      <span className="rounded-full border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-400">
-                        Slack 未接続
-                      </span>
-                    )}
-                  </label>
-                  <div className="flex items-center gap-2">
-                    {slackConnected && slackChannels.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setSlackManualMode((v) => !v)}
-                        className="text-[10px] text-slate-400 hover:text-slate-200"
-                      >
-                        {slackManualMode ? "一覧から選択" : "ID を直接入力"}
-                      </button>
-                    )}
-                    {slackConnected && (
-                      <button
-                        type="button"
-                        onClick={() => void loadSlackChannels(true)}
-                        disabled={slackChannelsLoading}
-                        title="Slack チャンネル一覧を再取得"
-                        className="rounded p-0.5 text-slate-400 hover:text-white disabled:opacity-40"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 ${slackChannelsLoading ? "animate-spin" : ""}`}
-                        />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {slackConnected && !slackManualMode && slackChannels.length > 0 ? (
-                  <select
-                    aria-label="Slack 投稿先チャンネル"
-                    value={slackChannelId}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      setSlackChannelId(id);
-                      const ch = slackChannels.find((c) => c.id === id);
-                      setSlackChannelName(ch?.name ?? "");
-                    }}
-                    className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
-                  >
-                    <option value="">投稿しない（Web UI のみ）</option>
-                    {slackChannelId &&
-                      !slackChannels.some((c) => c.id === slackChannelId) && (
-                        <option value={slackChannelId}>
-                          {slackChannelName
-                            ? `#${slackChannelName} (${slackChannelId})`
-                            : slackChannelId}
-                        </option>
+              {/* Optional Slack Channel Notification Target (only shown when Slack is connected or already set) */}
+              {(slackConnected || slackChannelId) && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
+                      <Hash className="h-3.5 w-3.5 text-emerald-400" />
+                      <span>Slack 通知先チャンネル（任意）</span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      {slackConnected && slackChannels.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSlackManualMode((v) => !v)}
+                          className="text-[10px] text-slate-400 hover:text-slate-200"
+                        >
+                          {slackManualMode ? "一覧から選択" : "ID を直接入力"}
+                        </button>
                       )}
-                    {slackChannels.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        {ch.isPrivate ? "🔒 " : "#"}
-                        {ch.name}
-                        {ch.isMember ? "（Bot 参加済）" : "（要 Bot 招待）"} — {ch.id}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    value={slackChannelId}
-                    onChange={(e) => {
-                      setSlackChannelId(e.target.value);
-                      setSlackChannelName("");
-                    }}
-                    placeholder="投稿しない場合は空欄 / チャンネル ID（例: C0123456789）"
-                    className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-                  />
-                )}
+                      {slackConnected && (
+                        <button
+                          type="button"
+                          onClick={() => void loadSlackChannels(true)}
+                          disabled={slackChannelsLoading}
+                          title="Slack チャンネル一覧を再取得"
+                          className="rounded p-0.5 text-slate-400 hover:text-white disabled:opacity-40"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${slackChannelsLoading ? "animate-spin" : ""}`}
+                          />
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
-                {slackChannelsError && (
-                  <p className="mt-1 text-[10px] text-amber-300/90">
-                    チャンネル一覧を取得できませんでした（{slackChannelsError}）。上の欄にチャンネル ID を直接入力しても使えます。
-                  </p>
-                )}
-                <p className="mt-1 text-[10px] text-slate-500">
-                  指定するとレポート本題がチャンネルへ直接投稿され、その投稿へのスレッド返信で会話継続できます（正社員限定ルーティンは社外メンバー参加チャンネルへは自動ブロック）。
-                </p>
-              </div>
+                  {slackConnected && !slackManualMode && slackChannels.length > 0 ? (
+                    <select
+                      aria-label="Slack 投稿先チャンネル"
+                      value={slackChannelId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setSlackChannelId(id);
+                        const ch = slackChannels.find((c) => c.id === id);
+                        setSlackChannelName(ch?.name ?? "");
+                      }}
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="">投稿しない（Web UI のみ）</option>
+                      {slackChannelId &&
+                        !slackChannels.some((c) => c.id === slackChannelId) && (
+                          <option value={slackChannelId}>
+                            {slackChannelName
+                              ? `#${slackChannelName} (${slackChannelId})`
+                              : slackChannelId}
+                          </option>
+                        )}
+                      {slackChannels.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          {ch.isPrivate ? "🔒 " : "#"}
+                          {ch.name}
+                          {ch.isMember ? "（参加済）" : "（要招待）"}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={slackChannelId}
+                      onChange={(e) => {
+                        setSlackChannelId(e.target.value);
+                        setSlackChannelName("");
+                      }}
+                      placeholder="投稿しない場合は空欄 / チャンネル ID（例: C0123456789）"
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                    />
+                  )}
+
+                  {slackChannelsError && (
+                    <p className="mt-1 text-[10px] text-amber-300/90">
+                      チャンネル一覧を取得できませんでした（{slackChannelsError}）。
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-slate-400">
@@ -752,17 +754,9 @@ export function RoutinesView({
                 まだルーティンは登録されていません
               </p>
               <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-slate-500">
-                毎朝の巡回調査や毎週の依存ライブラリ更新チェックなどを Cron で登録すると、時間になったら自動で kovin セッションを起動して結果を残します。
+                毎朝の巡回調査や毎週の依存ライブラリ更新チェックなどを登録すると、時間になったら自動でセッションを起動して結果を残します。
               </p>
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => applyTemplate(ROUTINE_TEMPLATES[0])}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-4 py-2 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
-                >
-                  <Sparkles className="h-3.5 w-3.5 text-violet-300" />
-                  Outer Loop を作成
-                </button>
+              <div className="mt-5 flex justify-center">
                 <button
                   type="button"
                   onClick={openCreateForm}
@@ -801,15 +795,18 @@ export function RoutinesView({
                           >
                             {job.enabled ? "有効" : "停止中"}
                           </span>
-                          <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-                            {job.cronExpr} · {job.timezone}
+                          <span
+                            title={`${job.cronExpr} (${job.timezone})`}
+                            className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300"
+                          >
+                            {formatScheduleLabel(job.cronExpr)}
                           </span>
                         </div>
 
                         <div className="mt-1.5 flex flex-wrap items-center gap-2.5 text-[11px] text-slate-400">
                           <span className="inline-flex items-center gap-1 font-mono text-slate-300">
                             <FolderGit2 className="h-3 w-3 text-indigo-400" />
-                            {job.repo ? `${job.repo}@${job.baseBranch}` : "Org 横断"}
+                            {job.repo ? `${job.repo}@${job.baseBranch}` : "リポジトリ指定なし"}
                           </span>
                           <span className="inline-flex items-center gap-1">
                             {job.visibility === "personal" ? (

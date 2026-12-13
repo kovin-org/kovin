@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { getDefaultConfig, hashProxyToken } from "@kovin/core";
+import { SIDE_CHAT_READ_ONLY_TOOL_NAMES } from "@kovin/harness";
 import { LocalMockSandboxProvider } from "@kovin/sandbox-docker";
 import { SlackSocketTriggerAdapter } from "@kovin/trigger-slack";
 import { afterAll, describe, expect, it } from "vitest";
@@ -3470,6 +3471,12 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       expect(mainJson).toContain("Main Turn 2 finished cleanly.");
       expect(mainJson).not.toContain("Quick side question about PKCE?");
       expect(mainJson).not.toContain("Side Answer 1");
+
+      // Side Chat strictly excludes shell/write tools so parallel questions can never mutate the workspace
+      expect(SIDE_CHAT_READ_ONLY_TOOL_NAMES).toEqual(["read_file", "list_files", "load_skill"]);
+      expect(SIDE_CHAT_READ_ONLY_TOOL_NAMES).not.toContain("bash");
+      expect(SIDE_CHAT_READ_ONLY_TOOL_NAMES).not.toContain("write_file");
+      expect(SIDE_CHAT_READ_ONLY_TOOL_NAMES).not.toContain("edit_file");
 
       // Side Chat automatically allows read-only workspace inspection without any user mode toggle
       const sc3Res = await app.request(`/api/sessions/${session.id}/side-chat/messages`, {

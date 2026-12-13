@@ -99,27 +99,30 @@ export function SideChatPanel({
             <span className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-400" />
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            disabled={resetting || sessionArchived}
-            onClick={() => void handleSyncOrClear(true)}
-            title="メイン会話の最新状態に追従してやり直す"
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
-          >
-            <RefreshCw className={`h-2.5 w-2.5 ${resetting ? "animate-spin" : ""}`} />
-            最新に同期
-          </button>
-          <button
-            type="button"
-            disabled={resetting || (!sideChat?.active && messages.length === 0)}
-            onClick={() => void handleSyncOrClear(false)}
-            title="サイドチャットをクリア"
-            className="inline-flex shrink-0 items-center rounded-md border border-slate-700 bg-slate-900 p-1 text-slate-400 transition hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40"
-          >
-            <Trash2 className="h-3 w-3" />
-          </button>
-        </div>
+        {(sideChat?.active || messages.length > 0) && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              disabled={resetting || sessionArchived}
+              onClick={() => void handleSyncOrClear(true)}
+              title="メイン会話の最新状態に追従して会話をやり直す"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
+            >
+              <RefreshCw className={`h-2.5 w-2.5 ${resetting ? "animate-spin" : ""}`} />
+              最新に同期
+            </button>
+            <button
+              type="button"
+              disabled={resetting}
+              onClick={() => void handleSyncOrClear(false)}
+              title="サイドチャットをクリア"
+              aria-label="サイドチャットをクリア"
+              className="inline-flex shrink-0 items-center rounded-md border border-slate-700 bg-slate-900 p-1 text-slate-400 transition hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Scrollable Timeline */}

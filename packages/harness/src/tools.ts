@@ -297,6 +297,12 @@ export async function loadMergedSkillBundleFromSandbox(
   }
 }
 
+export const SIDE_CHAT_READ_ONLY_TOOL_NAMES = [
+  "read_file",
+  "list_files",
+  "load_skill",
+] as const;
+
 export const READ_ONLY_TOOL_NAMES = [
   "read_file",
   "list_files",

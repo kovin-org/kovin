@@ -9,7 +9,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronUp,
   Coins,
   ExternalLink,
   FileCode2,
@@ -22,21 +21,18 @@ import {
   Globe,
   Image as ImageIcon,
   Link2,
-  ListPlus,
   Lock,
   LogIn,
   LogOut,
   MessageSquarePlus,
   Minimize2,
-  Pause,
-  Play,
+  MoreHorizontal,
+  PanelRight,
   Plug,
-  Plus,
   RefreshCw,
   Repeat,
   Search,
   Send,
-  Settings2,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -54,7 +50,6 @@ import {
   abortSession,
   archiveSession,
   cancelQueuedMessage,
-  clearQueuedMessages,
   compactSession,
   createSession,
   deleteSession,
@@ -67,12 +62,9 @@ import {
   fetchSessionSkills,
   fetchSessions,
   forkSession,
-  pauseSandbox,
-  promoteQueuedMessageToSteer,
   readArtifact,
   readWorkspaceFile,
   refreshMcpServers,
-  resumeSandbox,
   sendMessage,
   sendSideChatMessage,
   unarchiveSession,
@@ -100,7 +92,6 @@ import type {
   GitHubRepoOption,
   KovinMeta,
   McpServerStatus,
-  MessageDispatchMode,
   QueuedMessageRecord,
   ScheduledJobRecord,
   SessionDetail,
@@ -118,17 +109,131 @@ import type {
   WorkspaceFileDiffResponse,
 } from "./types.ts";
 
-type RightTab = "overview" | "sidechat" | "changes" | "subagents" | "outputs" | "audit";
+type RightTab = "overview" | "changes" | "sidechat";
 
 const EFFORT_LABELS: Record<ThinkingLevel, string> = {
-  off: "Off",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "X-High",
-  max: "Max",
+  off: "オフ",
+  minimal: "最小",
+  low: "軽め",
+  medium: "標準",
+  high: "じっくり",
+  xhigh: "深く",
+  max: "最大",
 };
+
+interface TimelineToolDoneItem {
+  id: string;
+  name: string;
+  summary: string;
+  output: string;
+  isError: boolean;
+}
+
+type TimelineDisplayItem =
+  | { kind: "event"; event: SessionEventRecord }
+  | { kind: "tool_running"; id: string; name: string; summary: string }
+  | { kind: "tool_done"; item: TimelineToolDoneItem }
+  | { kind: "tool_group"; id: string; items: TimelineToolDoneItem[] };
+
+function buildTimelineDisplayItems(events: SessionEventRecord[]): TimelineDisplayItem[] {
+  const completedCallIds = new Set<string>();
+  const startSummaryByCallId = new Map<string, string>();
+
+  for (const evt of events) {
+    const callId = typeof evt.payload.callId === "string" ? evt.payload.callId : "";
+    if (evt.kind === "tool_end" && callId) {
+      completedCallIds.add(callId);
+    } else if (evt.kind === "tool_start" && callId && !startSummaryByCallId.has(callId)) {
+      const s = typeof evt.payload.summary === "string" ? evt.payload.summary : "";
+      if (s) startSummaryByCallId.set(callId, s);
+    }
+  }
+
+  const raw: TimelineDisplayItem[] = [];
+  const seenRunningCalls = new Set<string>();
+
+  for (let i = 0; i < events.length; i += 1) {
+    const evt = events[i];
+    if (evt.kind === "tool_start") {
+      const callId = typeof evt.payload.callId === "string" ? evt.payload.callId : "";
+      const name = String(evt.payload.name ?? "");
+      if (callId) {
+        if (completedCallIds.has(callId) || seenRunningCalls.has(callId)) continue;
+        seenRunningCalls.add(callId);
+      } else {
+        const nextEvt = events[i + 1];
+        if (nextEvt?.kind === "tool_end" && String(nextEvt.payload.name ?? "") === name) {
+          continue;
+        }
+      }
+      raw.push({
+        kind: "tool_running",
+        id: evt.id,
+        name,
+        summary: typeof evt.payload.summary === "string" ? evt.payload.summary : "",
+      });
+      continue;
+    }
+
+    if (evt.kind === "tool_end") {
+      const callId = typeof evt.payload.callId === "string" ? evt.payload.callId : "";
+      const name = String(evt.payload.name ?? "");
+      const summary =
+        (typeof evt.payload.summary === "string" && evt.payload.summary) ||
+        (callId ? startSummaryByCallId.get(callId) ?? "" : "");
+      raw.push({
+        kind: "tool_done",
+        item: {
+          id: evt.id,
+          name,
+          summary,
+          output: String(evt.payload.output ?? ""),
+          isError: Boolean(evt.payload.isError),
+        },
+      });
+      continue;
+    }
+
+    raw.push({ kind: "event", event: evt });
+  }
+
+  // Group 2+ consecutive successful completed tool calls into a single collapsible summary row
+  const grouped: TimelineDisplayItem[] = [];
+  let buffer: TimelineToolDoneItem[] = [];
+
+  const flushBuffer = () => {
+    if (buffer.length === 0) return;
+    if (buffer.length === 1) {
+      grouped.push({ kind: "tool_done", item: buffer[0] });
+    } else {
+      grouped.push({ kind: "tool_group", id: buffer[0].id, items: buffer });
+    }
+    buffer = [];
+  };
+
+  for (const item of raw) {
+    if (item.kind === "tool_done" && !item.item.isError) {
+      buffer.push(item.item);
+    } else {
+      flushBuffer();
+      grouped.push(item);
+    }
+  }
+  flushBuffer();
+
+  return grouped;
+}
+
+function summarizeToolGroupNames(items: TimelineToolDoneItem[]): string {
+  const counts = new Map<string, number>();
+  for (const it of items) {
+    const label = it.name || "tool";
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
+    .join(", ");
+}
 
 const MAX_USER_IMAGES = 4;
 const MAX_USER_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -422,7 +527,10 @@ export default function App() {
   const [newPrompt, setNewPrompt] = useState("");
   const [newImages, setNewImages] = useState<DraftImage[]>([]);
   const [newDragOver, setNewDragOver] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showModelPopover, setShowModelPopover] = useState(false);
+  const [showSessionMenu, setShowSessionMenu] = useState(false);
+  const [showAccountMenu, setShowAccountMenu] = useState(false);
+  const [showMobileInspector, setShowMobileInspector] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -430,7 +538,6 @@ export default function App() {
   const [composerText, setComposerText] = useState("");
   const [composerImages, setComposerImages] = useState<DraftImage[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
-  const [busyDispatchMode, setBusyDispatchMode] = useState<MessageDispatchMode>("steer");
   const [sending, setSending] = useState(false);
   const [compactingSession, setCompactingSession] = useState(false);
   const [newSlashIdx, setNewSlashIdx] = useState(0);
@@ -447,6 +554,8 @@ export default function App() {
   const openSession = useCallback((sid: string, replace = false) => {
     setShowCreate(false);
     setShowRoutines(false);
+    setShowSessionMenu(false);
+    setShowModelPopover(false);
     setSessionLoadError(null);
     setComposerImages([]);
     setSelectedId(sid);
@@ -457,6 +566,8 @@ export default function App() {
     setCreateError(null);
     setSessionLoadError(null);
     setShowRoutines(false);
+    setShowSessionMenu(false);
+    setShowMobileInspector(false);
     setShowCreate(true);
     setSelectedId(null);
     syncRoutePath("/", replace);
@@ -465,6 +576,8 @@ export default function App() {
   const openRoutines = useCallback((replace = false) => {
     setSessionLoadError(null);
     setShowCreate(false);
+    setShowSessionMenu(false);
+    setShowMobileInspector(false);
     setShowRoutines(true);
     setSelectedId(null);
     syncRoutePath("/routines", replace);
@@ -521,15 +634,19 @@ export default function App() {
       setUsageBySession(s.usageBySession ?? {});
       setGlobalError(null);
       // Adjust default classification for current persona if current choice isn't held
-      if (!m.actor.classifications.includes(newClassification)) {
+      setNewClassification((prev) => {
+        if (m.actor.classifications.includes(prev)) return prev;
         const held = m.classifications.filter((c) => m.actor.classifications.includes(c.id));
-        const highestHeld = held[held.length - 1]?.id ?? m.actor.classifications[m.actor.classifications.length - 1] ?? "partner";
-        setNewClassification(highestHeld);
-      }
+        return (
+          held[held.length - 1]?.id ??
+          m.actor.classifications[m.actor.classifications.length - 1] ??
+          "partner"
+        );
+      });
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : String(err));
     }
-  }, [newClassification]);
+  }, []);
 
   const effectiveActor = authStatus?.provider === "oidc" ? "" : actorId;
 
@@ -876,11 +993,54 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowSearchModal((prev) => !prev);
+        return;
+      }
+      if (e.key === "Escape") {
+        if (artifactModal) {
+          setArtifactModal(null);
+        } else if (workspaceModal) {
+          setWorkspaceModal(null);
+        } else if (forkModal && !forking) {
+          setForkModal(null);
+        } else if (confirmDeleteSession && !managingSession) {
+          setConfirmDeleteSession(null);
+        } else if (showUsageDashboard) {
+          setShowUsageDashboard(false);
+        } else if (showMcp) {
+          setShowMcp(false);
+        } else if (showSkills) {
+          setShowSkills(false);
+        } else if (showSearchModal) {
+          setShowSearchModal(false);
+        } else if (showSessionMenu) {
+          setShowSessionMenu(false);
+        } else if (showAccountMenu) {
+          setShowAccountMenu(false);
+        } else if (showModelPopover) {
+          setShowModelPopover(false);
+        } else if (showMobileInspector) {
+          setShowMobileInspector(false);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [
+    artifactModal,
+    workspaceModal,
+    forkModal,
+    forking,
+    confirmDeleteSession,
+    managingSession,
+    showUsageDashboard,
+    showMcp,
+    showSkills,
+    showSearchModal,
+    showSessionMenu,
+    showAccountMenu,
+    showModelPopover,
+    showMobileInspector,
+  ]);
 
   const classificationMap = useMemo(() => {
     const map = new Map<string, { label: string }>();
@@ -1238,7 +1398,7 @@ export default function App() {
         initialPrompt: newPrompt.trim() || undefined,
         images: toImageInputs(newImages),
       });
-      setShowAdvanced(false);
+      setShowModelPopover(false);
       setNewRepo("");
       setNewPrompt("");
       setNewImages([]);
@@ -1254,6 +1414,27 @@ export default function App() {
     }
   }
 
+  async function handleCompactSession(instructions?: string): Promise<{ compacted: boolean; reason?: string }> {
+    if (!selectedId) {
+      return { compacted: false, reason: "セッションが選択されていません。" };
+    }
+    setCompactingSession(true);
+    try {
+      const res = await compactSession(effectiveActor, selectedId, instructions);
+      if (res.usage) {
+        setDetail((prev) =>
+          prev && prev.session.id === selectedId ? { ...prev, usage: res.usage } : prev,
+        );
+      }
+      if (res.compacted) {
+        void loadDetail(selectedId);
+      }
+      return { compacted: res.compacted, reason: res.reason };
+    } finally {
+      setCompactingSession(false);
+    }
+  }
+
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
     if (!selectedId || (!composerText.trim() && composerImages.length === 0) || sending) return;
@@ -1266,6 +1447,7 @@ export default function App() {
       const question = (btwMatch[1] ?? "").trim();
       setComposerText("");
       setRightTab("sidechat");
+      setShowMobileInspector(true);
       if (!question) return;
       setSending(true);
       try {
@@ -1286,7 +1468,7 @@ export default function App() {
     setComposerImages([]);
     setSending(true);
     try {
-      const dispatchMode = detail?.session.status === "running" ? busyDispatchMode : undefined;
+      const dispatchMode = detail?.session.status === "running" ? "steer" : undefined;
       const res = await sendMessage(
         effectiveActor,
         selectedId,
@@ -1417,6 +1599,10 @@ export default function App() {
     (detail?.pullRequests.length ?? 0) +
     (detail?.artifacts.length ?? 0);
 
+  const totalCostUsd = Object.values(usageBySession).reduce((acc, u) => acc + u.costTotal, 0);
+  const mcpConnectedCount = mcpServers.filter((s) => s.status === "connected").length;
+  const mcpHasError = mcpServers.some((s) => s.status === "error");
+
   // Production SSO Login Gate (rendered when auth.provider === "oidc" and user has no valid signed session cookie)
   if (authStatus && authStatus.provider === "oidc" && !authStatus.authenticated) {
     const returnTo = `${window.location.pathname}${window.location.search}`;
@@ -1430,12 +1616,12 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-lg font-semibold text-white">kovin</h1>
-              <p className="text-xs text-slate-400">Cloud Coding Agent Harness</p>
+              <p className="text-xs text-slate-400">Cloud Coding Agent</p>
             </div>
           </div>
 
           <p className="mt-5 text-xs leading-relaxed text-slate-300">
-            社内 SSO（OIDC）で認証して利用します。ID・パスワード・MFA は IdP（Okta / Keycloak 等）側で処理され、所属グループに応じて情報区分（正社員限定 / パートナー可）が自動で決まります。
+            社内 SSO アカウントでログインして利用します。所属グループに応じて閲覧権限・情報区分が自動で設定されます。
           </p>
 
           <a
@@ -1448,73 +1634,31 @@ export default function App() {
 
           <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-            <span>PKCE (S256) · JWKS 署名検証 · HttpOnly Session Cookie</span>
+            <span>社内 SSO で安全に認証されます</span>
           </div>
         </div>
       </div>
     );
   }
 
+  const slackLink = authStatus?.linkedIdentities?.find((l) => l.provider === "slack");
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
       {/* Top Header Bar */}
-      <header className="flex h-13 shrink-0 items-center justify-between border-b border-slate-800/90 bg-slate-900/80 px-4 backdrop-blur">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 font-semibold tracking-tight text-white">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-400 ring-1 ring-indigo-500/40">
-              <Bot className="h-4 w-4" />
-            </div>
-            <span className="text-base">kovin</span>
+      <header className="relative z-20 flex h-13 shrink-0 items-center justify-between border-b border-slate-800/90 bg-slate-900/80 px-4 backdrop-blur">
+        <button
+          type="button"
+          onClick={() => openNewSession()}
+          className="flex items-center gap-2 font-semibold tracking-tight text-white hover:opacity-90"
+        >
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-400 ring-1 ring-indigo-500/40">
+            <Bot className="h-4 w-4" />
           </div>
-          <span className="hidden rounded-md border border-slate-800 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-400 md:inline-block">
-            pi-durable · Zero-Cred Sandbox ({meta?.sandboxProvider ?? "..."})
-          </span>
-          {meta?.slackConnected && (
-            <span className="hidden items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 md:inline-flex">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              Slack Socket Mode
-            </span>
-          )}
-        </div>
+          <span className="text-base">kovin</span>
+        </button>
 
-        {/* Dev Persona Switcher (Enterprise Practice Feature) */}
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setShowUsageDashboard(true)}
-            title="コスト・トークン利用状況ダッシュボードを開く"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-amber-500/40 hover:text-white"
-          >
-            <Coins className="h-3.5 w-3.5 text-amber-400" />
-            <span className="font-mono">
-              {formatUsd(
-                Object.values(usageBySession).reduce((acc, u) => acc + u.costTotal, 0),
-              )}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowMcp(true)}
-            title="ホスト側 MCP サーバー接続状況とツール一覧を表示"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-emerald-500/40 hover:text-white"
-          >
-            <Plug
-              className={`h-3.5 w-3.5 ${
-                mcpServers.some((s) => s.status === "error")
-                  ? "text-rose-400"
-                  : mcpServers.some((s) => s.status === "connected")
-                    ? "text-emerald-400"
-                    : "text-slate-400"
-              }`}
-            />
-            <span>
-              MCP (
-              {mcpServers.filter((s) => s.status === "connected").length}
-              {mcpServers.length > 0 ? `/${mcpServers.length}` : ""})
-            </span>
-          </button>
-
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => setShowSkills(true)}
@@ -1525,60 +1669,9 @@ export default function App() {
             <span>スキル ({activeSkillTotalCount})</span>
           </button>
 
-          {authStatus?.provider === "oidc" ? (
-            <div className="flex items-center gap-2">
-              {(() => {
-                const slackLink = authStatus.linkedIdentities?.find((l) => l.provider === "slack");
-                if (!slackLink) return null;
-                return (
-                  <div className="hidden items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200 sm:flex">
-                    <span>Slack: {slackLink.externalUserName ?? slackLink.externalUserId}</span>
-                    <button
-                      type="button"
-                      title="Slack アカウント連携を解除"
-                      onClick={() => {
-                        void unlinkIdentity(effectiveActor, "slack")
-                          .then(() => loadMetaAndSessions(actorId))
-                          .catch((err) =>
-                            setGlobalError(err instanceof Error ? err.message : String(err)),
-                          );
-                      }}
-                      className="rounded px-1 text-[10px] text-sky-300/80 hover:bg-sky-500/20 hover:text-white"
-                    >
-                      解除
-                    </button>
-                  </div>
-                );
-              })()}
-              <div className="flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1">
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                <span className="text-xs font-medium text-slate-100">
-                  {meta?.actor.name ?? authStatus.actor?.name}
-                </span>
-                <ClassificationBadge
-                  classification={
-                    meta?.actor.classifications[meta.actor.classifications.length - 1] ?? "partner"
-                  }
-                  label={
-                    classificationMap.get(
-                      meta?.actor.classifications[meta.actor.classifications.length - 1] ?? "partner",
-                    )?.label
-                  }
-                />
-              </div>
-              <a
-                href="/auth/logout"
-                title="ログアウト"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-white"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>ログアウト</span>
-              </a>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              <span className="text-[11px] text-slate-400">権限ロール切替 (Dev):</span>
+          {authStatus?.provider !== "oidc" && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               <select
                 aria-label="ロール切替"
                 value={actorId}
@@ -1587,12 +1680,158 @@ export default function App() {
               >
                 {(meta?.actors ?? []).map((a) => (
                   <option key={a.id} value={a.id} className="bg-slate-900 text-slate-100">
-                    {a.name} [{a.classifications.join(", ")}]
+                    {a.name}
                   </option>
                 ))}
               </select>
             </div>
           )}
+
+          {/* Account / Tools Menu (Cost, MCP, Slack link, Logout) */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-label="アカウント・設定メニュー"
+              aria-expanded={showAccountMenu}
+              onClick={() => setShowAccountMenu((v) => !v)}
+              className={`relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                showAccountMenu
+                  ? "border-indigo-500/50 bg-indigo-500/15 text-white"
+                  : "border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-white"
+              }`}
+            >
+              {authStatus?.provider === "oidc" ? (
+                <>
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="max-w-32 truncate font-medium text-slate-100">
+                    {meta?.actor.name ?? authStatus.actor?.name}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                  <span>メニュー</span>
+                </>
+              )}
+              <ChevronDown className="h-3 w-3 text-slate-400" />
+              {mcpHasError && (
+                <span
+                  className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-slate-900"
+                  title="MCP サーバーにエラーがあります"
+                />
+              )}
+            </button>
+
+            {showAccountMenu && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setShowAccountMenu(false)}
+                />
+                <div className="absolute right-0 z-40 mt-1.5 w-60 overflow-hidden rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-xs shadow-2xl">
+                  {authStatus?.provider === "oidc" && (
+                    <div className="border-b border-slate-800 px-3 py-2">
+                      <div className="truncate font-medium text-white">
+                        {meta?.actor.name ?? authStatus.actor?.name}
+                      </div>
+                      <div className="mt-1">
+                        <ClassificationBadge
+                          classification={
+                            meta?.actor.classifications[meta.actor.classifications.length - 1] ??
+                            "partner"
+                          }
+                          label={
+                            classificationMap.get(
+                              meta?.actor.classifications[meta.actor.classifications.length - 1] ??
+                                "partner",
+                            )?.label
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAccountMenu(false);
+                      setShowUsageDashboard(true);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Coins className="h-3.5 w-3.5 text-amber-400" />
+                      <span>利用状況・コスト</span>
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {formatUsd(totalCostUsd)}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAccountMenu(false);
+                      setShowMcp(true);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Plug
+                        className={`h-3.5 w-3.5 ${
+                          mcpHasError
+                            ? "text-rose-400"
+                            : mcpConnectedCount > 0
+                              ? "text-emerald-400"
+                              : "text-slate-400"
+                        }`}
+                      />
+                      <span>MCP サーバー</span>
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {mcpConnectedCount}
+                      {mcpServers.length > 0 ? `/${mcpServers.length}` : ""}
+                    </span>
+                  </button>
+
+                  {slackLink && (
+                    <div className="flex items-center justify-between gap-2 border-t border-slate-800 px-3 py-2 text-[11px]">
+                      <span className="truncate text-sky-300">
+                        Slack: {slackLink.externalUserName ?? slackLink.externalUserId}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!window.confirm("Slack アカウントの連携を解除しますか？")) return;
+                          setShowAccountMenu(false);
+                          void unlinkIdentity(effectiveActor, "slack")
+                            .then(() => loadMetaAndSessions(actorId))
+                            .catch((err) =>
+                              setGlobalError(err instanceof Error ? err.message : String(err)),
+                            );
+                        }}
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-200"
+                      >
+                        連携解除
+                      </button>
+                    </div>
+                  )}
+
+                  {authStatus?.provider === "oidc" && (
+                    <div className="border-t border-slate-800 pt-1">
+                      <a
+                        href="/auth/logout"
+                        className="flex w-full items-center gap-2 px-3 py-2 text-slate-300 hover:bg-slate-800 hover:text-white"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>ログアウト</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1629,25 +1868,6 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setShowSearchModal(true)}
-              title="過去セッションのメッセージ・エラーを横断検索 (Ctrl+K / ⌘K)"
-              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
-                showSearchModal
-                  ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
-                  : "text-slate-200 hover:bg-slate-800/70 hover:text-white"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <Search className="h-4 w-4 shrink-0 text-slate-400" />
-                <span>検索</span>
-              </span>
-              <kbd className="rounded border border-slate-700/80 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                ⌘K
-              </kbd>
-            </button>
-
-            <button
-              type="button"
               onClick={() => openRoutines()}
               className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                 showRoutines
@@ -1675,16 +1895,37 @@ export default function App() {
             </button>
           </nav>
 
+          {/* Unified Search + Visibility Filter */}
           <div className="space-y-2 border-b border-slate-800/80 p-3">
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-slate-500" />
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="セッション・リポ検索..."
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pr-3 pl-8 text-xs text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                placeholder="セッション検索..."
+                className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pr-12 pl-8 text-xs text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
+              <div className="absolute right-1.5 flex items-center gap-1">
+                {searchQuery && (
+                  <button
+                    type="button"
+                    aria-label="検索をクリア"
+                    onClick={() => setSearchQuery("")}
+                    className="rounded p-0.5 text-slate-500 hover:text-slate-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowSearchModal(true)}
+                  title="過去セッションの会話・エラーを全文検索 (Ctrl+K / ⌘K)"
+                  className="rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 transition hover:border-indigo-500/50 hover:text-slate-200"
+                >
+                  ⌘K
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-950 p-1 text-[11px]">
@@ -1699,44 +1940,34 @@ export default function App() {
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  {tab === "all" ? "すべて" : tab === "team" ? "チーム" : "パーソナル"}
+                  {tab === "all" ? "すべて" : tab === "team" ? "チーム" : "個人"}
                 </button>
               ))}
-            </div>
-
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950 p-1 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setShowArchived(false)}
-                className={`rounded-md py-1 font-medium transition ${
-                  !showArchived
-                    ? "bg-slate-800 text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                進行中 ({activeSessionsCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowArchived(true)}
-                className={`inline-flex items-center justify-center gap-1 rounded-md py-1 font-medium transition ${
-                  showArchived
-                    ? "bg-slate-800 text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <Archive className="h-3 w-3" />
-                アーカイブ ({archivedSessionsCount})
-              </button>
             </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-2">
+            {showArchived && (
+              <div className="mb-2 flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
+                  <Archive className="h-3 w-3" />
+                  アーカイブ済み ({archivedSessionsCount})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowArchived(false)}
+                  className="text-indigo-400 hover:text-indigo-300"
+                >
+                  戻る
+                </button>
+              </div>
+            )}
+
             {groupedSessions.length === 0 ? (
               <div className="px-3 py-8 text-center text-xs text-slate-500">
                 {showArchived
                   ? "アーカイブ済みのセッションはありません。"
-                  : `現在のロール（${meta?.actor.name}）で閲覧可能なセッションはありません。`}
+                  : "表示できるセッションはありません。"}
               </div>
             ) : (
               <div className="space-y-3">
@@ -1745,7 +1976,7 @@ export default function App() {
                     <div className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-slate-500">
                       {group.label}
                     </div>
-                    <div className="space-y-1">
+                    <div className="space-y-0.5">
                       {group.sessions.map((s) => {
                         const active = s.id === selectedId && !showCreate && !showRoutines;
                         const clsLabel =
@@ -1779,23 +2010,25 @@ export default function App() {
                                 <StatusDot status={s.status} />
                               )}
                             </div>
-                            <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-400">
-                              {s.visibility === "personal" ? (
-                                <Lock className="h-3 w-3 text-slate-400" />
-                              ) : (
-                                <Users className="h-3 w-3 text-indigo-400" />
-                              )}
-                              <span className="truncate">{s.repo || "Org 横断"}</span>
-                            </div>
-                            <div className="mt-1.5 flex items-center justify-between gap-2">
-                              <ClassificationBadge
-                                classification={s.classification}
-                                label={clsLabel}
-                              />
-                              <div className="flex items-center gap-1.5 text-[10px]">
-                                {usageBySession[s.id] && usageBySession[s.id].costTotal > 0 && (
-                                  <span className="font-mono text-amber-300/90">
-                                    {formatUsd(usageBySession[s.id].costTotal)}
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {s.visibility === "personal" ? (
+                                  <Lock className="h-3 w-3 shrink-0 text-slate-500" />
+                                ) : (
+                                  <Users className="h-3 w-3 shrink-0 text-indigo-400/80" />
+                                )}
+                                <span className="truncate">{s.repo || "リポジトリ指定なし"}</span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
+                                {allowedClassificationsForActor.length > 1 && (
+                                  <span
+                                    className={`rounded px-1 py-0.5 text-[9px] font-medium ${
+                                      s.classification === "employee"
+                                        ? "bg-indigo-500/15 text-indigo-300"
+                                        : "bg-amber-500/15 text-amber-300"
+                                    }`}
+                                  >
+                                    {clsLabel}
                                   </span>
                                 )}
                                 <span className="text-slate-500">{formatTime(s.updatedAt)}</span>
@@ -1810,6 +2043,29 @@ export default function App() {
               </div>
             )}
           </div>
+
+          {/* Subtle Archive Footer Toggle */}
+          {(archivedSessionsCount > 0 || showArchived) && (
+            <div className="border-t border-slate-800/80 p-2">
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-200"
+              >
+                {showArchived ? (
+                  <>
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                    <span>進行中のセッションを表示 ({activeSessionsCount})</span>
+                  </>
+                ) : (
+                  <>
+                    <Archive className="h-3.5 w-3.5" />
+                    <span>アーカイブ済みを表示 ({archivedSessionsCount})</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </aside>
 
         {/* CENTER PANE: Routines View, Access Denied / 404, One-Box Start, OR Live Session Stream */}
@@ -1862,7 +2118,7 @@ export default function App() {
                       何を進めますか？
                     </h1>
                     <p className="mt-1 text-xs text-slate-400">
-                      指示を書いて Enter で即開始。リポ未指定なら許可 Org 内を横断して必要に応じて自動 clone します。
+                      指示を入力して Enter で開始できます。リポジトリ未指定のままでも開始できます。
                     </p>
                   </div>
                   {detail && (
@@ -2015,11 +2271,7 @@ export default function App() {
                   )}
 
                   {/* Compact inline controls bar */}
-                  <div
-                    className={`flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 bg-slate-950/50 px-3 py-2 ${
-                      showAdvanced ? "" : "rounded-b-2xl"
-                    }`}
-                  >
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t border-slate-800/80 bg-slate-950/50 px-3 py-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {/* Image attach button */}
                       <button
@@ -2066,17 +2318,13 @@ export default function App() {
                         </button>
                       </div>
 
-                      {/* Classification selector pill (only shows classifications held by current actor) */}
-                      <div
-                        title="このセッションでエージェントにアクセス許可する情報の機密レベル"
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
-                      >
-                        <Shield className="h-3 w-3 text-indigo-400" />
-                        {allowedClassificationsForActor.length <= 1 ? (
-                          <span className="font-medium text-slate-200">
-                            {allowedClassificationsForActor[0]?.label ?? newClassification}
-                          </span>
-                        ) : (
+                      {/* Classification selector pill (only shown when actor can choose between multiple levels) */}
+                      {allowedClassificationsForActor.length > 1 && (
+                        <div
+                          title="このセッションの情報区分を選択"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                        >
+                          <Shield className="h-3 w-3 text-indigo-400" />
                           <select
                             aria-label="情報区分"
                             value={newClassification}
@@ -2089,8 +2337,8 @@ export default function App() {
                               </option>
                             ))}
                           </select>
-                        )}
-                      </div>
+                        </div>
+                      )}
 
                       {/* Searchable GitHub Repository Picker */}
                       <RepoPicker
@@ -2132,47 +2380,120 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Direct Usable Model Picker Pill */}
+                      {/* Single Model & Effort Popover Pill */}
                       {usableProviders.length > 0 ? (
-                        <div
-                          title={`認証済みの利用可能なモデルのみ選択できます (${newProvider})`}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
-                        >
-                          <Bot className="h-3 w-3 shrink-0 text-indigo-400" />
-                          <select
-                            aria-label="使用モデル"
-                            value={`${newProvider}::${newModelId}`}
-                            onChange={(e) => {
-                              const [pId, mId] = e.target.value.split("::");
-                              if (pId) setNewProvider(pId);
-                              if (mId) setNewModelId(mId);
-                            }}
-                            className="max-w-[165px] bg-transparent font-mono text-[11px] text-slate-100 focus:outline-none"
+                        <div className="relative">
+                          <button
+                            type="button"
+                            aria-label="モデルと推論強度を設定"
+                            aria-expanded={showModelPopover}
+                            onClick={() => setShowModelPopover((v) => !v)}
+                            className={`inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition ${
+                              showModelPopover
+                                ? "border-indigo-500/50 bg-indigo-500/15 text-white"
+                                : "border-slate-800 bg-slate-900 text-slate-200 hover:border-slate-700"
+                            }`}
                           >
-                            {usableProviders.length === 1
-                              ? usableProviders[0].models.map((m) => (
-                                  <option
-                                    key={m.id}
-                                    value={`${usableProviders[0].id}::${m.id}`}
-                                    className="bg-slate-900 text-slate-100"
+                            <Bot className="h-3 w-3 shrink-0 text-indigo-400" />
+                            <span className="truncate font-mono">{newModelId}</span>
+                            {selectedModelThinkingLevels.length > 0 && (
+                              <span className="shrink-0 text-sky-300">
+                                · {EFFORT_LABELS[newThinkingLevel] ?? newThinkingLevel}
+                              </span>
+                            )}
+                            <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                          </button>
+
+                          {showModelPopover && (
+                            <>
+                              <div
+                                className="fixed inset-0 z-30"
+                                onClick={() => setShowModelPopover(false)}
+                              />
+                              <div className="absolute left-0 z-40 mt-1.5 w-80 max-w-[90vw] space-y-3 rounded-xl border border-slate-700/90 bg-slate-900 p-3.5 text-xs shadow-2xl">
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between">
+                                    <label className="text-[11px] font-medium text-slate-300">
+                                      使用モデル
+                                    </label>
+                                    {selectedProviderMeta && (
+                                      <span className="font-mono text-[10px] text-slate-400">
+                                        {selectedProviderMeta.id}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <select
+                                    aria-label="使用モデル"
+                                    value={`${newProvider}::${newModelId}`}
+                                    onChange={(e) => {
+                                      const [pId, mId] = e.target.value.split("::");
+                                      if (pId) setNewProvider(pId);
+                                      if (mId) setNewModelId(mId);
+                                    }}
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-white focus:border-indigo-500 focus:outline-none"
                                   >
-                                    {m.id}
-                                  </option>
-                                ))
-                              : usableProviders.map((p) => (
-                                  <optgroup key={p.id} label={p.id} className="bg-slate-900 text-slate-300">
-                                    {p.models.map((m) => (
-                                      <option
-                                        key={`${p.id}::${m.id}`}
-                                        value={`${p.id}::${m.id}`}
-                                        className="bg-slate-900 text-slate-100"
-                                      >
-                                        {m.id}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                ))}
-                          </select>
+                                    {usableProviders.length === 1
+                                      ? usableProviders[0].models.map((m) => (
+                                          <option
+                                            key={m.id}
+                                            value={`${usableProviders[0].id}::${m.id}`}
+                                            className="bg-slate-900 text-slate-100"
+                                          >
+                                            {m.id}
+                                            {m.contextWindow
+                                              ? ` (${formatTokens(m.contextWindow)})`
+                                              : ""}
+                                          </option>
+                                        ))
+                                      : usableProviders.map((p) => (
+                                          <optgroup
+                                            key={p.id}
+                                            label={p.id}
+                                            className="bg-slate-900 text-slate-300"
+                                          >
+                                            {p.models.map((m) => (
+                                              <option
+                                                key={`${p.id}::${m.id}`}
+                                                value={`${p.id}::${m.id}`}
+                                                className="bg-slate-900 text-slate-100"
+                                              >
+                                                {m.id}
+                                                {m.contextWindow
+                                                  ? ` (${formatTokens(m.contextWindow)})`
+                                                  : ""}
+                                              </option>
+                                            ))}
+                                          </optgroup>
+                                        ))}
+                                  </select>
+                                </div>
+
+                                {selectedModelThinkingLevels.length > 0 && (
+                                  <div className="space-y-1.5">
+                                    <label className="block text-[11px] font-medium text-slate-300">
+                                      推論強度
+                                    </label>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {selectedModelThinkingLevels.map((lvl) => (
+                                        <button
+                                          key={lvl}
+                                          type="button"
+                                          onClick={() => setNewThinkingLevel(lvl)}
+                                          className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                                            newThinkingLevel === lvl
+                                              ? "border-sky-500/60 bg-sky-500/15 font-medium text-sky-200"
+                                              : "border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                          }`}
+                                        >
+                                          {EFFORT_LABELS[lvl] ?? lvl}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          )}
                         </div>
                       ) : (
                         <span
@@ -2183,47 +2504,6 @@ export default function App() {
                           <span>LLM 未認証</span>
                         </span>
                       )}
-
-                      {/* Direct Effort (ThinkingLevel) Picker Pill */}
-                      {selectedModelThinkingLevels.length > 0 && (
-                        <div
-                          title="推論強度（Reasoning Effort）— セッション開始後も途中で変更できます"
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
-                        >
-                          <Gauge className="h-3 w-3 shrink-0 text-sky-400" />
-                          <select
-                            aria-label="推論強度"
-                            value={newThinkingLevel}
-                            onChange={(e) => setNewThinkingLevel(e.target.value as ThinkingLevel)}
-                            className="bg-transparent font-mono text-[11px] text-slate-100 focus:outline-none"
-                          >
-                            {selectedModelThinkingLevels.map((lvl) => (
-                              <option key={lvl} value={lvl} className="bg-slate-900 text-slate-100">
-                                {EFFORT_LABELS[lvl] ?? lvl}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-
-                      {/* Advanced options toggle (Model details / Custom Branch) */}
-                      <button
-                        type="button"
-                        onClick={() => setShowAdvanced((v) => !v)}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
-                          showAdvanced
-                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-300"
-                            : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        <Settings2 className="h-3 w-3" />
-                        <span>詳細</span>
-                        {showAdvanced ? (
-                          <ChevronUp className="h-3 w-3" />
-                        ) : (
-                          <ChevronDown className="h-3 w-3" />
-                        )}
-                      </button>
                     </div>
 
                     <button
@@ -2239,134 +2519,7 @@ export default function App() {
                       {creating ? "起動中..." : "開始"}
                     </button>
                   </div>
-
-                  {/* Collapsible Advanced Options */}
-                  {showAdvanced && (
-                    <div className="space-y-3 rounded-b-2xl border-t border-slate-800 bg-slate-950/80 p-4 text-xs">
-                      <div>
-                        <div className="mb-1.5 flex items-center justify-between gap-2">
-                          <label className="text-[11px] font-medium text-slate-400">
-                            利用可能なモデル（認証済みプロバイダのみ）
-                          </label>
-                          {selectedProviderMeta && (
-                            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                              <Check className="h-2.5 w-2.5" />
-                              {selectedProviderMeta.id}
-                              {selectedProviderMeta.authType === "oauth"
-                                ? " (OAuth)"
-                                : selectedProviderMeta.authType === "api_key"
-                                  ? " (API Key)"
-                                  : ""}
-                            </span>
-                          )}
-                        </div>
-                        {usableProviders.length === 0 ? (
-                          <div className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
-                            認証済みの LLM プロバイダがありません。<code className="rounded bg-slate-900 px-1">kovin login</code> を実行するか、API キー環境変数を設定してください。
-                          </div>
-                        ) : (
-                          <div className="flex gap-2">
-                            {usableProviders.length > 1 && (
-                              <select
-                                aria-label="LLM プロバイダ"
-                                value={newProvider}
-                                onChange={(e) => {
-                                  const pId = e.target.value;
-                                  setNewProvider(pId);
-                                  const firstModel =
-                                    usableProviders.find((p) => p.id === pId)?.models[0]?.id ?? "";
-                                  setNewModelId(firstModel);
-                                }}
-                                className="w-1/2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
-                              >
-                                {usableProviders.map((p) => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.id} ({p.authType === "oauth" ? "OAuth" : p.authType === "api_key" ? "API Key" : "ready"})
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                            <select
-                              aria-label="モデル"
-                              value={newModelId}
-                              onChange={(e) => setNewModelId(e.target.value)}
-                              className={`${usableProviders.length > 1 ? "w-1/2" : "w-full"} rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-white focus:border-indigo-500 focus:outline-none`}
-                            >
-                              {(selectedProviderMeta?.models ?? []).map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.id}
-                                  {m.contextWindow ? ` (${formatTokens(m.contextWindow)} ctx)` : ""}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-                      </div>
-
-                      {selectedModelThinkingLevels.length > 0 && (
-                        <div>
-                          <label className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                            推論強度 (Effort)
-                          </label>
-                          <div className="flex flex-wrap gap-1.5">
-                            {selectedModelThinkingLevels.map((lvl) => (
-                              <button
-                                key={lvl}
-                                type="button"
-                                onClick={() => setNewThinkingLevel(lvl)}
-                                className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
-                                  newThinkingLevel === lvl
-                                    ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                                    : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                                }`}
-                              >
-                                {EFFORT_LABELS[lvl] ?? lvl}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {newRepo.trim() && (
-                        <div>
-                          <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                            ベースブランチ（直接入力も可）
-                          </label>
-                          <input
-                            type="text"
-                            list="kovin-base-branch-list"
-                            value={newBaseBranch}
-                            onChange={(e) => setNewBaseBranch(e.target.value)}
-                            className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none"
-                          />
-                          <datalist id="kovin-base-branch-list">
-                            {repoBranches.map((b) => (
-                              <option key={b} value={b} />
-                            ))}
-                          </datalist>
-                        </div>
-                      )}
-                    </div>
-                  )}
                 </form>
-
-                {/* Subtle scope & guardrail footer below composer */}
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-500">
-                  <div>
-                    <span>GitHub 対象範囲: </span>
-                    <code className="text-slate-400">
-                      {(meta?.allowedRepos ?? []).length > 0
-                        ? meta!.allowedRepos.join(", ")
-                        : "PAT 権限範囲すべて"}
-                    </code>
-                  </div>
-                  <div>
-                    保護ブランチ直push禁止:{" "}
-                    <code className="text-slate-400">
-                      {(meta?.protectedBranches ?? ["main", "master"]).join(", ")}
-                    </code>
-                  </div>
-                </div>
               </div>
             </div>
           ) : (
@@ -2393,44 +2546,26 @@ export default function App() {
                       <span className="truncate">
                         {detail.session.repo
                           ? `${detail.session.repo} (${detail.session.baseBranch})`
-                          : "Org 横断ワークスペース"}
+                          : "リポジトリ指定なし"}
                       </span>
                     </span>
-                    <span className="truncate whitespace-nowrap">
-                      {detail.session.provider}/{detail.session.modelId}
+                    <span className="truncate font-mono whitespace-nowrap text-slate-500">
+                      {detail.session.modelId}
                     </span>
-                    {detail.usage && detail.usage.turns > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setRightTab("overview")}
-                        title="クリックして右ペインでコスト・トークン内訳を表示"
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-indigo-400/60"
-                      >
-                        <Coins className="h-2.5 w-2.5 shrink-0 text-amber-400" />
-                        <span>{formatUsd(detail.usage.costTotal)}</span>
-                        <span className="text-slate-500">·</span>
-                        <span>{formatTokens(detail.usage.totalTokens)}</span>
-                        <span className="text-slate-500">·</span>
-                        <span>{detail.usage.turns}t</span>
-                      </button>
-                    )}
                   </div>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={detail.session.status === "running" || forking}
-                    title={
-                      detail.session.status === "running"
-                        ? "実行中のセッションは完了後に分岐できます"
-                        : "このセッションの現在地点から別セッションへ分岐 (Fork)"
-                    }
-                    onClick={() => openForkModal()}
-                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 disabled:opacity-40"
-                  >
-                    <GitFork className="h-3 w-3 shrink-0" /> Fork
-                  </button>
+                  {detail.session.status === "running" && (
+                    <button
+                      type="button"
+                      onClick={() => void abortSession(effectiveActor, detail.session.id)}
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/20"
+                    >
+                      <Square className="h-3 w-3 shrink-0" /> 停止
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     title="このセッションの URL をコピー"
@@ -2448,80 +2583,138 @@ export default function App() {
                       </>
                     ) : (
                       <>
-                        <Link2 className="h-3 w-3 shrink-0" /> URLコピー
+                        <Link2 className="h-3 w-3 shrink-0" /> 共有
                       </>
                     )}
                   </button>
-                  {detail.session.status === "running" && (
+
+                  {/* Responsive Right Inspector Toggle (visible on screens narrower than lg) */}
+                  <button
+                    type="button"
+                    aria-label="詳細・変更・サイドチャットパネルを開く"
+                    title="詳細・変更・サイドチャットを開く"
+                    onClick={() => setShowMobileInspector((v) => !v)}
+                    className={`relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs transition lg:hidden ${
+                      showMobileInspector
+                        ? "border-indigo-500/50 bg-indigo-500/15 text-white"
+                        : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white"
+                    }`}
+                  >
+                    <PanelRight className="h-3.5 w-3.5" />
+                    {detail.sideChat?.running && (
+                      <span className="absolute -top-0.5 -right-0.5 h-2 w-2 animate-pulse rounded-full bg-sky-400" />
+                    )}
+                  </button>
+
+                  {/* Overflow Session Actions Menu (...) */}
+                  <div className="relative">
                     <button
                       type="button"
-                      onClick={() => void abortSession(effectiveActor, detail.session.id)}
-                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/20"
+                      aria-label="セッション操作メニュー"
+                      aria-expanded={showSessionMenu}
+                      onClick={() => setShowSessionMenu((v) => !v)}
+                      className={`inline-flex shrink-0 items-center justify-center rounded-md border px-2 py-1 text-xs transition ${
+                        showSessionMenu
+                          ? "border-indigo-500/50 bg-indigo-500/15 text-white"
+                          : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white"
+                      }`}
                     >
-                      <Square className="h-3 w-3 shrink-0" /> 停止
+                      <MoreHorizontal className="h-3.5 w-3.5" />
                     </button>
-                  )}
-                  {detail.session.status !== "closed" &&
-                    (detail.session.sandboxStatus === "paused" ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void resumeSandbox(effectiveActor, detail.session.id).then(() =>
-                            loadDetail(detail.session.id),
-                          )
-                        }
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
-                      >
-                        <Play className="h-3 w-3 shrink-0" /> Sandbox再開
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void pauseSandbox(effectiveActor, detail.session.id).then(() =>
-                            loadDetail(detail.session.id),
-                          )
-                        }
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
-                      >
-                        <Pause className="h-3 w-3 shrink-0" /> 一時停止
-                      </button>
-                    ))}
-                  {meta &&
-                    (detail.session.ownerId === meta.actor.id || meta.actor.role === "admin") && (
+
+                    {showSessionMenu && (
                       <>
-                        {detail.session.status === "closed" ? (
+                        <div
+                          className="fixed inset-0 z-30"
+                          onClick={() => setShowSessionMenu(false)}
+                        />
+                        <div className="absolute right-0 z-40 mt-1.5 w-52 overflow-hidden rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-xs shadow-2xl">
                           <button
                             type="button"
-                            disabled={managingSession}
-                            onClick={() => void handleUnarchiveSession(detail.session.id)}
-                            title="アーカイブから復元"
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                            disabled={detail.session.status === "running" || forking}
+                            onClick={() => {
+                              setShowSessionMenu(false);
+                              openForkModal();
+                            }}
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
                           >
-                            <ArchiveRestore className="h-3 w-3 shrink-0" /> 復元
+                            <GitFork className="h-3.5 w-3.5 text-emerald-400" />
+                            <span>セッションを分岐 (Fork)</span>
                           </button>
-                        ) : (
+
                           <button
                             type="button"
-                            disabled={managingSession}
-                            onClick={() => void handleArchiveSession(detail.session.id)}
-                            title="コンテナを停止してアーカイブ（履歴とボリュームは保持されます）"
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                            disabled={
+                              detail.session.status === "closed" ||
+                              detail.session.status === "running" ||
+                              compactingSession
+                            }
+                            onClick={() => {
+                              setShowSessionMenu(false);
+                              void handleCompactSession().then((res) => {
+                                if (!res.compacted && res.reason) {
+                                  setGlobalError(res.reason);
+                                }
+                              });
+                            }}
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
                           >
-                            <Archive className="h-3 w-3 shrink-0" /> アーカイブ
+                            <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+                            <span>
+                              {compactingSession ? "要約圧縮中..." : "コンテキストを要約圧縮"}
+                            </span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={managingSession}
-                          onClick={() => setConfirmDeleteSession(detail.session)}
-                          title="セッション・コンテナ・ボリュームを完全削除"
-                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-400 hover:border-rose-500/50 hover:bg-rose-950/40 hover:text-rose-300 disabled:opacity-40"
-                        >
-                          <Trash2 className="h-3 w-3 shrink-0" />
-                        </button>
+
+                          {meta &&
+                            (detail.session.ownerId === meta.actor.id ||
+                              meta.actor.role === "admin") && (
+                              <div className="mt-1 border-t border-slate-800 pt-1">
+                                {detail.session.status === "closed" ? (
+                                  <button
+                                    type="button"
+                                    disabled={managingSession}
+                                    onClick={() => {
+                                      setShowSessionMenu(false);
+                                      void handleUnarchiveSession(detail.session.id);
+                                    }}
+                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-emerald-300 hover:bg-slate-800 disabled:opacity-40"
+                                  >
+                                    <ArchiveRestore className="h-3.5 w-3.5" />
+                                    <span>アーカイブから復元</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={managingSession}
+                                    onClick={() => {
+                                      setShowSessionMenu(false);
+                                      void handleArchiveSession(detail.session.id);
+                                    }}
+                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                                  >
+                                    <Archive className="h-3.5 w-3.5 text-slate-400" />
+                                    <span>アーカイブ</span>
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  disabled={managingSession}
+                                  onClick={() => {
+                                    setShowSessionMenu(false);
+                                    setConfirmDeleteSession(detail.session);
+                                  }}
+                                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-rose-300 hover:bg-rose-950/50 hover:text-rose-200 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  <span>完全削除</span>
+                                </button>
+                              </div>
+                            )}
+                        </div>
                       </>
                     )}
+                  </div>
                 </div>
               </div>
 
@@ -2530,13 +2723,109 @@ export default function App() {
                 <div className="mx-auto max-w-3xl space-y-3">
                   {detail.events.length === 0 && !streamDelta && !streamThinking && (
                     <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
-                      サンドボックスが起動しました。下の入力欄から作業を指示してください。
+                      作業環境の準備ができました。下の入力欄から指示してください。
                     </div>
                   )}
 
-                  {(() => {
-                    const seenToolStartCalls = new Set<string>();
-                    return detail.events.map((evt) => {
+                  {buildTimelineDisplayItems(detail.events).map((displayItem) => {
+                    if (displayItem.kind === "tool_running") {
+                      return (
+                        <div
+                          key={displayItem.id}
+                          className="flex items-center gap-2 rounded-lg border border-sky-500/30 bg-sky-950/20 px-3 py-1.5 text-[11px] text-sky-200"
+                        >
+                          <Terminal className="h-3.5 w-3.5 shrink-0 animate-pulse text-sky-400" />
+                          <span className="truncate">
+                            実行中: <code className="text-sky-300">{displayItem.name}</code>
+                            {displayItem.summary && (
+                              <code className="ml-1.5 text-slate-400">{displayItem.summary}</code>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    }
+
+                    if (displayItem.kind === "tool_group") {
+                      const summaryNames = summarizeToolGroupNames(displayItem.items);
+                      return (
+                        <details
+                          key={`group-${displayItem.id}`}
+                          className="group/tg rounded-lg border border-slate-800/90 bg-slate-900/45 px-3 py-2 text-[11px] text-slate-300"
+                        >
+                          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              <span className="shrink-0 font-medium text-slate-200">
+                                {displayItem.items.length} 件の操作を完了
+                              </span>
+                              <span className="truncate font-mono text-[10px] text-slate-500">
+                                ({summaryNames})
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-[10px] text-slate-500 group-open/tg:hidden">
+                              詳細 ▾
+                            </span>
+                            <span className="hidden shrink-0 text-[10px] text-slate-500 group-open/tg:inline">
+                              閉じる ▴
+                            </span>
+                          </summary>
+                          <div className="mt-2 space-y-1.5 border-t border-slate-800/80 pt-2">
+                            {displayItem.items.map((tool) => (
+                              <details
+                                key={tool.id}
+                                className="rounded-md border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5"
+                              >
+                                <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400/80" />
+                                  <code className="font-medium text-slate-200">{tool.name}</code>
+                                  {tool.summary && (
+                                    <code className="truncate text-slate-400">{tool.summary}</code>
+                                  )}
+                                </summary>
+                                <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                                  {tool.output}
+                                </pre>
+                              </details>
+                            ))}
+                          </div>
+                        </details>
+                      );
+                    }
+
+                    if (displayItem.kind === "tool_done") {
+                      const tool = displayItem.item;
+                      return (
+                        <details
+                          key={tool.id}
+                          className={`rounded-lg border px-3 py-2 text-[11px] ${
+                            tool.isError
+                              ? "border-rose-500/35 bg-rose-950/30 text-rose-200"
+                              : "border-slate-800 bg-slate-900/50 text-slate-300"
+                          }`}
+                        >
+                          <summary className="flex cursor-pointer items-center gap-2 font-medium">
+                            {tool.isError ? (
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            )}
+                            <span className="truncate">
+                              <code>{tool.name}</code>
+                              {tool.summary && (
+                                <code className="ml-1.5 font-normal text-slate-400">
+                                  {tool.summary}
+                                </code>
+                              )}
+                            </span>
+                          </summary>
+                          <pre className="mt-2 max-h-52 overflow-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-300">
+                            {tool.output}
+                          </pre>
+                        </details>
+                      );
+                    }
+
+                    const evt = displayItem.event;
                     if (evt.kind === "user") {
                       const text = String(evt.payload.text ?? "");
                       const activatedSkill =
@@ -2665,10 +2954,6 @@ export default function App() {
                         typeof evt.payload.parentTitle === "string"
                           ? evt.payload.parentTitle
                           : parentSessionId;
-                      const atEntryId =
-                        typeof evt.payload.atEntryId === "number"
-                          ? evt.payload.atEntryId
-                          : undefined;
                       return (
                         <div
                           key={evt.id}
@@ -2677,11 +2962,6 @@ export default function App() {
                           <div className="flex min-w-0 items-center gap-2">
                             <GitFork className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                             <span className="font-medium">この時点から分岐しました</span>
-                            {atEntryId !== undefined && (
-                              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                                entry #{atEntryId}
-                              </span>
-                            )}
                           </div>
                           {parentSessionId && (
                             <button
@@ -2739,7 +3019,7 @@ export default function App() {
                                   disabled={detail.session.status === "running" || forking}
                                   onClick={() => openForkModal(entryId, text.slice(0, 140))}
                                   title="このメッセージ時点から別セッションへ分岐 (Fork)"
-                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 transition hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 disabled:opacity-40"
+                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 opacity-0 transition group-hover/asst:opacity-100 hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 focus:opacity-100 disabled:opacity-0"
                                 >
                                   <GitFork className="h-2.5 w-2.5" />
                                   ここから Fork
@@ -2771,61 +3051,6 @@ export default function App() {
                           )}
                           {text && <MarkdownView content={text} />}
                         </div>
-                      );
-                    }
-
-                    if (evt.kind === "tool_start") {
-                      const callId = typeof evt.payload.callId === "string" ? evt.payload.callId : undefined;
-                      if (callId) {
-                        if (seenToolStartCalls.has(callId)) return null;
-                        seenToolStartCalls.add(callId);
-                      }
-                      const summary = typeof evt.payload.summary === "string" ? evt.payload.summary : "";
-                      return (
-                        <div
-                          key={evt.id}
-                          className="flex items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-1.5 text-[11px] text-slate-400"
-                        >
-                          <Terminal className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                          <span className="truncate">
-                            ツール実行: <code className="text-sky-300">{String(evt.payload.name ?? "")}</code>
-                            {summary && (
-                              <code className="ml-1.5 text-slate-400">{summary}</code>
-                            )}
-                          </span>
-                        </div>
-                      );
-                    }
-
-                    if (evt.kind === "tool_end") {
-                      const isError = Boolean(evt.payload.isError);
-                      const summary = typeof evt.payload.summary === "string" ? evt.payload.summary : "";
-                      return (
-                        <details
-                          key={evt.id}
-                          className={`rounded-lg border px-3 py-2 text-[11px] ${
-                            isError
-                              ? "border-rose-500/30 bg-rose-950/30 text-rose-200"
-                              : "border-slate-800 bg-slate-900/50 text-slate-300"
-                          }`}
-                        >
-                          <summary className="flex cursor-pointer items-center gap-2 font-medium">
-                            {isError ? (
-                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-                            ) : (
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                            )}
-                            <span className="truncate">
-                              ツール完了: <code>{String(evt.payload.name ?? "")}</code>
-                              {summary && (
-                                <code className="ml-1.5 font-normal text-slate-400">{summary}</code>
-                              )}
-                            </span>
-                          </summary>
-                          <pre className="mt-2 max-h-52 overflow-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-300">
-                            {String(evt.payload.output ?? "")}
-                          </pre>
-                        </details>
                       );
                     }
 
@@ -2992,7 +3217,7 @@ export default function App() {
                           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                           <div>
                             <div className="font-semibold">
-                              プロキシ/ポリシーによりブロック ({audit.action})
+                              セキュリティポリシーにより制限されました ({audit.action})
                             </div>
                             <div className="text-amber-300/90">{audit.target}</div>
                             {audit.reason && <div className="mt-0.5 text-amber-200/80">{audit.reason}</div>}
@@ -3014,8 +3239,7 @@ export default function App() {
                     }
 
                     return null;
-                  });
-                  })()}
+                  })}
 
                   {streamThinking && (
                     <div className="rounded-xl border border-violet-500/35 bg-violet-950/20 px-4 py-3">
@@ -3083,24 +3307,25 @@ export default function App() {
                     </div>
                   )}
 
-                  {(detail.pendingSteers?.length ?? 0) > 0 && (
+                  {((detail.pendingSteers?.length ?? 0) + (detail.queuedMessages?.length ?? 0)) > 0 && (
                     <div className="rounded-xl border border-sky-500/35 bg-sky-950/25 px-3 py-2 text-xs">
                       <div className="mb-1.5 flex items-center gap-1.5 font-medium text-sky-200">
                         <Zap className="h-3.5 w-3.5 animate-pulse text-sky-400" />
-                        <span>割り込み反映待ち ({detail.pendingSteers!.length} 件)</span>
+                        <span>
+                          送信待ち (
+                          {(detail.pendingSteers?.length ?? 0) + (detail.queuedMessages?.length ?? 0)}{" "}
+                          件)
+                        </span>
                         <span className="text-[10px] font-normal text-sky-300/75">
-                          — 実行中のツール完了直後に自動で差し込まれます
+                          — 実行中の処理が区切れたタイミングで自動反映されます
                         </span>
                       </div>
                       <div className="space-y-1">
-                        {detail.pendingSteers!.map((st) => (
+                        {(detail.pendingSteers ?? []).map((st) => (
                           <div
                             key={st.id}
                             className="flex items-center gap-2 rounded-lg border border-sky-500/20 bg-slate-950/80 px-2.5 py-1.5"
                           >
-                            <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
-                              Steer
-                            </span>
                             <span className="truncate text-[11px] text-slate-200">
                               {st.content || "（添付画像のみ）"}
                             </span>
@@ -3112,52 +3337,12 @@ export default function App() {
                             )}
                           </div>
                         ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {(detail.queuedMessages?.length ?? 0) > 0 && (
-                    <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs">
-                      <div className="mb-1.5 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 font-medium text-amber-200">
-                          <ListPlus className="h-3.5 w-3.5 text-amber-400" />
-                          <span>実行待ちキュー ({detail.queuedMessages!.length} 件)</span>
-                          <span className="text-[10px] font-normal text-amber-300/70">
-                            — 現在のターン完了後に順番に自動実行されます
-                          </span>
-                        </div>
-                        {detail.queuedMessages!.length > 1 && selectedId && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void clearQueuedMessages(effectiveActor, selectedId)
-                                .then((r) =>
-                                  setDetail((prev) =>
-                                    prev && prev.session.id === selectedId
-                                      ? { ...prev, queuedMessages: r.queue }
-                                      : prev,
-                                  ),
-                                )
-                                .catch((err) =>
-                                  setGlobalError(err instanceof Error ? err.message : String(err)),
-                                );
-                            }}
-                            className="text-[10px] text-amber-300/80 hover:text-white"
-                          >
-                            すべて取消
-                          </button>
-                        )}
-                      </div>
-                      <div className="space-y-1">
-                        {detail.queuedMessages!.map((q, idx) => (
+                        {(detail.queuedMessages ?? []).map((q) => (
                           <div
                             key={q.id}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-slate-950/80 px-2.5 py-1.5"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-slate-950/80 px-2.5 py-1.5"
                           >
                             <div className="flex min-w-0 items-center gap-2">
-                              <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                                #{idx + 1}
-                              </span>
                               <span className="truncate text-[11px] text-slate-200">
                                 {q.content || "（添付画像のみ）"}
                               </span>
@@ -3168,60 +3353,30 @@ export default function App() {
                                 </span>
                               )}
                             </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <button
-                                type="button"
-                                title="今すぐ割り込み指示 (Steer) に昇格して次のツール完了直後に反映"
-                                onClick={() => {
-                                  if (!selectedId) return;
-                                  void promoteQueuedMessageToSteer(effectiveActor, selectedId, q.id)
-                                    .then((r) =>
-                                      setDetail((prev) =>
-                                        prev && prev.session.id === selectedId
-                                          ? {
-                                              ...prev,
-                                              queuedMessages: r.queue,
-                                              pendingSteers: r.pendingSteers,
-                                            }
-                                          : prev,
-                                      ),
-                                    )
-                                    .catch((err) =>
-                                      setGlobalError(
-                                        err instanceof Error ? err.message : String(err),
-                                      ),
-                                    );
-                                }}
-                                className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300 transition hover:bg-sky-500/25 hover:text-sky-100"
-                              >
-                                <Zap className="h-2.5 w-2.5" />
-                                今すぐ割り込む
-                              </button>
-                              <button
-                                type="button"
-                                title="キューから取り消す"
-                                aria-label="キューから取り消す"
-                                onClick={() => {
-                                  if (!selectedId) return;
-                                  void cancelQueuedMessage(effectiveActor, selectedId, q.id)
-                                    .then((r) =>
-                                      setDetail((prev) =>
-                                        prev && prev.session.id === selectedId
-                                          ? { ...prev, queuedMessages: r.queue }
-                                          : prev,
-                                      ),
-                                    )
-                                    .catch((err) =>
-                                      setGlobalError(
-                                        err instanceof Error ? err.message : String(err),
-                                      ),
-                                    );
-                                }}
-                                className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
-                              >
-                                <X className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              title="取り消す"
+                              aria-label="取り消す"
+                              onClick={() => {
+                                if (!selectedId) return;
+                                void cancelQueuedMessage(effectiveActor, selectedId, q.id)
+                                  .then((r) =>
+                                    setDetail((prev) =>
+                                      prev && prev.session.id === selectedId
+                                        ? { ...prev, queuedMessages: r.queue }
+                                        : prev,
+                                    ),
+                                  )
+                                  .catch((err) =>
+                                    setGlobalError(
+                                      err instanceof Error ? err.message : String(err),
+                                    ),
+                                  );
+                              }}
+                              className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         ))}
                       </div>
@@ -3330,9 +3485,7 @@ export default function App() {
                       }}
                       placeholder={
                         detail.session.status === "running"
-                          ? busyDispatchMode === "steer"
-                            ? "実行中に軌道修正できます（次のツール完了直後に割り込み反映 · Enter で送信）..."
-                            : "実行中も追加指示をキューに積めます（ターン完了後に実行 · Enter でキュー追加）..."
+                          ? "実行中に軌道修正できます（次のタイミングで割り込み反映 · Enter で送信）..."
                           : "続けてメッセージを送信 (/ でスキル補完 · Enter で送信 · Shift+Enter で改行)..."
                       }
                       className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
@@ -3357,12 +3510,9 @@ export default function App() {
                               : "画像"}
                           </span>
                         </button>
-                        <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
-                          {detail.session.modelId}
-                        </span>
                         {activeSessionThinkingLevels.length > 0 && (
                           <div
-                            title="次のターンから適用される推論強度 (Effort) を切り替え"
+                            title="次のターンから適用される推論強度を切り替え"
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
                           >
                             <Gauge className="h-3 w-3 shrink-0 text-sky-400" />
@@ -3384,7 +3534,7 @@ export default function App() {
                                   e.target.value as ThinkingLevel,
                                 )
                               }
-                              className="bg-transparent font-mono text-[11px] text-slate-200 focus:outline-none disabled:opacity-50"
+                              className="bg-transparent text-[11px] text-slate-200 focus:outline-none disabled:opacity-50"
                             >
                               {activeSessionThinkingLevels.map((lvl) => (
                                 <option
@@ -3401,103 +3551,36 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <ContextWindowRing
-                          context={detail.usage?.context}
-                          compacting={compactingSession}
-                          disabled={detail.session.status === "closed"}
-                          onCompact={async (instructions) => {
-                            if (!selectedId) {
-                              return { compacted: false, reason: "セッションが選択されていません。" };
-                            }
-                            setCompactingSession(true);
-                            try {
-                              const res = await compactSession(
-                                effectiveActor,
-                                selectedId,
-                                instructions,
-                              );
-                              if (res.usage) {
-                                setDetail((prev) =>
-                                  prev && prev.session.id === selectedId
-                                    ? { ...prev, usage: res.usage }
-                                    : prev,
-                                );
-                              }
-                              if (res.compacted) {
-                                void loadDetail(selectedId);
-                              }
-                              return { compacted: res.compacted, reason: res.reason };
-                            } finally {
-                              setCompactingSession(false);
-                            }
-                          }}
-                        />
-                        {detail.session.status === "running" && (
-                          <div
-                            role="group"
-                            aria-label="実行中の送信モード"
-                            className="inline-flex shrink-0 items-center rounded-xl border border-slate-700/80 bg-slate-900 p-0.5 text-[10px]"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => setBusyDispatchMode("steer")}
-                              title="現在のツール完了直後に割り込んで軌道修正 (Steer)"
-                              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium transition ${
-                                busyDispatchMode === "steer"
-                                  ? "bg-sky-600/30 text-sky-200 ring-1 ring-sky-500/50"
-                                  : "text-slate-400 hover:text-slate-200"
-                              }`}
-                            >
-                              <Zap className="h-2.5 w-2.5" /> 割り込み
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setBusyDispatchMode("queue")}
-                              title="現在のターン完了後に自動実行するキューに追加"
-                              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium transition ${
-                                busyDispatchMode === "queue"
-                                  ? "bg-amber-600/30 text-amber-200 ring-1 ring-amber-500/50"
-                                  : "text-slate-400 hover:text-slate-200"
-                              }`}
-                            >
-                              <ListPlus className="h-2.5 w-2.5" /> キュー
-                            </button>
-                          </div>
+                        {(compactingSession ||
+                          (detail.usage?.context?.percentUsed ?? 0) >= 60) && (
+                          <ContextWindowRing
+                            context={detail.usage?.context}
+                            compacting={compactingSession}
+                            disabled={detail.session.status === "closed"}
+                            onCompact={(instructions) => handleCompactSession(instructions)}
+                          />
                         )}
                         <button
                           type="submit"
                           disabled={sending || (!composerText.trim() && composerImages.length === 0)}
                           title={
                             detail.session.status === "running"
-                              ? busyDispatchMode === "steer"
-                                ? "現在のツール完了直後に割り込んで反映 (Steer)"
-                                : "現在のターン完了後に自動実行するキューへ追加"
+                              ? "実行中の処理が区切れたタイミングで割り込んで反映します"
                               : "メッセージを送信"
                           }
                           className={`flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl text-white transition disabled:opacity-40 ${
                             detail.session.status === "running"
-                              ? busyDispatchMode === "steer"
-                                ? "bg-sky-600 px-3 hover:bg-sky-500"
-                                : "bg-amber-600 px-3 hover:bg-amber-500"
+                              ? "bg-sky-600 px-3 hover:bg-sky-500"
                               : "w-8 bg-indigo-600 hover:bg-indigo-500"
                           }`}
                         >
                           {detail.session.status === "running" ? (
-                            busyDispatchMode === "steer" ? (
-                              <>
-                                <Zap className="h-3.5 w-3.5" />
-                                <span className="hidden text-[11px] font-medium sm:inline">
-                                  割り込む
-                                </span>
-                              </>
-                            ) : (
-                              <>
-                                <ListPlus className="h-3.5 w-3.5" />
-                                <span className="hidden text-[11px] font-medium sm:inline">
-                                  キュー追加
-                                </span>
-                              </>
-                            )
+                            <>
+                              <Zap className="h-3.5 w-3.5" />
+                              <span className="hidden text-[11px] font-medium sm:inline">
+                                割り込み送信
+                              </span>
+                            </>
                           ) : (
                             <Send className="h-3.5 w-3.5" />
                           )}
@@ -3511,433 +3594,442 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT SIDEBAR: Overview / Side Chat / Changes / Subagents / Outputs / Audit */}
+        {/* RIGHT SIDEBAR: Responsive 3-Tab Inspector (詳細 / 変更 / サイドチャット) */}
         {!showRoutines && (
-        <aside className="hidden w-80 shrink-0 flex-col border-l border-slate-800/90 bg-slate-900/40 lg:flex xl:w-96">
-          <div className="grid grid-cols-6 border-b border-slate-800/90 text-[11px]">
-            {(
-              [
-                ["overview", "概要", "セッション概要・分岐・コスト"],
-                ["sidechat", "サイド", "メインと並列に質問できるサイドチャット (/btw)"],
-                ["changes", "変更", "ワークスペース変更・Diff"],
-                ["subagents", `サブ`, `サブエージェント (${detail?.subagents.length ?? 0})`],
-                ["outputs", `成果物`, `成果物・プレビュー (${outputsCount})`],
-                ["audit", `監査`, `監査ログ (${detail?.auditLogs.length ?? 0})`],
-              ] as const
-            ).map(([id, label, tip]) => {
-              const sideCount = detail?.sideChat?.messages.filter((m) => m.role === "user").length ?? 0;
-              const sideRunning = Boolean(detail?.sideChat?.running);
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  title={tip}
-                  onClick={() => setRightTab(id)}
-                  className={`flex items-center justify-center gap-1 truncate border-b-2 px-1 py-2.5 font-medium transition ${
-                    rightTab === id
-                      ? id === "sidechat"
-                        ? "border-sky-500 text-sky-200"
-                        : "border-indigo-500 text-white"
-                      : "border-transparent text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <span className="truncate">{label}</span>
-                  {id === "sidechat" && sideRunning ? (
-                    <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
-                  ) : id === "sidechat" && sideCount > 0 ? (
-                    <span className="shrink-0 rounded-full bg-sky-500/20 px-1 font-mono text-[9px] text-sky-300">
-                      {sideCount}
-                    </span>
-                  ) : id === "subagents" && (detail?.subagents.length ?? 0) > 0 ? (
-                    <span className="shrink-0 font-mono text-[9px] text-slate-500">
-                      {detail!.subagents.length}
-                    </span>
-                  ) : id === "outputs" && outputsCount > 0 ? (
-                    <span className="shrink-0 font-mono text-[9px] text-slate-500">
-                      {outputsCount}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
+          <>
+            {showMobileInspector && (
+              <div
+                className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+                onClick={() => setShowMobileInspector(false)}
+              />
+            )}
+            <aside
+              className={`${
+                showMobileInspector
+                  ? "fixed inset-y-0 right-0 z-40 flex w-80 max-w-[90vw] bg-slate-900 shadow-2xl"
+                  : "hidden"
+              } shrink-0 flex-col border-l border-slate-800/90 lg:static lg:z-auto lg:flex lg:w-80 lg:bg-slate-900/40 lg:shadow-none xl:w-96`}
+            >
+              <div className="flex items-center border-b border-slate-800/90 text-xs">
+                <div className="grid flex-1 grid-cols-3">
+                  {(
+                    [
+                      ["overview", "詳細", "セッション情報・分岐・コスト"],
+                      ["changes", "変更", "ワークスペース変更・Diff・成果物"],
+                      ["sidechat", "サイドチャット", "メインと並列に質問できるサイドチャット (/btw)"],
+                    ] as const
+                  ).map(([id, label, tip]) => {
+                    const sideCount =
+                      detail?.sideChat?.messages.filter((m) => m.role === "user").length ?? 0;
+                    const sideRunning = Boolean(detail?.sideChat?.running);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        title={tip}
+                        onClick={() => setRightTab(id)}
+                        className={`flex items-center justify-center gap-1.5 truncate border-b-2 px-2 py-2.5 font-medium transition ${
+                          rightTab === id
+                            ? id === "sidechat"
+                              ? "border-sky-500 text-sky-200"
+                              : "border-indigo-500 text-white"
+                            : "border-transparent text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <span className="truncate">{label}</span>
+                        {id === "sidechat" && sideRunning ? (
+                          <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+                        ) : id === "sidechat" && sideCount > 0 ? (
+                          <span className="shrink-0 rounded-full bg-sky-500/20 px-1.5 font-mono text-[10px] text-sky-300">
+                            {sideCount}
+                          </span>
+                        ) : id === "changes" && outputsCount > 0 ? (
+                          <span className="shrink-0 rounded-full bg-indigo-500/20 px-1.5 font-mono text-[10px] text-indigo-300">
+                            {outputsCount}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+                {showMobileInspector && (
+                  <button
+                    type="button"
+                    aria-label="パネルを閉じる"
+                    onClick={() => setShowMobileInspector(false)}
+                    className="mr-2 rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white lg:hidden"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
 
-          <div
-            className={`min-h-0 flex-1 p-3.5 text-xs ${
-              rightTab === "sidechat" ? "flex flex-col overflow-hidden" : "overflow-y-auto"
-            }`}
-          >
-            {!detail ? (
-              <div className="py-10 text-center text-slate-500">セッションを選択すると詳細が表示されます</div>
-            ) : rightTab === "sidechat" ? (
-              <SideChatPanel
-                actorId={effectiveActor}
-                sessionId={detail.session.id}
-                sessionArchived={detail.session.status === "closed"}
-                sideChat={detail.sideChat}
-                streamDelta={sideStreamDelta}
-                streamThinking={sideStreamThinking}
-                onSideChatChange={(next: SideChatSnapshot) =>
-                  setDetail((prev) =>
-                    prev && prev.session.id === detail.session.id
-                      ? { ...prev, sideChat: next }
-                      : prev,
-                  )
-                }
-                onError={(msg) => setGlobalError(msg)}
-              />
-            ) : rightTab === "changes" ? (
-              <WorkspaceChangesPanel
-                actorId={effectiveActor}
-                sessionId={detail.session.id}
-                sandboxStatus={detail.session.sandboxStatus}
-                refreshNonce={changesRefreshNonce}
-                onOpenDiff={(data) => setWorkspaceModal({ kind: "diff", data })}
-                onOpenFile={(data) => setWorkspaceModal({ kind: "file", data })}
-                onError={(msg) => setGlobalError(msg)}
-              />
-            ) : rightTab === "overview" ? (
-              <div className="space-y-4">
-                <div>
-                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                    詳細
+              <div
+                className={`min-h-0 flex-1 p-3.5 text-xs ${
+                  rightTab === "sidechat" ? "flex flex-col overflow-hidden" : "overflow-y-auto"
+                }`}
+              >
+                {!detail ? (
+                  <div className="py-10 text-center text-slate-500">
+                    セッションを選択すると詳細が表示されます
                   </div>
-                  <dl className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-400">エージェント</dt>
-                      <dd className="font-medium text-slate-100">{detail.session.agentName}</dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-400">モデル / Effort</dt>
-                      <dd className="font-mono text-[11px] text-slate-200">
-                        {detail.session.modelId}
-                        {detail.session.thinkingLevel
-                          ? ` · ${EFFORT_LABELS[detail.session.thinkingLevel] ?? detail.session.thinkingLevel}`
-                          : ""}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-400">公開範囲</dt>
-                      <dd className="inline-flex items-center gap-1 font-medium text-slate-100">
-                        {detail.session.visibility === "personal" ? (
-                          <>
-                            <Lock className="h-3 w-3" /> パーソナル
-                          </>
-                        ) : (
-                          <>
-                            <Users className="h-3 w-3 text-indigo-400" /> チーム共有
-                          </>
-                        )}
-                      </dd>
-                    </div>
-                    <div className="flex items-start justify-between gap-2">
-                      <dt className="text-slate-400">情報区分</dt>
-                      <dd className="text-right">
-                        <ClassificationBadge
-                          classification={detail.session.classification}
-                          label={classificationMap.get(detail.session.classification)?.label}
-                        />
-                        <div className="mt-1 text-[10px] text-slate-500">
-                          このセッションの閲覧者を決める区分
-                        </div>
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-400">作成者</dt>
-                      <dd className="text-slate-200">{detail.session.ownerName}</dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-400">サンドボックス</dt>
-                      <dd className="inline-flex items-center gap-1.5 text-slate-200">
-                        <StatusDot status={detail.session.sandboxStatus} />
-                        {detail.session.sandboxStatus}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-400">開始日時</dt>
-                      <dd className="text-slate-300">{formatTime(detail.session.createdAt)}</dd>
-                    </div>
-                    {detail.session.forkedFromSessionId && (
-                      <div className="flex items-start justify-between gap-2 border-t border-slate-800/80 pt-2">
-                        <dt className="shrink-0 text-slate-400">分岐元</dt>
-                        <dd className="min-w-0 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openSession(detail.session.forkedFromSessionId!)}
-                            className="inline-flex max-w-full items-center gap-1 text-emerald-300 underline decoration-emerald-500/40 underline-offset-2 hover:text-emerald-200"
-                          >
-                            <GitFork className="h-3 w-3 shrink-0" />
-                            <span className="truncate">
-                              {detail.forkParent?.title ??
-                                sessions.find((s) => s.id === detail.session.forkedFromSessionId)
-                                  ?.title ??
-                                detail.session.forkedFromSessionId}
-                            </span>
-                          </button>
-                          {detail.session.forkedAtEntryId !== undefined && (
-                            <div className="font-mono text-[10px] text-slate-500">
-                              entry #{detail.session.forkedAtEntryId}
+                ) : rightTab === "sidechat" ? (
+                  <SideChatPanel
+                    actorId={effectiveActor}
+                    sessionId={detail.session.id}
+                    sessionArchived={detail.session.status === "closed"}
+                    sideChat={detail.sideChat}
+                    streamDelta={sideStreamDelta}
+                    streamThinking={sideStreamThinking}
+                    onSideChatChange={(next: SideChatSnapshot) =>
+                      setDetail((prev) =>
+                        prev && prev.session.id === detail.session.id
+                          ? { ...prev, sideChat: next }
+                          : prev,
+                      )
+                    }
+                    onError={(msg) => setGlobalError(msg)}
+                  />
+                ) : rightTab === "changes" ? (
+                  <div className="space-y-4">
+                    {outputsCount > 0 && (
+                      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                        {detail.previews.length > 0 && (
+                          <div>
+                            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                              <Globe className="h-3.5 w-3.5 text-sky-400" /> プレビュー
                             </div>
+                            <div className="space-y-1.5">
+                              {detail.previews.map((prv) => (
+                                <a
+                                  key={prv.id}
+                                  href={`/auth/preview-launch/${encodeURIComponent(detail.session.id)}/${prv.port}${
+                                    effectiveActor ? `?actor=${encodeURIComponent(effectiveActor)}` : ""
+                                  }`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 hover:border-sky-500/40"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium text-sky-300">
+                                      {prv.label}
+                                    </div>
+                                    <div className="truncate text-[10px] text-slate-500">
+                                      Port {prv.port}
+                                    </div>
+                                  </div>
+                                  <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                </a>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {detail.pullRequests.length > 0 && (
+                          <div>
+                            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                              <GitPullRequest className="h-3.5 w-3.5 text-emerald-400" /> プルリクエスト
+                            </div>
+                            <div className="space-y-1.5">
+                              {detail.pullRequests.map((pr) => (
+                                <a
+                                  key={pr.id}
+                                  href={pr.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 hover:border-emerald-500/40"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium text-emerald-300">
+                                      #{pr.prNumber} {pr.title}
+                                    </div>
+                                    <div className="truncate text-[10px] text-slate-500">
+                                      {pr.headBranch} → {pr.baseBranch}
+                                    </div>
+                                  </div>
+                                  <ExternalLink className="mt-0.5 h-3 w-3 shrink-0 text-slate-500" />
+                                </a>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {detail.artifacts.length > 0 && (
+                          <div>
+                            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                              <FileText className="h-3.5 w-3.5 text-indigo-400" /> 成果物
+                            </div>
+                            <div className="space-y-1.5">
+                              {detail.artifacts.map((art) => {
+                                const isImg = isImageArtifact(art.path, art.mimeType);
+                                return (
+                                  <button
+                                    key={art.id}
+                                    type="button"
+                                    onClick={() => void handleOpenArtifact(art)}
+                                    className="w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-left hover:border-indigo-500/40"
+                                  >
+                                    <div className="flex items-center gap-1.5 font-medium text-slate-100">
+                                      {isImg ? (
+                                        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                      ) : (
+                                        <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                                      )}
+                                      <span className="truncate">{art.title}</span>
+                                    </div>
+                                    <div className="truncate text-[10px] text-slate-500">
+                                      {art.path}
+                                    </div>
+                                    {isImg && (
+                                      <img
+                                        src={buildRawArtifactUrl(detail.session.id, art.path)}
+                                        alt={art.title}
+                                        loading="lazy"
+                                        className="mt-1.5 max-h-28 w-full rounded border border-slate-800 object-cover"
+                                      />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <WorkspaceChangesPanel
+                      actorId={effectiveActor}
+                      sessionId={detail.session.id}
+                      sandboxStatus={detail.session.sandboxStatus}
+                      refreshNonce={changesRefreshNonce}
+                      onOpenDiff={(data) => setWorkspaceModal({ kind: "diff", data })}
+                      onOpenFile={(data) => setWorkspaceModal({ kind: "file", data })}
+                      onError={(msg) => setGlobalError(msg)}
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-3.5">
+                    <dl className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">モデル</dt>
+                        <dd className="truncate font-mono text-[11px] text-slate-200">
+                          {detail.session.modelId}
+                          {detail.session.thinkingLevel
+                            ? ` · ${EFFORT_LABELS[detail.session.thinkingLevel] ?? detail.session.thinkingLevel}`
+                            : ""}
+                        </dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">公開範囲</dt>
+                        <dd className="inline-flex items-center gap-1 font-medium text-slate-100">
+                          {detail.session.visibility === "personal" ? (
+                            <>
+                              <Lock className="h-3 w-3" /> 個人
+                            </>
+                          ) : (
+                            <>
+                              <Users className="h-3 w-3 text-indigo-400" /> チーム
+                            </>
                           )}
                         </dd>
                       </div>
-                    )}
-                  </dl>
-                </div>
-
-                {(detail.forkChildren?.length ?? 0) > 0 && (
-                  <div>
-                    <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                      <GitFork className="h-3 w-3 text-emerald-400" />
-                      <span>このセッションからの分岐 ({detail.forkChildren!.length})</span>
-                    </div>
-                    <div className="space-y-1.5">
-                      {detail.forkChildren!.map((child) => (
-                        <button
-                          key={child.id}
-                          type="button"
-                          onClick={() => openSession(child.id)}
-                          className="flex w-full items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 text-left transition hover:border-emerald-500/45 hover:bg-emerald-950/20"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <GitFork className="h-3 w-3 shrink-0 text-emerald-400" />
-                              <span className="truncate font-medium text-slate-100">
-                                {child.title}
-                              </span>
-                            </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
-                              {child.visibility === "personal" ? (
-                                <span className="inline-flex items-center gap-0.5">
-                                  <Lock className="h-2.5 w-2.5" /> 個人
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-0.5 text-indigo-300/90">
-                                  <Users className="h-2.5 w-2.5" /> チーム
-                                </span>
-                              )}
-                              <span>·</span>
-                              <span className="truncate font-mono">{child.modelId}</span>
-                              {child.forkedAtEntryId !== undefined && (
-                                <>
-                                  <span>·</span>
-                                  <span className="font-mono text-emerald-400/90">
-                                    entry #{child.forkedAtEntryId}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                          <div className="mt-1 shrink-0">
-                            <StatusDot status={child.status} />
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <SessionUsageCard usage={detail.usage} />
-
-                <div>
-                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                    プルリクエスト ({detail.pullRequests.length})
-                  </div>
-                  {detail.pullRequests.length === 0 ? (
-                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/40 p-3 text-[11px] text-slate-500">
-                      まだ PR は作成されていません（プロキシ経由の PR 作成を自動検知します）
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {detail.pullRequests.map((pr) => (
-                        <a
-                          key={pr.id}
-                          href={pr.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950 p-2.5 hover:border-indigo-500/40"
-                        >
-                          <GitPullRequest className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium text-slate-100">
-                              #{pr.prNumber} {pr.title}
-                            </div>
-                            <div className="text-[10px] text-slate-400">{pr.repo}</div>
-                          </div>
-                          <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" />
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : rightTab === "subagents" ? (
-              <div className="space-y-2.5">
-                {detail.subagents.length === 0 ? (
-                  <div className="py-8 text-center text-slate-500">実行されたサブエージェントはありません</div>
-                ) : (
-                  detail.subagents.map((sub) => (
-                    <div key={sub.id} className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-indigo-300">{sub.role}</span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                            sub.status === "completed"
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : sub.status === "failed"
-                                ? "bg-rose-500/15 text-rose-300"
-                                : "bg-sky-500/15 text-sky-300"
-                          }`}
-                        >
-                          {sub.status}
-                        </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <dt className="text-slate-400">情報区分</dt>
+                        <dd>
+                          <ClassificationBadge
+                            classification={detail.session.classification}
+                            label={classificationMap.get(detail.session.classification)?.label}
+                          />
+                        </dd>
                       </div>
-                      <div className="mt-1.5 text-[11px] text-slate-400">{sub.prompt}</div>
-                      {sub.summary && (
-                        <div className="mt-2 rounded-lg bg-slate-900 p-2 text-[11px] whitespace-pre-wrap text-slate-200">
-                          {sub.summary}
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">作成者</dt>
+                        <dd className="text-slate-200">{detail.session.ownerName}</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-400">開始日時</dt>
+                        <dd className="text-slate-300">{formatTime(detail.session.createdAt)}</dd>
+                      </div>
+                      {detail.session.forkedFromSessionId && (
+                        <div className="flex items-start justify-between gap-2 border-t border-slate-800/80 pt-2">
+                          <dt className="shrink-0 text-slate-400">分岐元</dt>
+                          <dd className="min-w-0 text-right">
+                            <button
+                              type="button"
+                              onClick={() => openSession(detail.session.forkedFromSessionId!)}
+                              className="inline-flex max-w-full items-center gap-1 text-emerald-300 underline decoration-emerald-500/40 underline-offset-2 hover:text-emerald-200"
+                            >
+                              <GitFork className="h-3 w-3 shrink-0" />
+                              <span className="truncate">
+                                {detail.forkParent?.title ??
+                                  sessions.find((s) => s.id === detail.session.forkedFromSessionId)
+                                    ?.title ??
+                                  detail.session.forkedFromSessionId}
+                              </span>
+                            </button>
+                          </dd>
                         </div>
                       )}
-                    </div>
-                  ))
-                )}
-              </div>
-            ) : rightTab === "outputs" ? (
-              <div className="space-y-4">
-                {/* 1. Workspace Previews */}
-                <div>
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                    <Globe className="h-3.5 w-3.5 text-sky-400" /> ワークスペースのプレビュー
-                  </div>
-                  {detail.previews.length === 0 ? (
-                    <p className="text-[11px] text-slate-500">公開中のプレビューはありません</p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {detail.previews.map((prv) => (
-                        <a
-                          key={prv.id}
-                          href={`/auth/preview-launch/${encodeURIComponent(detail.session.id)}/${prv.port}${
-                            effectiveActor ? `?actor=${encodeURIComponent(effectiveActor)}` : ""
-                          }`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 hover:border-sky-500/40"
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-sky-300">{prv.label}</div>
-                            <div className="truncate text-[10px] text-slate-500">
-                              Port {prv.port} · {prv.url.replace(/^https?:\/\//, "").replace(/\/$/, "")}
-                            </div>
-                          </div>
-                          <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                    </dl>
 
-                {/* 2. Pull Requests */}
-                <div>
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                    <GitPullRequest className="h-3.5 w-3.5 text-emerald-400" /> プルリクエスト
-                  </div>
-                  {detail.pullRequests.length === 0 ? (
-                    <p className="text-[11px] text-slate-500">PR はまだありません</p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {detail.pullRequests.map((pr) => (
-                        <a
-                          key={pr.id}
-                          href={pr.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="block rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 hover:border-emerald-500/40"
-                        >
-                          <div className="font-medium text-emerald-300">
-                            #{pr.prNumber} {pr.title}
-                          </div>
-                          <div className="text-[10px] text-slate-500">
-                            {pr.headBranch} → {pr.baseBranch}
-                          </div>
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* 3. Artifacts */}
-                <div>
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                    <FileText className="h-3.5 w-3.5 text-indigo-400" /> 成果物 (artifacts/)
-                  </div>
-                  {detail.artifacts.length === 0 ? (
-                    <p className="text-[11px] text-slate-500">成果物はまだありません</p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {detail.artifacts.map((art) => {
-                        const isImg = isImageArtifact(art.path, art.mimeType);
-                        return (
-                          <button
-                            key={art.id}
-                            type="button"
-                            onClick={() => void handleOpenArtifact(art)}
-                            className="w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-left hover:border-indigo-500/40"
-                          >
-                            <div className="flex items-center gap-1.5 font-medium text-slate-100">
-                              {isImg ? (
-                                <ImageIcon className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                              ) : (
-                                <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                              )}
-                              <span className="truncate">{art.title}</span>
-                            </div>
-                            <div className="text-[10px] text-slate-500">
-                              {art.path} · {art.sizeBytes} bytes
-                            </div>
-                            {isImg && (
-                              <img
-                                src={buildRawArtifactUrl(detail.session.id, art.path)}
-                                alt={art.title}
-                                loading="lazy"
-                                className="mt-2 max-h-32 w-full rounded border border-slate-800 object-cover"
-                              />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {detail.auditLogs.length === 0 ? (
-                  <div className="py-8 text-center text-slate-500">監査ログはまだありません</div>
-                ) : (
-                  detail.auditLogs.map((log) => (
-                    <div
-                      key={log.id}
-                      className={`rounded-lg border p-2.5 text-[11px] ${
-                        log.allowed
-                          ? "border-slate-800 bg-slate-950/60 text-slate-300"
-                          : "border-rose-500/40 bg-rose-950/30 text-rose-200"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between font-medium">
-                        <span>{log.action}</span>
-                        <span className={log.allowed ? "text-emerald-400" : "text-rose-400"}>
-                          {log.allowed ? "ALLOWED" : "BLOCKED"}
-                        </span>
+                    {(detail.forkChildren?.length ?? 0) > 0 && (
+                      <div>
+                        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
+                          <GitFork className="h-3 w-3 text-emerald-400" />
+                          <span>このセッションからの分岐 ({detail.forkChildren!.length})</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {detail.forkChildren!.map((child) => (
+                            <button
+                              key={child.id}
+                              type="button"
+                              onClick={() => openSession(child.id)}
+                              className="flex w-full items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 text-left transition hover:border-emerald-500/45 hover:bg-emerald-950/20"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <GitFork className="h-3 w-3 shrink-0 text-emerald-400" />
+                                  <span className="truncate font-medium text-slate-100">
+                                    {child.title}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                                  {child.visibility === "personal" ? (
+                                    <span className="inline-flex items-center gap-0.5">
+                                      <Lock className="h-2.5 w-2.5" /> 個人
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-0.5 text-indigo-300/90">
+                                      <Users className="h-2.5 w-2.5" /> チーム
+                                    </span>
+                                  )}
+                                  <span>·</span>
+                                  <span className="truncate font-mono">{child.modelId}</span>
+                                </div>
+                              </div>
+                              <div className="mt-1 shrink-0">
+                                <StatusDot status={child.status} />
+                              </div>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <div className="mt-0.5 break-all text-[10px] text-slate-400">{log.target}</div>
-                      {log.reason && <div className="mt-1 text-[10px] text-rose-300">{log.reason}</div>}
-                    </div>
-                  ))
+                    )}
+
+                    {/* Collapsible Cost / Token Usage */}
+                    {detail.usage && detail.usage.turns > 0 && (
+                      <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] font-medium text-slate-300 select-none hover:text-white">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Coins className="h-3.5 w-3.5 text-amber-400" />
+                            <span>コスト・トークン</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-400">
+                            <span className="text-amber-300">
+                              {formatUsd(detail.usage.costTotal)}
+                            </span>
+                            <span>·</span>
+                            <span>{formatTokens(detail.usage.totalTokens)}</span>
+                            <ChevronDown className="h-3 w-3 transition group-open:rotate-180" />
+                          </span>
+                        </summary>
+                        <div className="border-t border-slate-800/80 p-2.5">
+                          <SessionUsageCard usage={detail.usage} />
+                        </div>
+                      </details>
+                    )}
+
+                    {/* Collapsible Subagents (only shown when non-empty) */}
+                    {detail.subagents.length > 0 && (
+                      <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] font-medium text-slate-300 select-none hover:text-white">
+                          <span>サブエージェント ({detail.subagents.length})</span>
+                          <ChevronDown className="h-3 w-3 text-slate-400 transition group-open:rotate-180" />
+                        </summary>
+                        <div className="space-y-2 border-t border-slate-800/80 p-2.5">
+                          {detail.subagents.map((sub) => (
+                            <div
+                              key={sub.id}
+                              className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-indigo-300">{sub.role}</span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                    sub.status === "completed"
+                                      ? "bg-emerald-500/15 text-emerald-300"
+                                      : sub.status === "failed"
+                                        ? "bg-rose-500/15 text-rose-300"
+                                        : "bg-sky-500/15 text-sky-300"
+                                  }`}
+                                >
+                                  {sub.status === "completed"
+                                    ? "完了"
+                                    : sub.status === "failed"
+                                      ? "失敗"
+                                      : "実行中"}
+                                </span>
+                              </div>
+                              <div className="mt-1 text-[11px] text-slate-400">{sub.prompt}</div>
+                              {sub.summary && (
+                                <div className="mt-1.5 rounded bg-slate-950 p-2 text-[11px] whitespace-pre-wrap text-slate-200">
+                                  {sub.summary}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+
+                    {/* Collapsible Audit Logs (only shown when non-empty) */}
+                    {detail.auditLogs.length > 0 && (
+                      <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] font-medium text-slate-300 select-none hover:text-white">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span>監査ログ ({detail.auditLogs.length})</span>
+                            {detail.auditLogs.some((l) => !l.allowed) && (
+                              <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">
+                                ブロックあり
+                              </span>
+                            )}
+                          </span>
+                          <ChevronDown className="h-3 w-3 text-slate-400 transition group-open:rotate-180" />
+                        </summary>
+                        <div className="space-y-1.5 border-t border-slate-800/80 p-2.5">
+                          {detail.auditLogs.map((log) => (
+                            <div
+                              key={log.id}
+                              className={`rounded-lg border p-2 text-[11px] ${
+                                log.allowed
+                                  ? "border-slate-800 bg-slate-900/60 text-slate-300"
+                                  : "border-rose-500/40 bg-rose-950/30 text-rose-200"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between font-medium">
+                                <span>{log.action}</span>
+                                <span
+                                  className={log.allowed ? "text-emerald-400" : "text-rose-400"}
+                                >
+                                  {log.allowed ? "許可" : "ブロック"}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 break-all text-[10px] text-slate-400">
+                                {log.target}
+                              </div>
+                              {log.reason && (
+                                <div className="mt-1 text-[10px] text-rose-300">{log.reason}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-        </aside>
+            </aside>
+          </>
         )}
       </div>
 
@@ -4301,15 +4393,13 @@ export default function App() {
 
             <div className="space-y-4 px-5 py-4 text-xs">
               <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/20 px-3.5 py-2.5 text-emerald-200">
-                <div className="flex flex-wrap items-center gap-2 font-medium">
-                  <span>
-                    {forkModal.atEntryId !== undefined
-                      ? `指定メッセージ時点 (entry #${forkModal.atEntryId}) から分岐`
-                      : "現在の最新地点から分岐"}
-                  </span>
+                <div className="font-medium">
+                  {forkModal.atEntryId !== undefined
+                    ? "選択したメッセージ時点から分岐します"
+                    : "現在の最新地点から分岐します"}
                 </div>
                 <p className="mt-1 text-[11px] text-emerald-200/75">
-                  元のセッションは変更されません。この時点までの会話履歴を引き継ぎ、新しい独立したサンドボックスで別方針を試せます。
+                  元のセッションはそのまま残ります。ここまでの会話履歴を引き継いで別の方針を試せます。
                 </p>
                 {forkModal.previewText && (
                   <div className="mt-2 truncate rounded-lg border border-emerald-500/20 bg-slate-950/70 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
@@ -4332,122 +4422,116 @@ export default function App() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                    公開範囲
-                  </label>
-                  <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setForkVisibility("team")}
-                      className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium transition ${
-                        forkVisibility === "team"
-                          ? "bg-indigo-600 text-white"
-                          : "text-slate-400 hover:text-white"
-                      }`}
-                    >
-                      <Users className="h-3 w-3" /> チーム
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setForkVisibility("personal")}
-                      className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium transition ${
-                        forkVisibility === "personal"
-                          ? "bg-indigo-600 text-white"
-                          : "text-slate-400 hover:text-white"
-                      }`}
-                    >
-                      <Lock className="h-3 w-3" /> 個人
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                    情報区分（自動継承）
-                  </label>
-                  <div className="flex h-[34px] items-center rounded-lg border border-slate-800 bg-slate-950/60 px-2.5">
-                    <ClassificationBadge
-                      classification={detail.session.classification}
-                      label={classificationMap.get(detail.session.classification)?.label}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {usableProviders.length > 0 && (
+              <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] font-medium text-slate-300 select-none hover:text-white">
+                  <span>詳細オプション（公開範囲・モデル・推論強度）</span>
+                  <ChevronDown className="h-3.5 w-3.5 text-slate-400 transition group-open:rotate-180" />
+                </summary>
+                <div className="space-y-3 border-t border-slate-800/80 p-3">
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                      モデル
+                      公開範囲
                     </label>
-                    <select
-                      aria-label="Fork モデル"
-                      value={`${forkProvider}::${forkModelId}`}
-                      onChange={(e) => {
-                        const [p, m] = e.target.value.split("::");
-                        if (!p || !m) return;
-                        setForkProvider(p);
-                        setForkModelId(m);
-                        const nextLevels =
-                          usableProviders
-                            .find((prov) => prov.id === p)
-                            ?.models.find((mdl) => mdl.id === m)?.thinkingLevels ?? [];
-                        if (nextLevels.length > 0 && !nextLevels.includes(forkThinkingLevel)) {
-                          setForkThinkingLevel(
-                            nextLevels.includes("medium") ? "medium" : nextLevels[0],
-                          );
-                        }
-                      }}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
-                    >
-                      {!forkSelectedProviderMeta?.models.some((m) => m.id === forkModelId) &&
-                        forkProvider &&
-                        forkModelId && (
-                          <option value={`${forkProvider}::${forkModelId}`}>
-                            {forkModelId} (現在)
-                          </option>
-                        )}
-                      {usableProviders.map((p) => (
-                        <optgroup key={p.id} label={p.name}>
-                          {p.models.map((m) => (
-                            <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
-                              {m.id}
+                    <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setForkVisibility("team")}
+                        className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium transition ${
+                          forkVisibility === "team"
+                            ? "bg-indigo-600 text-white"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        <Users className="h-3 w-3" /> チーム
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setForkVisibility("personal")}
+                        className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium transition ${
+                          forkVisibility === "personal"
+                            ? "bg-indigo-600 text-white"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        <Lock className="h-3 w-3" /> 個人
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {usableProviders.length > 0 && (
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                          モデル
+                        </label>
+                        <select
+                          aria-label="Fork モデル"
+                          value={`${forkProvider}::${forkModelId}`}
+                          onChange={(e) => {
+                            const [p, m] = e.target.value.split("::");
+                            if (!p || !m) return;
+                            setForkProvider(p);
+                            setForkModelId(m);
+                            const nextLevels =
+                              usableProviders
+                                .find((prov) => prov.id === p)
+                                ?.models.find((mdl) => mdl.id === m)?.thinkingLevels ?? [];
+                            if (nextLevels.length > 0 && !nextLevels.includes(forkThinkingLevel)) {
+                              setForkThinkingLevel(
+                                nextLevels.includes("medium") ? "medium" : nextLevels[0],
+                              );
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
+                        >
+                          {!forkSelectedProviderMeta?.models.some((m) => m.id === forkModelId) &&
+                            forkProvider &&
+                            forkModelId && (
+                              <option value={`${forkProvider}::${forkModelId}`}>
+                                {forkModelId} (現在)
+                              </option>
+                            )}
+                          {usableProviders.map((p) => (
+                            <optgroup key={p.id} label={p.name}>
+                              {p.models.map((m) => (
+                                <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
+                                  {m.id}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {forkModelThinkingLevels.length > 0 && (
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                          推論強度
+                        </label>
+                        <select
+                          aria-label="Fork 推論強度"
+                          value={
+                            forkModelThinkingLevels.includes(forkThinkingLevel)
+                              ? forkThinkingLevel
+                              : forkModelThinkingLevels.includes("medium")
+                                ? "medium"
+                                : forkModelThinkingLevels[0]
+                          }
+                          onChange={(e) => setForkThinkingLevel(e.target.value as ThinkingLevel)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
+                        >
+                          {forkModelThinkingLevels.map((lvl) => (
+                            <option key={lvl} value={lvl}>
+                              {EFFORT_LABELS[lvl] ?? lvl}
                             </option>
                           ))}
-                        </optgroup>
-                      ))}
-                    </select>
+                        </select>
+                      </div>
+                    )}
                   </div>
-                )}
-
-                {forkModelThinkingLevels.length > 0 && (
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                      推論強度 (Effort)
-                    </label>
-                    <select
-                      aria-label="Fork 推論強度"
-                      value={
-                        forkModelThinkingLevels.includes(forkThinkingLevel)
-                          ? forkThinkingLevel
-                          : forkModelThinkingLevels.includes("medium")
-                            ? "medium"
-                            : forkModelThinkingLevels[0]
-                      }
-                      onChange={(e) => setForkThinkingLevel(e.target.value as ThinkingLevel)}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
-                    >
-                      {forkModelThinkingLevels.map((lvl) => (
-                        <option key={lvl} value={lvl}>
-                          {EFFORT_LABELS[lvl] ?? lvl}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
+                </div>
+              </details>
 
               {forkError && (
                 <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-[11px] text-rose-200">
@@ -4471,7 +4555,7 @@ export default function App() {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
               >
                 <GitFork className="h-3.5 w-3.5" />
-                {forking ? "分岐を作成中..." : "分岐して新しいセッションを作成"}
+                {forking ? "分岐を作成中..." : "分岐を作成"}
               </button>
             </div>
           </form>

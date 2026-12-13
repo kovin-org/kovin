@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -18,7 +18,6 @@ import {
   readWorkspaceFile,
 } from "./api.ts";
 import type {
-  DiffScope,
   GitChangedFile,
   SessionRecord,
   WorkspaceChangesResponse,
@@ -135,27 +134,28 @@ export function WorkspaceChangesPanel({
   onError: (message: string) => void;
 }) {
   const [mode, setMode] = useState<"diff" | "files">("diff");
-  const [scope, setScope] = useState<DiffScope>("branch");
   const [changes, setChanges] = useState<WorkspaceChangesResponse | null>(null);
   const [filesData, setFilesData] = useState<WorkspaceFilesResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [openingPath, setOpeningPath] = useState<string | null>(null);
   const [fileQuery, setFileQuery] = useState("");
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const loadChanges = useCallback(
     async (wake = false) => {
       setLoading(true);
       try {
-        const res = await fetchWorkspaceChanges(actorId, sessionId, { scope, wake });
+        const res = await fetchWorkspaceChanges(actorId, sessionId, { scope: "branch", wake });
         setChanges(res);
       } catch (err) {
-        onError(err instanceof Error ? err.message : String(err));
+        onErrorRef.current(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
     },
-    [actorId, sessionId, scope, onError],
+    [actorId, sessionId],
   );
 
   const loadFiles = useCallback(
@@ -178,12 +178,12 @@ export function WorkspaceChangesPanel({
           });
         }
       } catch (err) {
-        onError(err instanceof Error ? err.message : String(err));
+        onErrorRef.current(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
     },
-    [actorId, sessionId, onError],
+    [actorId, sessionId],
   );
 
   // Reset cached state when switching sessions
@@ -208,11 +208,11 @@ export function WorkspaceChangesPanel({
       const diff = await fetchWorkspaceFileDiff(actorId, sessionId, {
         repoPath,
         filePath: file.path,
-        scope,
+        scope: "branch",
       });
       onOpenDiff(diff);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onErrorRef.current(err instanceof Error ? err.message : String(err));
     } finally {
       setOpeningPath(null);
     }
@@ -224,7 +224,7 @@ export function WorkspaceChangesPanel({
       const data = await readWorkspaceFile(actorId, sessionId, filePath);
       onOpenFile(data);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onErrorRef.current(err instanceof Error ? err.message : String(err));
     } finally {
       setOpeningPath(null);
     }
@@ -344,19 +344,14 @@ export function WorkspaceChangesPanel({
       {activeData && !activeData.loaded ? (
         <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-center">
           <div className="text-xs font-medium text-slate-200">
-            サンドボックスは現在{" "}
-            <span className="text-amber-300">
-              {activeData.sandboxStatus === "paused"
-                ? "一時停止中"
-                : activeData.sandboxStatus === "stopped"
-                  ? "停止中"
-                  : activeData.sandboxStatus}
-            </span>{" "}
-            です
+            {activeData.sandboxStatus === "paused"
+              ? "休止中のため変更を読み込んでいません"
+              : activeData.sandboxStatus === "stopped"
+                ? "停止中のため変更を読み込んでいません"
+                : activeData.sandboxStatus === "creating"
+                  ? "作業環境を準備中です"
+                  : "作業環境を読み込んでいません"}
           </div>
-          <p className="mt-1 text-[11px] text-slate-500">
-            不要なコンテナ起動を防ぐため、ボタンから再開して読み込みます。
-          </p>
           <button
             type="button"
             disabled={loading}
@@ -364,47 +359,18 @@ export function WorkspaceChangesPanel({
             className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Play className="h-3 w-3" />
-            {loading ? "読み込み中..." : "再開して読み込む"}
+            {loading ? "読み込み中..." : "読み込む"}
           </button>
         </div>
       ) : mode === "diff" ? (
         <>
-          {/* Branch vs Working scope pill */}
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-slate-500">比較範囲</span>
-            <div className="inline-flex rounded-md border border-slate-800 bg-slate-950 p-0.5">
-              <button
-                type="button"
-                onClick={() => setScope("branch")}
-                className={`rounded px-2 py-0.5 transition ${
-                  scope === "branch"
-                    ? "bg-indigo-600 text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                ブランチ全体
-              </button>
-              <button
-                type="button"
-                onClick={() => setScope("working")}
-                className={`rounded px-2 py-0.5 transition ${
-                  scope === "working"
-                    ? "bg-indigo-600 text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                未コミットのみ
-              </button>
-            </div>
-          </div>
-
           {!changes && loading ? (
             <div className="py-8 text-center text-xs text-slate-500">差分を取得中...</div>
           ) : (changes?.repos ?? []).length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-[11px] text-slate-500">
-              ワークスペース内に Git リポジトリがまだありません。
+              Git リポジトリがまだありません。
               <br />
-              「ファイル」タブから直接ファイルを確認できます。
+              「ファイル」タブから確認できます。
             </div>
           ) : (
             <div className="space-y-3">
@@ -416,7 +382,7 @@ export function WorkspaceChangesPanel({
                   <div className="border-b border-slate-800/80 bg-slate-900/60 px-3 py-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate font-mono text-[11px] font-semibold text-slate-100">
-                        {repo.repoPath === "." ? "/workspace" : repo.repoPath}
+                        {repo.repoPath === "." ? "ルート" : repo.repoPath}
                       </span>
                       <span className="shrink-0 font-mono text-[10px]">
                         <span className="text-emerald-400">+{repo.totalAdditions}</span>{" "}
@@ -439,9 +405,7 @@ export function WorkspaceChangesPanel({
 
                   {repo.files.length === 0 ? (
                     <div className="px-3 py-4 text-center text-[11px] text-slate-500">
-                      {scope === "working"
-                        ? "未コミットの変更はありません"
-                        : "ベースブランチからの差分はありません"}
+                      ベースブランチからの差分はありません
                     </div>
                   ) : (
                     <div className="divide-y divide-slate-800/60">

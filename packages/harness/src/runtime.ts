@@ -54,6 +54,7 @@ import {
 } from "@kovin/skills";
 import {
   READ_ONLY_TOOL_NAMES,
+  SIDE_CHAT_READ_ONLY_TOOL_NAMES,
   SUBAGENT_WRITE_TOOL_NAMES,
   createKovinSandboxExtension,
   loadMergedSkillBundleFromSandbox,
@@ -1837,7 +1838,9 @@ export class KovinHarnessRuntime {
   private async resolveSideChatTools(managed: ManagedHarness) {
     const rootAgent = await managed.rootConversation.agent(BACKGROUND_CONTEXT);
     return rootAgent.tools.filter((t) =>
-      READ_ONLY_TOOL_NAMES.includes(t.name as (typeof READ_ONLY_TOOL_NAMES)[number]),
+      SIDE_CHAT_READ_ONLY_TOOL_NAMES.includes(
+        t.name as (typeof SIDE_CHAT_READ_ONLY_TOOL_NAMES)[number],
+      ),
     );
   }
 

@@ -211,7 +211,7 @@ export function SessionSearchModal({
                 閲覧権限のあるすべての過去セッションを全文検索できます
               </p>
               <p className="mt-1.5 text-[11px] text-slate-500">
-                スペース区切りで AND 検索に対応（例: <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">playwright timeout</code>）。情報区分・パーソナル隔離は自動で適用されます。
+                スペース区切りで AND 検索に対応（例: <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">playwright timeout</code>）。閲覧権限のあるセッションのみ検索されます。
               </p>
             </div>
           ) : loading && hits.length === 0 ? (
