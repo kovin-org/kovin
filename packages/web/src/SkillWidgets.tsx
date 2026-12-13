@@ -12,6 +12,18 @@ import {
 import { MarkdownView } from "./MarkdownView.tsx";
 import type { SkillCatalog, SkillMeta } from "./types.ts";
 
+const BTW_VIRTUAL_SKILL: SkillMeta = {
+  name: "side-chat",
+  slug: "btw",
+  description: "メイン会話を止めず・汚さずにサイドチャットで並列質問する",
+  kind: "shortcut",
+  source: "builtin",
+  sourceLabel: "shortcut",
+  filePath: "",
+  body: "",
+  references: [],
+};
+
 /**
  * Compute matching slash-command candidates when the composer input begins with `/`
  * and the user is still typing the command token (no whitespace yet).
@@ -19,6 +31,7 @@ import type { SkillCatalog, SkillMeta } from "./types.ts";
 export function getSlashSkillCandidates(
   catalog: SkillCatalog | undefined,
   text: string,
+  options?: { includeBtw?: boolean },
 ): { active: boolean; query: string; items: SkillMeta[] } {
   if (!catalog) return { active: false, query: "", items: [] };
   const match = text.match(/^\/([A-Za-z0-9_-]*)$/);
@@ -26,7 +39,11 @@ export function getSlashSkillCandidates(
 
   const query = match[1].toLowerCase();
   // Put invocable Playbooks & Skills first (Principles are always-on, only show if explicitly typed)
-  const primary = [...catalog.playbooks, ...catalog.skills];
+  const primary = [
+    ...(options?.includeBtw ? [BTW_VIRTUAL_SKILL] : []),
+    ...catalog.playbooks,
+    ...catalog.skills,
+  ];
   const filtered = primary.filter((item) => {
     if (!query) return true;
     return (
@@ -36,11 +53,13 @@ export function getSlashSkillCandidates(
     );
   });
 
-  // Sort exact prefix matches on slug first
+  // Sort exact prefix matches on slug first, keeping /btw near the top when matched
   filtered.sort((a, b) => {
     const aStarts = a.slug.toLowerCase().startsWith(query) ? 0 : 1;
     const bStarts = b.slug.toLowerCase().startsWith(query) ? 0 : 1;
     if (aStarts !== bStarts) return aStarts - bStarts;
+    if (a.kind === "shortcut" && b.kind !== "shortcut") return -1;
+    if (b.kind === "shortcut" && a.kind !== "shortcut") return 1;
     if (a.kind !== b.kind) return a.kind === "playbook" ? -1 : 1;
     return a.slug.localeCompare(b.slug);
   });
@@ -105,12 +124,18 @@ export function SlashSkillMenu({
                   </span>
                   <span
                     className={`rounded border px-1.5 py-0.5 text-[9px] font-medium ${
-                      isPlaybook
-                        ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
-                        : "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                      item.kind === "shortcut"
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                        : isPlaybook
+                          ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                          : "border-sky-500/40 bg-sky-500/15 text-sky-200"
                     }`}
                   >
-                    {isPlaybook ? "Playbook" : "Skill"}
+                    {item.kind === "shortcut"
+                      ? "Side Chat"
+                      : isPlaybook
+                        ? "Playbook"
+                        : "Skill"}
                   </span>
                   {item.source === "repo" && (
                     <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-200">

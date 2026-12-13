@@ -74,6 +74,7 @@ import {
   refreshMcpServers,
   resumeSandbox,
   sendMessage,
+  sendSideChatMessage,
   unarchiveSession,
   unlinkIdentity,
   updateSessionThinkingLevel,
@@ -83,6 +84,7 @@ import { MarkdownView } from "./MarkdownView.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { RoutinesView } from "./RoutinesView.tsx";
 import { SessionSearchModal } from "./SessionSearchModal.tsx";
+import { SideChatPanel } from "./SideChatPanel.tsx";
 import { SkillsModal, SlashSkillMenu, getSlashSkillCandidates } from "./SkillWidgets.tsx";
 import {
   ContextWindowRing,
@@ -107,6 +109,8 @@ import type {
   SessionSkillsResponse,
   SessionUsageCompact,
   SessionUsageSummary,
+  SideChatMessageRecord,
+  SideChatSnapshot,
   ThinkingLevel,
   UserImageAttachmentInput,
   UserImageRef,
@@ -114,7 +118,7 @@ import type {
   WorkspaceFileDiffResponse,
 } from "./types.ts";
 
-type RightTab = "overview" | "changes" | "subagents" | "outputs" | "audit";
+type RightTab = "overview" | "sidechat" | "changes" | "subagents" | "outputs" | "audit";
 
 const EFFORT_LABELS: Record<ThinkingLevel, string> = {
   off: "Off",
@@ -356,6 +360,8 @@ export default function App() {
   const [sessionLoadError, setSessionLoadError] = useState<{ status: number; message: string } | null>(null);
   const [streamDelta, setStreamDelta] = useState<string>("");
   const [streamThinking, setStreamThinking] = useState<string>("");
+  const [sideStreamDelta, setSideStreamDelta] = useState<string>("");
+  const [sideStreamThinking, setSideStreamThinking] = useState<string>("");
   const [forkModal, setForkModal] = useState<{
     sessionId: string;
     parentTitle: string;
@@ -623,12 +629,16 @@ export default function App() {
       setDetail(null);
       setStreamDelta("");
       setStreamThinking("");
+      setSideStreamDelta("");
+      setSideStreamThinking("");
       setCompactingSession(false);
       return;
     }
 
     setStreamDelta("");
     setStreamThinking("");
+    setSideStreamDelta("");
+    setSideStreamThinking("");
     setCompactingSession(false);
     void loadDetail(selectedId);
 
@@ -678,6 +688,100 @@ export default function App() {
                   }
                 : prev,
             );
+          }
+          return;
+        }
+        if (evt.kind === "side_chat") {
+          const kind = String(evt.payload.event ?? "");
+          if (kind === "thinking_delta") {
+            setSideStreamThinking(String(evt.payload.text ?? ""));
+            return;
+          }
+          if (kind === "delta") {
+            setSideStreamDelta(String(evt.payload.text ?? ""));
+            return;
+          }
+          if (kind === "message") {
+            const msg = evt.payload.message as SideChatMessageRecord | undefined;
+            if (msg) {
+              if (msg.role === "assistant" || msg.role === "thinking" || msg.role === "tool_end") {
+                setSideStreamThinking("");
+              }
+              if (msg.role === "assistant" || msg.role === "error") {
+                setSideStreamDelta("");
+              }
+              setDetail((prev) => {
+                if (!prev || prev.session.id !== selectedId) return prev;
+                const current = prev.sideChat ?? {
+                  sessionId: selectedId,
+                  active: true,
+                  running: true,
+                  messages: [],
+                };
+                const exists = current.messages.some((m) => m.id === msg.id);
+                return {
+                  ...prev,
+                  sideChat: {
+                    ...current,
+                    active: true,
+                    messages: exists ? current.messages : [...current.messages, msg],
+                  },
+                };
+              });
+            }
+            return;
+          }
+          if (kind === "status") {
+            const isRunning = Boolean(evt.payload.running);
+            if (!isRunning) {
+              setSideStreamDelta("");
+              setSideStreamThinking("");
+            }
+            setDetail((prev) => {
+              if (!prev || prev.session.id !== selectedId) return prev;
+              const current = prev.sideChat ?? {
+                sessionId: selectedId,
+                active: true,
+                running: isRunning,
+                messages: [],
+              };
+              return {
+                ...prev,
+                sideChat: {
+                  ...current,
+                  active: true,
+                  running: isRunning,
+                  ...(typeof evt.payload.forkedAtEntryId === "number"
+                    ? { forkedAtEntryId: evt.payload.forkedAtEntryId }
+                    : {}),
+                },
+              };
+            });
+            return;
+          }
+          if (kind === "reset") {
+            setSideStreamDelta("");
+            setSideStreamThinking("");
+            const nextMsgs = Array.isArray(evt.payload.messages)
+              ? (evt.payload.messages as SideChatMessageRecord[])
+              : [];
+            setDetail((prev) => {
+              if (!prev || prev.session.id !== selectedId) return prev;
+              return {
+                ...prev,
+                sideChat: {
+                  sessionId: selectedId,
+                  active: Boolean(evt.payload.active),
+                  running: false,
+                  forkedAtEntryId:
+                    typeof evt.payload.forkedAtEntryId === "number"
+                      ? evt.payload.forkedAtEntryId
+                      : undefined,
+                  messages: nextMsgs,
+                },
+              };
+            });
+            return;
           }
           return;
         }
@@ -738,6 +842,7 @@ export default function App() {
       "thinking",
       "thinking_delta",
       "fork",
+      "side_chat",
       "tool_start",
       "tool_end",
       "subagent_start",
@@ -836,7 +941,7 @@ export default function App() {
     [meta?.skills, newPrompt],
   );
   const composerSlash = useMemo(
-    () => getSlashSkillCandidates(activeSkillCatalog, composerText),
+    () => getSlashSkillCandidates(activeSkillCatalog, composerText, { includeBtw: true }),
     [activeSkillCatalog, composerText],
   );
 
@@ -1154,6 +1259,29 @@ export default function App() {
     if (!selectedId || (!composerText.trim() && composerImages.length === 0) || sending) return;
     const text = composerText.trim();
     const pendingImages = composerImages;
+
+    // `/btw <question>` shortcut: route directly to parallel Side Chat without touching main conversation
+    const btwMatch = pendingImages.length === 0 ? text.match(/^\/btw(?:\s+([\s\S]*))?$/i) : null;
+    if (btwMatch) {
+      const question = (btwMatch[1] ?? "").trim();
+      setComposerText("");
+      setRightTab("sidechat");
+      if (!question) return;
+      setSending(true);
+      try {
+        const res = await sendSideChatMessage(effectiveActor, selectedId, question);
+        setDetail((prev) =>
+          prev && prev.session.id === selectedId ? { ...prev, sideChat: res.sideChat } : prev,
+        );
+      } catch (err) {
+        setComposerText(text);
+        setGlobalError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     setComposerText("");
     setComposerImages([]);
     setSending(true);
@@ -3383,37 +3511,81 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT SIDEBAR: Overview / Changes / Subagents / Outputs / Audit */}
+        {/* RIGHT SIDEBAR: Overview / Side Chat / Changes / Subagents / Outputs / Audit */}
         {!showRoutines && (
         <aside className="hidden w-80 shrink-0 flex-col border-l border-slate-800/90 bg-slate-900/40 lg:flex xl:w-96">
-          <div className="grid grid-cols-5 border-b border-slate-800/90 text-[11px]">
+          <div className="grid grid-cols-6 border-b border-slate-800/90 text-[11px]">
             {(
               [
-                ["overview", "概要"],
-                ["changes", "変更"],
-                ["subagents", `サブ (${detail?.subagents.length ?? 0})`],
-                ["outputs", `成果物 (${outputsCount})`],
-                ["audit", `監査 (${detail?.auditLogs.length ?? 0})`],
+                ["overview", "概要", "セッション概要・分岐・コスト"],
+                ["sidechat", "サイド", "メインと並列に質問できるサイドチャット (/btw)"],
+                ["changes", "変更", "ワークスペース変更・Diff"],
+                ["subagents", `サブ`, `サブエージェント (${detail?.subagents.length ?? 0})`],
+                ["outputs", `成果物`, `成果物・プレビュー (${outputsCount})`],
+                ["audit", `監査`, `監査ログ (${detail?.auditLogs.length ?? 0})`],
               ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setRightTab(id)}
-                className={`truncate border-b-2 px-1 py-2.5 font-medium transition ${
-                  rightTab === id
-                    ? "border-indigo-500 text-white"
-                    : "border-transparent text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+            ).map(([id, label, tip]) => {
+              const sideCount = detail?.sideChat?.messages.filter((m) => m.role === "user").length ?? 0;
+              const sideRunning = Boolean(detail?.sideChat?.running);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={tip}
+                  onClick={() => setRightTab(id)}
+                  className={`flex items-center justify-center gap-1 truncate border-b-2 px-1 py-2.5 font-medium transition ${
+                    rightTab === id
+                      ? id === "sidechat"
+                        ? "border-sky-500 text-sky-200"
+                        : "border-indigo-500 text-white"
+                      : "border-transparent text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <span className="truncate">{label}</span>
+                  {id === "sidechat" && sideRunning ? (
+                    <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+                  ) : id === "sidechat" && sideCount > 0 ? (
+                    <span className="shrink-0 rounded-full bg-sky-500/20 px-1 font-mono text-[9px] text-sky-300">
+                      {sideCount}
+                    </span>
+                  ) : id === "subagents" && (detail?.subagents.length ?? 0) > 0 ? (
+                    <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                      {detail!.subagents.length}
+                    </span>
+                  ) : id === "outputs" && outputsCount > 0 ? (
+                    <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                      {outputsCount}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-3.5 text-xs">
+          <div
+            className={`min-h-0 flex-1 p-3.5 text-xs ${
+              rightTab === "sidechat" ? "flex flex-col overflow-hidden" : "overflow-y-auto"
+            }`}
+          >
             {!detail ? (
               <div className="py-10 text-center text-slate-500">セッションを選択すると詳細が表示されます</div>
+            ) : rightTab === "sidechat" ? (
+              <SideChatPanel
+                actorId={effectiveActor}
+                sessionId={detail.session.id}
+                sessionArchived={detail.session.status === "closed"}
+                sideChat={detail.sideChat}
+                streamDelta={sideStreamDelta}
+                streamThinking={sideStreamThinking}
+                onSideChatChange={(next: SideChatSnapshot) =>
+                  setDetail((prev) =>
+                    prev && prev.session.id === detail.session.id
+                      ? { ...prev, sideChat: next }
+                      : prev,
+                  )
+                }
+                onError={(msg) => setGlobalError(msg)}
+              />
             ) : rightTab === "changes" ? (
               <WorkspaceChangesPanel
                 actorId={effectiveActor}

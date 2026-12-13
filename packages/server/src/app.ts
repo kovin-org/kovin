@@ -58,6 +58,15 @@ const forkSessionBodySchema = z.object({
   waitInitialPrompt: z.boolean().optional(),
 });
 
+const sideChatMessageBodySchema = z.object({
+  content: z.string().trim().min(1).max(16_000),
+  wait: z.boolean().optional(),
+});
+
+const sideChatResetBodySchema = z.object({
+  syncLatest: z.boolean().optional(),
+});
+
 const sendMessageBodySchema = z
   .object({
     content: z.string().default(""),
@@ -667,6 +676,42 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
       c.req.param("queueId"),
     );
     return c.json(result, 202);
+  });
+
+  app.get("/api/sessions/:id/side-chat", (c) => {
+    const actor = c.get("actor");
+    return c.json(controlPlane.getSideChat(actor, c.req.param("id")));
+  });
+
+  app.post("/api/sessions/:id/side-chat/messages", async (c) => {
+    const actor = c.get("actor");
+    const parsed = sideChatMessageBodySchema.parse(await c.req.json());
+    const result = await controlPlane.sendSideChatMessage(
+      actor,
+      c.req.param("id"),
+      parsed.content,
+      { wait: parsed.wait },
+    );
+    return c.json(result, 202);
+  });
+
+  app.post("/api/sessions/:id/side-chat/reset", async (c) => {
+    const actor = c.get("actor");
+    let rawBody: unknown = {};
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      rawBody = {};
+    }
+    const parsed = sideChatResetBodySchema.parse(rawBody ?? {});
+    const sideChat = await controlPlane.resetSideChat(actor, c.req.param("id"), parsed);
+    return c.json({ sideChat });
+  });
+
+  app.post("/api/sessions/:id/side-chat/abort", async (c) => {
+    const actor = c.get("actor");
+    const sideChat = await controlPlane.abortSideChat(actor, c.req.param("id"));
+    return c.json({ sideChat });
   });
 
   app.delete("/api/sessions/:id/queue/:queueId", (c) => {

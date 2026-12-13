@@ -26,6 +26,8 @@ import type {
   SessionTranscriptResult,
   SessionUsageCompact,
   SessionUsageSummary,
+  SideChatMessageRecord,
+  SideChatMessageRole,
   SubagentRecord,
   ThinkingLevel,
   TopSessionUsage,
@@ -70,6 +72,8 @@ export class KovinStore {
         durable_conversation_id TEXT,
         forked_from_session_id TEXT,
         forked_at_entry_id INTEGER,
+        side_chat_conversation_id TEXT,
+        side_chat_forked_at_entry_id INTEGER,
         sandbox_id TEXT,
         sandbox_status TEXT NOT NULL,
         sandbox_image TEXT NOT NULL,
@@ -90,6 +94,22 @@ export class KovinStore {
       );
       CREATE INDEX IF NOT EXISTS idx_session_events_session_seq
         ON session_events(session_id, seq);
+
+      CREATE TABLE IF NOT EXISTS side_chat_messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        thinking TEXT,
+        tool_name TEXT,
+        tool_summary TEXT,
+        is_error INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_side_chat_messages_session_seq
+        ON side_chat_messages(session_id, seq);
 
       CREATE TABLE IF NOT EXISTS subagents (
         id TEXT PRIMARY KEY,
@@ -275,6 +295,12 @@ export class KovinStore {
     if (!sessionCols.some((col) => col.name === "forked_at_entry_id")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN forked_at_entry_id INTEGER;");
     }
+    if (!sessionCols.some((col) => col.name === "side_chat_conversation_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN side_chat_conversation_id TEXT;");
+    }
+    if (!sessionCols.some((col) => col.name === "side_chat_forked_at_entry_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN side_chat_forked_at_entry_id INTEGER;");
+    }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_sessions_forked_from ON sessions(forked_from_session_id);",
     );
@@ -333,6 +359,13 @@ export class KovinStore {
       forkedAtEntryId:
         row.forked_at_entry_id !== null && row.forked_at_entry_id !== undefined
           ? Number(row.forked_at_entry_id)
+          : undefined,
+      sideChatConversationId: row.side_chat_conversation_id
+        ? String(row.side_chat_conversation_id)
+        : undefined,
+      sideChatForkedAtEntryId:
+        row.side_chat_forked_at_entry_id !== null && row.side_chat_forked_at_entry_id !== undefined
+          ? Number(row.side_chat_forked_at_entry_id)
           : undefined,
       sandboxId: row.sandbox_id ? String(row.sandbox_id) : undefined,
       sandboxStatus: row.sandbox_status as SandboxStatus,
@@ -419,6 +452,107 @@ export class KovinStore {
 
   setSessionProxyTokenHash(id: string, tokenHash: string): void {
     this.db.prepare("UPDATE sessions SET proxy_token_hash = ? WHERE id = ?").run(tokenHash, id);
+  }
+
+  setSessionSideChatState(
+    id: string,
+    state: {
+      conversationId?: string | null;
+      forkedAtEntryId?: number | null;
+    },
+  ): SessionRecord | undefined {
+    const current = this.getSession(id);
+    if (!current) return undefined;
+    const convId =
+      state.conversationId !== undefined
+        ? state.conversationId
+        : current.sideChatConversationId ?? null;
+    const forkedAt =
+      state.forkedAtEntryId !== undefined
+        ? state.forkedAtEntryId
+        : current.sideChatForkedAtEntryId ?? null;
+    this.db
+      .prepare(
+        `UPDATE sessions SET
+          side_chat_conversation_id = ?,
+          side_chat_forked_at_entry_id = ?
+         WHERE id = ?`,
+      )
+      .run(convId, forkedAt, id);
+    return this.getSession(id);
+  }
+
+  appendSideChatMessage(
+    sessionId: string,
+    input: {
+      role: SideChatMessageRole;
+      content: string;
+      thinking?: string;
+      toolName?: string;
+      toolSummary?: string;
+      isError?: boolean;
+    },
+  ): SideChatMessageRecord {
+    const seqRow = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM side_chat_messages WHERE session_id = ?",
+      )
+      .get(sessionId) as { max_seq: number };
+    const seq = Number(seqRow.max_seq) + 1;
+    const id = `sc_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO side_chat_messages (
+          id, session_id, seq, role, content, thinking, tool_name, tool_summary, is_error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        sessionId,
+        seq,
+        input.role,
+        input.content,
+        input.thinking ?? null,
+        input.toolName ?? null,
+        input.toolSummary ?? null,
+        input.isError ? 1 : 0,
+        createdAt,
+      );
+    return {
+      id,
+      sessionId,
+      seq,
+      role: input.role,
+      content: input.content,
+      ...(input.thinking ? { thinking: input.thinking } : {}),
+      ...(input.toolName ? { toolName: input.toolName } : {}),
+      ...(input.toolSummary ? { toolSummary: input.toolSummary } : {}),
+      ...(input.isError ? { isError: true } : {}),
+      createdAt,
+    };
+  }
+
+  listSideChatMessages(sessionId: string): SideChatMessageRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM side_chat_messages WHERE session_id = ? ORDER BY seq ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      seq: Number(row.seq),
+      role: row.role as SideChatMessageRole,
+      content: String(row.content),
+      ...(row.thinking ? { thinking: String(row.thinking) } : {}),
+      ...(row.tool_name ? { toolName: String(row.tool_name) } : {}),
+      ...(row.tool_summary ? { toolSummary: String(row.tool_summary) } : {}),
+      ...(row.is_error ? { isError: Boolean(row.is_error) } : {}),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  clearSideChatMessages(sessionId: string): void {
+    this.db.prepare("DELETE FROM side_chat_messages WHERE session_id = ?").run(sessionId);
   }
 
   updateSession(

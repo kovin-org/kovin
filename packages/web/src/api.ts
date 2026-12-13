@@ -14,6 +14,7 @@ import type {
   SessionSkillsResponse,
   SessionUsageCompact,
   SessionUsageSummary,
+  SideChatSnapshot,
   SlackChannelsResponse,
   ThinkingLevel,
   UsageAnalyticsResponse,
@@ -299,6 +300,54 @@ export function clearQueuedMessages(
     `/api/sessions/${encodeURIComponent(sessionId)}/queue`,
     actorId,
     { method: "DELETE" },
+  );
+}
+
+export function fetchSideChat(actorId: string, sessionId: string): Promise<SideChatSnapshot> {
+  return request<SideChatSnapshot>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/side-chat`,
+    actorId,
+  );
+}
+
+export function sendSideChatMessage(
+  actorId: string,
+  sessionId: string,
+  content: string,
+): Promise<{ submissionId: string; sideChat: SideChatSnapshot }> {
+  return request<{ submissionId: string; sideChat: SideChatSnapshot }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/side-chat/messages`,
+    actorId,
+    {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    },
+  );
+}
+
+export function resetSideChat(
+  actorId: string,
+  sessionId: string,
+  options?: { syncLatest?: boolean },
+): Promise<{ sideChat: SideChatSnapshot }> {
+  return request<{ sideChat: SideChatSnapshot }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/side-chat/reset`,
+    actorId,
+    {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    },
+  );
+}
+
+export function abortSideChat(
+  actorId: string,
+  sessionId: string,
+): Promise<{ sideChat: SideChatSnapshot }> {
+  return request<{ sideChat: SideChatSnapshot }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/side-chat/abort`,
+    actorId,
+    { method: "POST" },
   );
 }
 

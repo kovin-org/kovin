@@ -3294,4 +3294,248 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(steerTmp, { recursive: true, force: true });
     }
   });
+
+  it("supports parallel in-harness pi-durable Side Chat (auto read-only tools, sync/reset, reopen persistence, and RBAC)", async () => {
+    const scTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-sidechat-e2e-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = scTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-sidechat";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-sidechat";
+    config.llm.subagentModel = "faux-main";
+
+    let releaseMainTool!: () => void;
+    const mainToolGate = new Promise<void>((r) => {
+      releaseMainTool = r;
+    });
+    let markMainToolStarted!: () => void;
+    const mainToolStarted = new Promise<void>((r) => {
+      markMainToolStarted = r;
+    });
+
+    const baseProvider = new LocalMockSandboxProvider({ rootDir: path.join(scTmp, "sbx") });
+    const gatedProvider = Object.assign(
+      Object.create(Object.getPrototypeOf(baseProvider)),
+      baseProvider,
+      {
+        async exec(
+          sandboxId: string,
+          command: string,
+          opts?: Parameters<typeof baseProvider.exec>[2],
+        ) {
+          if (command.includes("HOLD_SIDECHAT_MAIN")) {
+            markMainToolStarted();
+            await mainToolGate;
+            return { exitCode: 0, stdout: "main-tool-finished", stderr: "" };
+          }
+          return baseProvider.exec(sandboxId, command, opts);
+        },
+      },
+    );
+
+    const faux = fauxProvider({
+      provider: "faux-sidechat",
+      models: [{ id: "faux-main", reasoning: true }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    faux.setResponses([
+      // 1. Main Turn 1
+      fauxAssistantMessage("Main Turn 1: authentication uses PKCE."),
+      // 2. Main Turn 2 calls held bash tool
+      fauxAssistantMessage([fauxToolCall("bash", { command: "echo HOLD_SIDECHAT_MAIN" })], {
+        stopReason: "toolUse",
+      }),
+      // 3. Side Chat Q1 (runs in parallel while Main Turn 2 is held!)
+      fauxAssistantMessage([
+        { type: "thinking", thinking: "Recalling PKCE from Turn 1 context." },
+        { type: "text", text: "Side Answer 1: PKCE is already configured." },
+      ]),
+      // 4. Side Chat Q2 follow-up (still while Main Turn 2 is held!)
+      fauxAssistantMessage("Side Answer 2: No extra changes needed."),
+      // 5. Main Turn 2 completes after tool releases
+      fauxAssistantMessage("Main Turn 2 finished cleanly."),
+      // 6. Side Chat Q3 in read-only tool mode -> calls list_files -> replies
+      fauxAssistantMessage([fauxToolCall("list_files", { dir: "." })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Side Answer 3: Inspected workspace files read-only."),
+      // 7. Side Chat Q4 after closing & reopening harness
+      fauxAssistantMessage("Side Answer 4: Persisted seamlessly across reopen."),
+    ]);
+
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider: gatedProvider,
+      enableScheduler: false,
+      startProxies: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "Side Chat Parallel Test",
+          visibility: "team",
+          classification: "employee",
+          initialPrompt: "Explain auth setup",
+          waitInitialPrompt: true,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      // RBAC: partner cannot read or post to employee session's side chat -> 403
+      const deniedGet = await app.request(`/api/sessions/${session.id}/side-chat`, {
+        headers: { "x-kovin-actor": "user-partner" },
+      });
+      expect(deniedGet.status).toBe(403);
+      const deniedPost = await app.request(`/api/sessions/${session.id}/side-chat/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-partner" },
+        body: JSON.stringify({ content: "Sneaky question" }),
+      });
+      expect(deniedPost.status).toBe(403);
+
+      // Start Main Turn 2 (blocks inside bash)
+      const mainTurn2Promise = app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "Run long build check", wait: true }),
+      });
+      await mainToolStarted;
+
+      // WHILE MAIN IS RUNNING: ask 2 consecutive questions in Side Chat (direct context answers)
+      const sc1Res = await app.request(`/api/sessions/${session.id}/side-chat/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "Quick side question about PKCE?",
+          wait: true,
+        }),
+      });
+      expect(sc1Res.status).toBe(202);
+      const sc1Body = (await sc1Res.json()) as {
+        sideChat: {
+          active: boolean;
+          forkedAtEntryId?: number;
+          messages: Array<{ role: string; content: string; thinking?: string }>;
+        };
+      };
+      expect(sc1Body.sideChat.active).toBe(true);
+      expect(sc1Body.sideChat.forkedAtEntryId).toBeGreaterThan(0);
+      const initialForkEntry = sc1Body.sideChat.forkedAtEntryId!;
+      expect(
+        sc1Body.sideChat.messages.some(
+          (m) =>
+            m.role === "assistant" &&
+            m.content.includes("Side Answer 1") &&
+            (m.thinking ?? "").includes("Recalling PKCE"),
+        ),
+      ).toBe(true);
+
+      // Multi-turn follow-up STILL while main tool is held!
+      const sc2Res = await app.request(`/api/sessions/${session.id}/side-chat/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "Do I need extra changes?",
+          wait: true,
+        }),
+      });
+      expect(sc2Res.status).toBe(202);
+      const sc2Body = (await sc2Res.json()) as {
+        sideChat: { messages: Array<{ role: string; content: string }> };
+      };
+      expect(
+        sc2Body.sideChat.messages.some(
+          (m) => m.role === "assistant" && m.content.includes("Side Answer 2"),
+        ),
+      ).toBe(true);
+
+      // Release Main Turn 2 and let it complete cleanly
+      releaseMainTool();
+      const mainTurn2Res = await mainTurn2Promise;
+      expect(mainTurn2Res.status).toBe(202);
+
+      // Verify main conversation & session_events were NEVER polluted by Side Chat!
+      const mainMsgs = await cp.runtime.getTranscriptMessages(session.id);
+      const mainJson = JSON.stringify(mainMsgs);
+      expect(mainJson).toContain("Main Turn 2 finished cleanly.");
+      expect(mainJson).not.toContain("Quick side question about PKCE?");
+      expect(mainJson).not.toContain("Side Answer 1");
+
+      // Side Chat automatically allows read-only workspace inspection without any user mode toggle
+      const sc3Res = await app.request(`/api/sessions/${session.id}/side-chat/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "Check workspace files read-only",
+          wait: true,
+        }),
+      });
+      expect(sc3Res.status).toBe(202);
+      const sc3Body = (await sc3Res.json()) as {
+        sideChat: {
+          messages: Array<{ role: string; toolName?: string; content: string }>;
+        };
+      };
+      expect(
+        sc3Body.sideChat.messages.some((m) => m.role === "tool_end" && m.toolName === "list_files"),
+      ).toBe(true);
+      expect(
+        sc3Body.sideChat.messages.some(
+          (m) => m.role === "assistant" && m.content.includes("Side Answer 3"),
+        ),
+      ).toBe(true);
+
+      // Close & reopen durable harness and verify side chat persists seamlessly
+      await cp.runtime.closeSession(session.id);
+      const sc4Res = await app.request(`/api/sessions/${session.id}/side-chat/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "Still remember our side thread?",
+          wait: true,
+        }),
+      });
+      expect(sc4Res.status).toBe(202);
+      const sc4Body = (await sc4Res.json()) as {
+        sideChat: { messages: Array<{ role: string; content: string }> };
+      };
+      expect(
+        sc4Body.sideChat.messages.some(
+          (m) => m.role === "assistant" && m.content.includes("Side Answer 4"),
+        ),
+      ).toBe(true);
+
+      // Sync to latest main entry -> clears old side chat and forks from newer entryId
+      const resetRes = await app.request(`/api/sessions/${session.id}/side-chat/reset`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ syncLatest: true }),
+      });
+      expect(resetRes.status).toBe(200);
+      const resetBody = (await resetRes.json()) as {
+        sideChat: {
+          active: boolean;
+          forkedAtEntryId?: number;
+          messages: Array<{ role: string; content: string }>;
+        };
+      };
+      expect(resetBody.sideChat.active).toBe(true);
+      expect(resetBody.sideChat.forkedAtEntryId).toBeGreaterThan(initialForkEntry);
+      expect(resetBody.sideChat.messages).toHaveLength(1);
+      expect(resetBody.sideChat.messages[0].role).toBe("system");
+    } finally {
+      await cp.stop();
+      fs.rmSync(scTmp, { recursive: true, force: true });
+    }
+  });
 });

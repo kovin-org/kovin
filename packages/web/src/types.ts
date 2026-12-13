@@ -179,6 +179,7 @@ export interface SessionEventRecord {
     | "thinking"
     | "thinking_delta"
     | "fork"
+    | "side_chat"
     | "tool_start"
     | "tool_end"
     | "subagent_start"
@@ -227,6 +228,35 @@ export interface ForkChildSummary {
   forkedAtEntryId?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export type SideChatMessageRole =
+  | "user"
+  | "assistant"
+  | "thinking"
+  | "tool_end"
+  | "system"
+  | "error";
+
+export interface SideChatMessageRecord {
+  id: string;
+  sessionId: string;
+  seq: number;
+  role: SideChatMessageRole;
+  content: string;
+  thinking?: string;
+  toolName?: string;
+  toolSummary?: string;
+  isError?: boolean;
+  createdAt: string;
+}
+
+export interface SideChatSnapshot {
+  sessionId: string;
+  active: boolean;
+  running: boolean;
+  forkedAtEntryId?: number;
+  messages: SideChatMessageRecord[];
 }
 
 export interface SessionSearchHit {
@@ -497,5 +527,6 @@ export interface SessionDetail {
   pendingSteers?: QueuedMessageRecord[];
   forkParent?: ForkParentSummary;
   forkChildren?: ForkChildSummary[];
+  sideChat?: SideChatSnapshot;
   supportedThinkingLevels?: ThinkingLevel[];
 }

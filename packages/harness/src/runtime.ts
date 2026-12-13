@@ -147,6 +147,18 @@ interface QueuedTurnItem {
   reject?: (err: unknown) => void;
 }
 
+interface SideChatRuntimeState {
+  conversation: Conversation;
+  detachObserver: () => void;
+  seenEntryIds: Set<number>;
+  toolSummaryByCallId: Map<string, string>;
+  pendingUserDisplayTexts: string[];
+  activeTurn: boolean;
+  aborted: boolean;
+  lastDeltaText: string;
+  lastDeltaThinking: string;
+}
+
 interface ManagedHarness {
   sessionId: string;
   harness: Harness;
@@ -176,6 +188,7 @@ interface ManagedHarness {
   queuedMessages: QueuedTurnItem[];
   pendingSteers: QueuedMessageRecord[];
   activeSteerWaits: Set<Promise<void>>;
+  sideChat?: SideChatRuntimeState;
   lastDeltaText: string;
   lastDeltaThinking: string;
 }
@@ -1800,12 +1813,461 @@ export class KovinHarnessRuntime {
     }
   }
 
+  private emitSideChatEvent(sessionId: string, payload: Record<string, unknown>): void {
+    this.options.onEvent?.({
+      id: `sc_evt_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId,
+      seq: -1,
+      kind: "side_chat",
+      payload,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  private buildSideChatInstructions(): string {
+    return [
+      "You are running inside kovin's parallel Side Chat for the current coding session.",
+      "You have inherited the main conversation's context up to its fork point, and your replies NEVER modify the main conversation or its context window.",
+      "Answer directly and concisely from the inherited conversation context whenever sufficient. Only call read-only tools (`read_file`, `list_files`, `load_skill`) if you genuinely need to check a file not already in context.",
+      "You are strictly read-only: NEVER modify workspace files or run mutating commands.",
+      "Respond concisely in the user's language.",
+    ].join("\n");
+  }
+
+  private async resolveSideChatTools(managed: ManagedHarness) {
+    const rootAgent = await managed.rootConversation.agent(BACKGROUND_CONTEXT);
+    return rootAgent.tools.filter((t) =>
+      READ_ONLY_TOOL_NAMES.includes(t.name as (typeof READ_ONLY_TOOL_NAMES)[number]),
+    );
+  }
+
+  private async ensureSideChat(
+    managed: ManagedHarness,
+    options?: { forceResync?: boolean },
+  ): Promise<SideChatRuntimeState> {
+    const sessionId = managed.sessionId;
+    const session = this.options.store.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+
+    if (managed.sideChat && !options?.forceResync) {
+      return managed.sideChat;
+    }
+
+    const tools = await this.resolveSideChatTools(managed);
+    const instructions = this.buildSideChatInstructions();
+
+    if (managed.sideChat) {
+      managed.sideChat.detachObserver();
+      try {
+        await managed.sideChat.conversation.abort(BACKGROUND_CONTEXT);
+      } catch {
+        // ignore if already idle
+      }
+      managed.sideChat = undefined;
+    }
+
+    let sideConv: Conversation | undefined;
+    if (!options?.forceResync && session.sideChatConversationId) {
+      const parsedId = Number(session.sideChatConversationId);
+      if (Number.isFinite(parsedId)) {
+        sideConv = await managed.harness.conversation(
+          parsedId as ConversationId,
+          BACKGROUND_CONTEXT,
+        );
+      }
+    }
+
+    if (!sideConv) {
+      const latestPage = await managed.rootConversation.entries(
+        { order: "descending" },
+        1,
+        undefined,
+        BACKGROUND_CONTEXT,
+      );
+      const agentConfig = {
+        model: {
+          provider: session.provider,
+          modelId: session.modelId,
+        },
+        ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+        tools,
+        instructions,
+        maxTurns: 8,
+      };
+      if (latestPage.items.length > 0) {
+        const targetEntryId = latestPage.items[0].id;
+        sideConv = await managed.rootConversation.fork(
+          targetEntryId,
+          {
+            ownership: { kind: "ownerless" },
+            agent: agentConfig,
+          },
+          BACKGROUND_CONTEXT,
+        );
+        this.options.store.setSessionSideChatState(sessionId, {
+          conversationId: String(sideConv.id),
+          forkedAtEntryId: Number(targetEntryId),
+        });
+      } else {
+        sideConv = await managed.harness.createConversation(
+          {
+            ownership: { kind: "ownerless" },
+            agent: agentConfig,
+          },
+          BACKGROUND_CONTEXT,
+        );
+        this.options.store.setSessionSideChatState(sessionId, {
+          conversationId: String(sideConv.id),
+          forkedAtEntryId: null,
+        });
+      }
+    } else {
+      await sideConv.configure(
+        {
+          model: {
+            provider: session.provider,
+            modelId: session.modelId,
+          },
+          ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          tools,
+          instructions,
+          maxTurns: 8,
+        },
+        BACKGROUND_CONTEXT,
+      );
+    }
+
+    const sideState: SideChatRuntimeState = {
+      conversation: sideConv,
+      detachObserver: () => {},
+      seenEntryIds: new Set<number>(),
+      toolSummaryByCallId: new Map<string, string>(),
+      pendingUserDisplayTexts: [],
+      activeTurn: false,
+      aborted: false,
+      lastDeltaText: "",
+      lastDeltaThinking: "",
+    };
+
+    const handleSideView = (view: ConversationView, isInitial: boolean) => {
+      for (const entry of view.entries) {
+        const entryNum = Number(entry.id);
+        if (sideState.seenEntryIds.has(entryNum)) continue;
+        sideState.seenEntryIds.add(entryNum);
+        if (isInitial) continue;
+
+        if (UserEntry.is(entry)) {
+          const msg = entry.model?.[0];
+          const extracted = msg ? extractTextFromContent(msg.content) : "";
+          const pendingText = sideState.pendingUserDisplayTexts.shift();
+          const content = pendingText ?? extracted;
+          const record = this.options.store.appendSideChatMessage(sessionId, {
+            role: "user",
+            content,
+          });
+          this.emitSideChatEvent(sessionId, { event: "message", message: record });
+          continue;
+        }
+
+        if (AssistantEntry.is(entry)) {
+          sideState.lastDeltaText = "";
+          sideState.lastDeltaThinking = "";
+          const msg = entry.model?.[0] as AssistantMessage | undefined;
+          if (msg) {
+            this.recordAssistantUsage({
+              sessionId,
+              conversationId: String(sideConv.id),
+              entryId: entryNum,
+              source: "subagent",
+              subagentRole: "side-chat",
+              msg,
+            });
+          }
+          const text = msg ? extractTextFromContent(msg.content).trim() : "";
+          const rawThinking = msg ? extractThinkingFromContent(msg.content).trim() : "";
+          const thinking = rawThinking ? redactProxyTokens(rawThinking).slice(0, 12_000) : "";
+          const toolCalls = Array.isArray(msg?.content)
+            ? msg.content
+                .filter(
+                  (b): b is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
+                    b.type === "toolCall",
+                )
+                .map((b) => ({ id: b.id, name: b.name, arguments: b.arguments }))
+            : [];
+          for (const tc of toolCalls) {
+            const summary = summarizeToolArgs(tc.name, tc.arguments);
+            if (summary) {
+              sideState.toolSummaryByCallId.set(tc.id, redactProxyTokens(summary));
+            }
+          }
+          if (text) {
+            const record = this.options.store.appendSideChatMessage(sessionId, {
+              role: "assistant",
+              content: redactProxyTokens(text),
+              ...(thinking ? { thinking } : {}),
+            });
+            this.emitSideChatEvent(sessionId, { event: "message", message: record });
+          } else if (thinking) {
+            const record = this.options.store.appendSideChatMessage(sessionId, {
+              role: "thinking",
+              content: thinking,
+            });
+            this.emitSideChatEvent(sessionId, { event: "message", message: record });
+          }
+          continue;
+        }
+
+        if (ToolResultEntry.is(entry)) {
+          const msg = entry.model?.[0] as ToolResultMessage | undefined;
+          const output = redactProxyTokens(msg ? extractTextFromContent(msg.content) : "");
+          const callId = msg?.toolCallId;
+          const summary = callId ? sideState.toolSummaryByCallId.get(callId) : undefined;
+          if (callId) sideState.toolSummaryByCallId.delete(callId);
+          const record = this.options.store.appendSideChatMessage(sessionId, {
+            role: "tool_end",
+            content: output.slice(0, 2000),
+            toolName: msg?.toolName,
+            toolSummary: summary,
+            isError: Boolean(msg?.isError),
+          });
+          this.emitSideChatEvent(sessionId, { event: "message", message: record });
+        }
+      }
+
+      const live = view.docs["pi.live"] as LiveState | undefined;
+      if (live?.generation?.message) {
+        const partialThinking = redactProxyTokens(
+          extractThinkingFromContent(live.generation.message.content),
+        );
+        if (partialThinking && partialThinking !== sideState.lastDeltaThinking) {
+          sideState.lastDeltaThinking = partialThinking;
+          this.emitSideChatEvent(sessionId, {
+            event: "thinking_delta",
+            text: partialThinking,
+          });
+        }
+        const partialText = redactProxyTokens(
+          extractTextFromContent(live.generation.message.content),
+        );
+        if (partialText && partialText !== sideState.lastDeltaText) {
+          sideState.lastDeltaText = partialText;
+          this.emitSideChatEvent(sessionId, {
+            event: "delta",
+            text: partialText,
+          });
+        }
+      }
+    };
+
+    const obs = await managed.harness.observeConversation(
+      sideConv.id,
+      {
+        advance: (call) => {
+          if (call.kind === "value") handleSideView(call.value, false);
+        },
+        end: () => {},
+      },
+      BACKGROUND_CONTEXT,
+    );
+    handleSideView(obs.value, true);
+    sideState.detachObserver = () => obs.detach();
+    managed.sideChat = sideState;
+    return sideState;
+  }
+
+  isSideChatRunning(sessionId: string): boolean {
+    return Boolean(this.managed.get(sessionId)?.sideChat?.activeTurn);
+  }
+
+  /**
+   * Submit a side question to the session's parallel in-harness `pi-durable` fork conversation.
+   * Runs completely in parallel with the main conversation without touching main context or tools.
+   */
+  async submitSideChatMessage(
+    sessionId: string,
+    content: string,
+    options?: { wait?: boolean },
+  ): Promise<{ submissionId: string; forkedAtEntryId?: number }> {
+    const trimmed = content.trim();
+    if (!trimmed) {
+      throw new Error("Side chat message cannot be empty.");
+    }
+    const managed = await this.ensureSessionHarness(sessionId);
+    const side = await this.ensureSideChat(managed);
+
+    side.activeTurn = true;
+    side.aborted = false;
+    side.lastDeltaText = "";
+    side.lastDeltaThinking = "";
+    side.pendingUserDisplayTexts.push(trimmed);
+
+    const updatedSess = this.options.store.getSession(sessionId);
+    this.emitSideChatEvent(sessionId, {
+      event: "status",
+      running: true,
+      forkedAtEntryId: updatedSess?.sideChatForkedAtEntryId,
+    });
+
+    let submission;
+    try {
+      submission = await side.conversation.submit(
+        {
+          type: "input",
+          content: trimmed,
+          whenBusy: "followUp",
+        },
+        BACKGROUND_CONTEXT,
+      );
+    } catch (err) {
+      side.activeTurn = false;
+      this.emitSideChatEvent(sessionId, {
+        event: "status",
+        running: false,
+        forkedAtEntryId: updatedSess?.sideChatForkedAtEntryId,
+      });
+      throw err;
+    }
+
+    const settlePromise = submission
+      .wait(BACKGROUND_CONTEXT)
+      .then((settled) => {
+        side.activeTurn = false;
+        const latestSess = this.options.store.getSession(sessionId);
+        if (!latestSess) return;
+        if (!side.aborted && settled.status !== "done") {
+          const errRec = this.options.store.appendSideChatMessage(sessionId, {
+            role: "error",
+            content: `Side chat ended with status: ${settled.status}`,
+            isError: true,
+          });
+          this.emitSideChatEvent(sessionId, { event: "message", message: errRec });
+        }
+        this.emitSideChatEvent(sessionId, {
+          event: "status",
+          running: false,
+          forkedAtEntryId: latestSess.sideChatForkedAtEntryId,
+        });
+      })
+      .catch((err) => {
+        side.activeTurn = false;
+        const latestSess = this.options.store.getSession(sessionId);
+        if (!latestSess || side.aborted) return;
+        const errRec = this.options.store.appendSideChatMessage(sessionId, {
+          role: "error",
+          content: err instanceof Error ? err.message : String(err),
+          isError: true,
+        });
+        this.emitSideChatEvent(sessionId, { event: "message", message: errRec });
+        this.emitSideChatEvent(sessionId, {
+          event: "status",
+          running: false,
+          forkedAtEntryId: latestSess.sideChatForkedAtEntryId,
+        });
+      });
+
+    if (options?.wait) {
+      await settlePromise;
+    }
+
+    return {
+      submissionId: String(submission.id),
+      forkedAtEntryId: updatedSess?.sideChatForkedAtEntryId,
+    };
+  }
+
+  /**
+   * Reset or re-sync the session's parallel Side Chat.
+   * When `syncLatest` is true, immediately creates a fresh in-harness fork from the main
+   * conversation's newest committed entry so the side chat sees all recent turns.
+   */
+  async resetSideChat(
+    sessionId: string,
+    options?: { syncLatest?: boolean },
+  ): Promise<{ forkedAtEntryId?: number }> {
+    const existingManaged = this.managed.get(sessionId);
+    if (existingManaged?.sideChat) {
+      existingManaged.sideChat.aborted = true;
+      existingManaged.sideChat.detachObserver();
+      try {
+        await existingManaged.sideChat.conversation.abort(BACKGROUND_CONTEXT);
+      } catch {
+        // ignore
+      }
+      existingManaged.sideChat = undefined;
+    }
+
+    this.options.store.clearSideChatMessages(sessionId);
+
+    if (options?.syncLatest) {
+      const managed = await this.ensureSessionHarness(sessionId);
+      await this.ensureSideChat(managed, { forceResync: true });
+      const synced = this.options.store.getSession(sessionId);
+      this.options.store.appendSideChatMessage(sessionId, {
+        role: "system",
+        content: "メイン会話の最新状態に同期しました。",
+      });
+      const messages = this.options.store.listSideChatMessages(sessionId);
+      this.emitSideChatEvent(sessionId, {
+        event: "reset",
+        active: true,
+        running: false,
+        forkedAtEntryId: synced?.sideChatForkedAtEntryId,
+        messages,
+      });
+      return { forkedAtEntryId: synced?.sideChatForkedAtEntryId };
+    }
+
+    this.options.store.setSessionSideChatState(sessionId, {
+      conversationId: null,
+      forkedAtEntryId: null,
+    });
+    this.emitSideChatEvent(sessionId, {
+      event: "reset",
+      active: false,
+      running: false,
+      forkedAtEntryId: undefined,
+      messages: [],
+    });
+    return { forkedAtEntryId: undefined };
+  }
+
+  async abortSideChat(sessionId: string): Promise<void> {
+    const managed = this.managed.get(sessionId);
+    if (!managed?.sideChat) return;
+    const side = managed.sideChat;
+    side.aborted = true;
+    try {
+      await side.conversation.abort(BACKGROUND_CONTEXT);
+    } catch {
+      // ignore if already idle
+    }
+    side.activeTurn = false;
+    const session = this.options.store.getSession(sessionId);
+    this.emitSideChatEvent(sessionId, {
+      event: "status",
+      running: false,
+      aborted: true,
+      forkedAtEntryId: session?.sideChatForkedAtEntryId,
+    });
+  }
+
   async closeSession(
     sessionId: string,
     options?: { deleteStorage?: boolean },
   ): Promise<void> {
     const managed = this.managed.get(sessionId);
     if (managed) {
+      if (managed.sideChat) {
+        managed.sideChat.detachObserver();
+        try {
+          await managed.sideChat.conversation.abort(BACKGROUND_CONTEXT);
+        } catch {
+          // ignore if already idle
+        }
+        managed.sideChat = undefined;
+      }
       managed.detachObserver();
       try {
         await managed.rootConversation.abort(BACKGROUND_CONTEXT);

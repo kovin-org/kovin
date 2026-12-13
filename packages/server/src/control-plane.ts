@@ -32,6 +32,7 @@ import {
   type SessionSearchHit,
   type SessionTranscriptResult,
   type SessionVisibility,
+  type SideChatSnapshot,
   type ThinkingLevel,
   type TriggerAdapter,
   type TriggerSessionRequest,
@@ -1586,6 +1587,7 @@ export class KovinControlPlane {
       pendingSteers: this.runtime.listPendingSteers(sessionId),
       forkParent,
       forkChildren,
+      sideChat: this.buildSideChatSnapshot(session),
       supportedThinkingLevels: resolveSupportedThinkingLevels(
         this.models,
         session.provider,
@@ -2009,6 +2011,73 @@ export class KovinControlPlane {
       throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
     }
     return this.runtime.promoteQueuedMessageToSteer(sessionId, queueId);
+  }
+
+  private buildSideChatSnapshot(session: SessionRecord): SideChatSnapshot {
+    const messages = this.store.listSideChatMessages(session.id);
+    return {
+      sessionId: session.id,
+      active: Boolean(session.sideChatConversationId) || messages.length > 0,
+      running: this.runtime.isSideChatRunning(session.id),
+      forkedAtEntryId: session.sideChatForkedAtEntryId,
+      messages,
+    };
+  }
+
+  getSideChat(actor: Actor, sessionId: string): SideChatSnapshot {
+    const session = this.requireViewAccess(actor, sessionId);
+    return this.buildSideChatSnapshot(session);
+  }
+
+  async sendSideChatMessage(
+    actor: Actor,
+    sessionId: string,
+    content: string,
+    options?: { wait?: boolean },
+  ): Promise<{
+    submissionId: string;
+    sideChat: SideChatSnapshot;
+  }> {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
+    }
+    if (session.status === "closed") {
+      throw new BadRequestError("Archived sessions cannot run side chat. Unarchive first.");
+    }
+    // Sandbox is only resolved lazily if the model actually invokes a read-only workspace tool
+    const result = await this.runtime.submitSideChatMessage(sessionId, content, {
+      wait: options?.wait,
+    });
+    const refreshed = this.store.getSession(sessionId) ?? session;
+    return {
+      submissionId: result.submissionId,
+      sideChat: this.buildSideChatSnapshot(refreshed),
+    };
+  }
+
+  async resetSideChat(
+    actor: Actor,
+    sessionId: string,
+    options?: { syncLatest?: boolean },
+  ): Promise<SideChatSnapshot> {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
+    }
+    await this.runtime.resetSideChat(sessionId, options);
+    const refreshed = this.store.getSession(sessionId) ?? session;
+    return this.buildSideChatSnapshot(refreshed);
+  }
+
+  async abortSideChat(actor: Actor, sessionId: string): Promise<SideChatSnapshot> {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
+    }
+    await this.runtime.abortSideChat(sessionId);
+    const refreshed = this.store.getSession(sessionId) ?? session;
+    return this.buildSideChatSnapshot(refreshed);
   }
 
   clearQueuedMessages(actor: Actor, sessionId: string) {
