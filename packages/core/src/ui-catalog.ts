@@ -447,13 +447,21 @@ export function buildFullUiCatalogPrompt(): string {
  * when and how to use `render_ui` (json-render) and Mermaid diagrams without wasting context tokens.
  */
 export function buildKovinUiPromptSection(): string {
-  const componentList = kovinUiCatalog.componentNames.join(", ");
   return [
     "- Rich Visuals & Interactive UI (`render_ui` + Mermaid):",
     "  - For architecture diagrams, flows, or sequences in prose, output standard fenced ```` ```mermaid ```` code blocks (rendered automatically as SVG diagrams in Web UI).",
-    `  - For structured summaries, comparison tables, KPI metrics, bar/line/pie charts, OR interactive user decision/confirmation buttons (works natively in BOTH Web UI and Slack Block Kit!), call the \`render_ui\` tool with a \`@json-render/core\` JSON \`spec\` (\`{ root, elements }\`).`,
-    `  - Available catalog components: ${componentList}. Every element needs \`{ type, props, children: [...] }\`; use \`Card\` as \`root\`.`,
+    "  - For structured summaries, comparison tables, KPI metrics, bar/line/pie charts, OR interactive decision/confirmation buttons (works natively in BOTH Web UI and Slack Block Kit!), call `render_ui` with `spec: { root, elements }` where every element has `{ type, props, children: [...] }` and `root` is a `Card`.",
+    "  - Exact component props cheatsheet (use these exact property names so validation succeeds on the first call):",
+    "    - `Card` (container): `{ title?, subtitle?, tone?: 'default'|'info'|'success'|'warning'|'danger' }`",
+    "    - `Section` (container): `{ title? }`",
+    "    - `Text` (leaf): `{ content: string, style?: 'plain'|'muted'|'bold'|'code' }`",
+    "    - `Callout` (leaf): `{ title?, message: string, tone?: 'info'|'success'|'warning'|'danger' }`",
+    "    - `Fields` (container): `{ columns?: 1|2|3 }` containing `Field` (leaf): `{ label: string, value: string, badge?, tone? }`",
+    "    - `Table` (leaf): `{ caption?, columns: string[], rows: string[][] }` (every row length MUST match `columns.length`)",
+    "    - `Chart` (leaf): `{ title?, type: 'bar'|'line'|'pie', unit?, data: Array<{ label: string, value: number, color?: string }> }`",
+    "    - `Divider` (leaf): `{}`",
+    "    - `Actions` (container): `{ prompt? }` containing `Button` (leaf): `{ id: string, label: string, value?: string, description?: string, style?: 'primary'|'default'|'danger', recommended?: boolean }` and/or `LinkButton` (leaf): `{ label: string, url: 'https://...' }`",
     "  - Do NOT spam `render_ui` on trivial text replies—use it only when visual structure, charts, tables, or clickable choices clearly improve clarity or speed.",
-    "  - When you need the user to pick between options or approve a plan before coding, put `Button` items (`id`, `label`, `value`, `recommended`, `style: 'primary'|'default'|'danger'`) inside `Actions`, pass `awaitResponse: 'true'`, and end your turn to wait for their click or reply.",
+    "  - When asking the user to choose an option or approve a plan, set `awaitResponse: 'true'`, put clear natural-language reply text in each `Button`'s `value` (e.g. 'PostgreSQL を採用して進めてください'), and end your turn to wait for their click or reply.",
   ].join("\n");
 }

@@ -865,6 +865,9 @@ describe("@json-render/core UI catalog & validation", () => {
     expect(kovinUiCatalog.componentNames).toContain("Card");
     expect(kovinUiCatalog.componentNames).toContain("Chart");
     expect(buildFullUiCatalogPrompt()).toContain("Card");
-    expect(buildKovinUiPromptSection()).toContain("render_ui");
+    const uiPrompt = buildKovinUiPromptSection();
+    expect(uiPrompt).toContain("render_ui");
+    expect(uiPrompt).toContain("Text` (leaf): `{ content: string");
+    expect(uiPrompt).toContain("data: Array<{ label: string, value: number");
   });
 });

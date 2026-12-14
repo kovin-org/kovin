@@ -186,6 +186,23 @@ function buildTimelineDisplayItems(events: SessionEventRecord[]): TimelineDispla
       if (name === "render_ui" && !isError) {
         continue;
       }
+      // Hide intermediate render_ui validation-error retries once a subsequent `ui` card succeeds in the same turn
+      if (name === "render_ui" && isError) {
+        let recoveredInTurn = false;
+        for (let j = i + 1; j < events.length; j += 1) {
+          const later = events[j];
+          if (later.kind === "ui") {
+            recoveredInTurn = true;
+            break;
+          }
+          if (later.kind === "user" || later.kind === "assistant") {
+            break;
+          }
+        }
+        if (recoveredInTurn) {
+          continue;
+        }
+      }
       const summary =
         (typeof evt.payload.summary === "string" && evt.payload.summary) ||
         (callId ? startSummaryByCallId.get(callId) ?? "" : "");
