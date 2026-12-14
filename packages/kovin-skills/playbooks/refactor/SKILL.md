@@ -2,6 +2,7 @@
 name: playbook-refactor
 slug: refactor
 description: Behavior-preserving refactoring playbook — lock existing behavior with tests first, restructure in small reversible steps, verify zero regressions, and clean up diffs. Use when refactoring, simplifying, extracting modules, or renaming across files.
+summary_ja: 安全なリファクタ：振る舞いをテストで固定してから小刻みに構造改善
 kind: playbook
 ---
 

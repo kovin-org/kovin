@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -29,6 +29,7 @@ import {
   updateScheduledJob,
 } from "./api.ts";
 import { RepoPicker } from "./RepoPicker.tsx";
+import { SlashSkillMenu, getSlashSkillCandidates } from "./SkillWidgets.tsx";
 import type {
   GitHubRepoOption,
   KovinMeta,
@@ -168,6 +169,18 @@ export function RoutinesView({
   const [slackChannelsError, setSlackChannelsError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [saving, setSaving] = useState(false);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const routineSlash = useMemo(
+    () => getSlashSkillCandidates(meta.skills, prompt),
+    [meta.skills, prompt],
+  );
+  useEffect(() => {
+    setSlashIdx(0);
+    setSlashDismissed(false);
+  }, [prompt]);
 
   // Repo picker state inside form
   const [repos, setRepos] = useState<GitHubRepoOption[]>([]);
@@ -712,17 +725,77 @@ export function RoutinesView({
               )}
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                  実行するプロンプト指示
-                </label>
-                <textarea
-                  rows={4}
-                  required
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="例: 依存パッケージの更新と脆弱性を確認し、修正が必要なものがあればテストを通してドラフト PR を作成してレポートを artifacts/ に保存してください。"
-                  className="w-full resize-y rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-                />
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[11px] font-medium text-slate-400">
+                    実行するプロンプト指示（先頭に <code className="text-slate-300">/</code> でスキル補完）
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {["outer-loop", "review", "research"].map((slug) => (
+                      <button
+                        key={slug}
+                        type="button"
+                        onClick={() => {
+                          setPrompt((prev) => {
+                            const stripped = prev.replace(/^\/[A-Za-z0-9_-]*\s*/, "");
+                            return `/${slug} ${stripped}`;
+                          });
+                          setSlashDismissed(true);
+                          promptRef.current?.focus();
+                        }}
+                        className="rounded-md border border-slate-800 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 hover:border-indigo-500/50 hover:text-white"
+                      >
+                        /{slug}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="relative">
+                  {routineSlash.active && !slashDismissed && routineSlash.items.length > 0 && (
+                    <SlashSkillMenu
+                      items={routineSlash.items}
+                      activeIndex={slashIdx}
+                      onHoverIndex={setSlashIdx}
+                      onSelect={(sk) => {
+                        setPrompt(`/${sk.slug} `);
+                        setSlashDismissed(true);
+                        promptRef.current?.focus();
+                      }}
+                    />
+                  )}
+                  <textarea
+                    ref={promptRef}
+                    rows={4}
+                    required
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      const menuVisible =
+                        routineSlash.active && !slashDismissed && routineSlash.items.length > 0;
+                      if (!menuVisible) return;
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setSlashIdx((prev) => (prev + 1) % routineSlash.items.length);
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setSlashIdx(
+                          (prev) => (prev - 1 + routineSlash.items.length) % routineSlash.items.length,
+                        );
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setSlashDismissed(true);
+                      } else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                        e.preventDefault();
+                        const chosen = routineSlash.items[slashIdx] ?? routineSlash.items[0];
+                        if (chosen) {
+                          setPrompt(`/${chosen.slug} `);
+                          setSlashDismissed(true);
+                        }
+                      }
+                    }}
+                    placeholder="例: /outer-loop 直近24時間のセッションを振り返って AGENTS.md の改善 PR を提案してください。"
+                    className="w-full resize-y rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-1">

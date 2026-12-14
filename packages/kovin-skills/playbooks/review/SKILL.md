@@ -2,6 +2,7 @@
 name: playbook-review
 slug: review
 description: Code review playbook — evaluate diffs for correctness, security boundaries, edge cases, test adequacy, and slop/maintainability. Use when reviewing a Pull Request, branch diff, or pending changes.
+summary_ja: コードレビュー：バグ・セキュリティ・テスト品質・不要コードを重要度別に診断
 kind: playbook
 ---
 
@@ -28,4 +29,5 @@ Use this playbook when reviewing a Pull Request, branch diff, or your own pendin
    - Is there dead code, speculative abstraction, or unrelated churn?
 
 ## Output Format
-Classify findings by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `NIT`) with exact file/line references and concrete fixes.
+- Classify findings by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `NIT`) with exact `file:line` references and concrete fixes.
+- When reporting 3+ findings or an overall verdict to the user, consider emitting a compact `render_ui` summary card (`Fields` for counts + `Table` of findings + optional fix/approve `Actions` buttons).

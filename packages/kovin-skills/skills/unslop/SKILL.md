@@ -2,6 +2,7 @@
 name: skill-unslop
 slug: unslop
 description: Pre-PR diff cleanup skill — audit git diff on the current branch to strip AI-generated slop (obvious/redundant comments, dead code, speculative wrappers, unused exports, unnecessary defensive branches, unrelated churn) while preserving behavior and tests. Use before opening a PR or when cleaning up a branch.
+summary_ja: PR 前の diff 清掃：冗長コメント・死んだコード・過剰な分岐を削って綺麗に整形
 kind: skill
 ---
 

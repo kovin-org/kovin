@@ -2,6 +2,7 @@
 name: skill-how
 slug: how
 description: Deep codebase walkthrough skill — trace exact execution flow, call chains, data shapes, and invariants directly from source files with file:line citations. Use when the user asks how something works, where logic lives, or before modifying unfamiliar code.
+summary_ja: コード読解ガイド：処理フローと不変条件を file:line 付きで読み取り専用解説
 kind: skill
 ---
 

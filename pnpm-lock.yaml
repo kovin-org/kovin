@@ -293,6 +293,9 @@ importers:
       '@kovin/core':
         specifier: workspace:*
         version: link:../core
+      '@kovin/skills':
+        specifier: workspace:*
+        version: link:../kovin-skills
       '@resvg/resvg-js':
         specifier: ^2.6.2
         version: 2.6.2

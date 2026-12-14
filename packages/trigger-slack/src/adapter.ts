@@ -7,6 +7,7 @@ import type {
   TriggerHandlers,
   UserImageAttachmentInput,
 } from "@kovin/core";
+import { loadBuiltinSkills } from "@kovin/skills";
 import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient } from "@slack/web-api";
 import {
@@ -900,6 +901,54 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
           text: `🔐 この環境では SSO 連携済みのユーザーのみ kovin を利用できます。管理者へお問い合わせください。`,
         });
       }
+      return {};
+    }
+
+    // Instant `/skills` help command — lists built-in pstack Playbooks & Skills without starting a sandbox
+    if (/^\/skills(?:\s|$)/i.test(prompt.trim()) && !hasFiles) {
+      const builtin = loadBuiltinSkills();
+      const playbookLines = builtin.playbooks
+        .map((p) => `• \`/${p.slug}\` — ${p.summaryJa || p.description}`)
+        .join("\n");
+      const skillLines = builtin.skills
+        .map((s) => `• \`/${s.slug}\` — ${s.summaryJa || s.description}`)
+        .join("\n");
+      const blocks: SlackBlock[] = [
+        { type: "divider" },
+        {
+          type: "header",
+          text: { type: "plain_text", text: "📚 kovin で使えるスキル一覧", emoji: true },
+        },
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `*Playbooks（作業手順）*\n${playbookLines}`,
+          },
+        },
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `*Skills（専門部品）*\n${skillLines}`,
+          },
+        },
+        {
+          type: "context",
+          elements: [
+            {
+              type: "mrkdwn",
+              text: "使い方: `@kovin /bugfix ログインが落ちる原因を調べて` のように先頭に `/コマンド` を付けて送信（対象リポの `.kovin/`・`.agents/skills/` も自動反映されます）",
+            },
+          ],
+        },
+      ];
+      await this.api.postMessage({
+        channel: channelId,
+        threadTs,
+        text: `kovin スキル一覧: ${[...builtin.playbooks, ...builtin.skills].map((x) => `/${x.slug}`).join(", ")}`,
+        blocks,
+      });
       return {};
     }
 

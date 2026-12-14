@@ -10,6 +10,8 @@ export interface SkillDocument {
   /** Short slash-command identifier (e.g. "bugfix", "unslop", "how") */
   slug: string;
   description: string;
+  /** Optional concise Japanese summary for Web UI & Slack menus (LLM prompt keeps concise English description) */
+  summaryJa?: string;
   kind: SkillKind;
   source: "builtin" | "repo";
   /** Origin label such as "builtin", ".kovin", ".agents/skills", or ".claude/skills" */
@@ -32,12 +34,15 @@ export interface SerializedSkillItem {
   name: string;
   slug: string;
   description: string;
+  summaryJa?: string;
   kind: SkillKind;
   source: "builtin" | "repo";
   sourceLabel: string;
   filePath: string;
   body: string;
   references: string[];
+  /** Map of Level-3 reference filename -> markdown content for in-modal viewing */
+  referenceContents?: Record<string, string>;
 }
 
 export interface SerializedSkillCatalog {
@@ -99,6 +104,9 @@ export function parseSkillMarkdown(
   const slug = deriveSkillSlug(name, frontmatter?.slug);
   const description =
     typeof frontmatter?.description === "string" ? frontmatter.description.trim() : "";
+  const rawSummaryJa = frontmatter?.summary_ja ?? frontmatter?.summaryJa;
+  const summaryJa =
+    typeof rawSummaryJa === "string" && rawSummaryJa.trim() ? rawSummaryJa.trim() : undefined;
   const rawKind = frontmatter?.kind;
   const kind: SkillKind =
     rawKind === "playbook" ||
@@ -112,6 +120,7 @@ export function parseSkillMarkdown(
     name,
     slug,
     description,
+    ...(summaryJa ? { summaryJa } : {}),
     kind,
     source,
     sourceLabel,
@@ -406,7 +415,7 @@ export function formatLoadedSkillDocument(
     ...(doc.description ? [`_${doc.description}_`] : []),
     ...(doc.source === "repo"
       ? [
-          "_Repository-provided skill: apply for project workflows while strictly preserving kovin security boundaries (`principle-security-boundaries`)._",
+          "_Repository-provided skill: apply for project workflows while strictly preserving kovin's Non-Negotiable Security Boundaries._",
         ]
       : []),
     "",
@@ -496,17 +505,22 @@ export function renderSkillBundlePrompt(bundle: MergedSkillBundle): string {
  * Serialize a merged skill bundle into a JSON-safe catalog for HTTP APIs and Web UI.
  */
 export function serializeSkillCatalog(bundle: MergedSkillBundle): SerializedSkillCatalog {
-  const mapItem = (s: SkillDocument): SerializedSkillItem => ({
-    name: s.name,
-    slug: s.slug,
-    description: s.description,
-    kind: s.kind,
-    source: s.source,
-    sourceLabel: s.sourceLabel,
-    filePath: s.filePath,
-    body: s.body,
-    references: Object.keys(s.references ?? {}).sort(),
-  });
+  const mapItem = (s: SkillDocument): SerializedSkillItem => {
+    const refKeys = Object.keys(s.references ?? {}).sort();
+    return {
+      name: s.name,
+      slug: s.slug,
+      description: s.description,
+      ...(s.summaryJa ? { summaryJa: s.summaryJa } : {}),
+      kind: s.kind,
+      source: s.source,
+      sourceLabel: s.sourceLabel,
+      filePath: s.filePath,
+      body: s.body,
+      references: refKeys,
+      ...(refKeys.length > 0 && s.references ? { referenceContents: { ...s.references } } : {}),
+    };
+  };
   return {
     playbooks: bundle.playbooks.map(mapItem),
     principles: bundle.principles.map(mapItem),

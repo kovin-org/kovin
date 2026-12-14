@@ -2,6 +2,7 @@
 name: skill-verify-ui
 slug: verify-ui
 description: Live web UI verification skill — start the dev/preview server inside the sandbox, verify HTTP readiness, run Playwright interaction & zero-console-error checks, capture screenshots via capture_screenshot, and expose a live preview URL. Use whenever changing frontend UI components, styles, or web flows.
+summary_ja: UI 実機検証：ブラウザ起動・操作確認・コンソールエラー 0 件チェック・スクショ取得
 kind: skill
 ---
 

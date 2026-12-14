@@ -25,11 +25,11 @@ describe("@kovin/skills", () => {
       "principle-laziness-protocol",
       "principle-prove-it-works",
       "principle-root-cause-first",
-      "principle-security-boundaries",
     ]);
     expect(bundle.skills.map((s) => s.name)).toEqual([
       "skill-architect",
       "skill-how",
+      "skill-learn",
       "skill-tdd",
       "skill-unslop",
       "skill-verify-ui",
@@ -37,10 +37,14 @@ describe("@kovin/skills", () => {
     expect(bundle.skills.map((s) => s.slug)).toEqual([
       "architect",
       "how",
+      "learn",
       "tdd",
       "unslop",
       "verify-ui",
     ]);
+    for (const doc of [...bundle.playbooks, ...bundle.principles, ...bundle.skills]) {
+      expect(doc.summaryJa).toBeTruthy();
+    }
   });
 
   it("renders progressive-disclosure catalog for playbooks/skills while embedding principles and AGENTS.md", () => {
@@ -139,7 +143,9 @@ Run smoke tests first.`,
 
     const catalog = serializeSkillCatalog(merged);
     expect(catalog.hasAgentsMd).toBe(true);
-    expect(catalog.skills.find((s) => s.slug === "deploy")?.references).toEqual(["checklist.md"]);
+    const deployMeta = catalog.skills.find((s) => s.slug === "deploy");
+    expect(deployMeta?.references).toEqual(["checklist.md"]);
+    expect(deployMeta?.referenceContents?.["checklist.md"]).toContain("Verify migrations first.");
   });
 
   it("parses leading /slash skill invocations without falsely matching file paths", () => {

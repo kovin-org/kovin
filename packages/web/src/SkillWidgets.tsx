@@ -49,7 +49,8 @@ export function getSlashSkillCandidates(
     return (
       item.slug.toLowerCase().includes(query) ||
       item.name.toLowerCase().includes(query) ||
-      item.description.toLowerCase().includes(query)
+      item.description.toLowerCase().includes(query) ||
+      (item.summaryJa ?? "").toLowerCase().includes(query)
     );
   });
 
@@ -143,9 +144,9 @@ export function SlashSkillMenu({
                     </span>
                   )}
                 </div>
-                {item.description && (
+                {(item.summaryJa || item.description) && (
                   <p className="mt-0.5 line-clamp-1 text-[11px] text-slate-400">
-                    {item.description}
+                    {item.summaryJa || item.description}
                   </p>
                 )}
               </div>
@@ -165,6 +166,8 @@ export interface SkillsModalProps {
   catalog: SkillCatalog | undefined;
   repoLoaded?: boolean;
   sessionRepo?: string;
+  /** Optional skill name or slug to pre-select when opening the modal */
+  initialSkillQuery?: string | null;
   onClose: () => void;
   onInsertSlashCommand?: (slug: string) => void;
 }
@@ -174,11 +177,13 @@ export function SkillsModal({
   catalog,
   repoLoaded,
   sessionRepo,
+  initialSkillQuery,
   onClose,
   onInsertSlashCommand,
 }: SkillsModalProps) {
   const [filter, setFilter] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [activeRef, setActiveRef] = useState<string | null>(null);
 
   const allItems = useMemo(() => {
     if (!catalog) return [];
@@ -197,6 +202,7 @@ export function SkillsModal({
       s.name.toLowerCase().includes(q) ||
       s.slug.toLowerCase().includes(q) ||
       s.description.toLowerCase().includes(q) ||
+      (s.summaryJa ?? "").toLowerCase().includes(q) ||
       s.sourceLabel.toLowerCase().includes(q);
 
     return {
@@ -217,16 +223,30 @@ export function SkillsModal({
   }, [open, onClose]);
 
   useEffect(() => {
-    if (!open || allItems.length === 0) return;
-    if (!selectedName || !allItems.some((i) => i.name === selectedName)) {
-      setSelectedName(allItems[0].name);
+    if (!open || allItems.length === 0 || !initialSkillQuery) return;
+    const clean = initialSkillQuery.trim().replace(/^\/+/, "").toLowerCase();
+    const matched = allItems.find(
+      (i) => i.name.toLowerCase() === clean || i.slug.toLowerCase() === clean,
+    );
+    if (matched) {
+      setSelectedName(matched.name);
+      setActiveRef(null);
     }
-  }, [open, allItems, selectedName]);
+  }, [open, initialSkillQuery, allItems]);
+
+  useEffect(() => {
+    if (!open || allItems.length === 0) return;
+    setSelectedName((prev) =>
+      prev && allItems.some((i) => i.name === prev) ? prev : allItems[0].name,
+    );
+  }, [open, allItems]);
 
   if (!open) return null;
 
   const selected = allItems.find((i) => i.name === selectedName) ?? allItems[0] ?? null;
   const totalCount = allItems.length;
+  const selectedRefContent =
+    activeRef && selected?.referenceContents ? selected.referenceContents[activeRef] : undefined;
 
   const renderGroup = (
     title: string,
@@ -248,7 +268,10 @@ export function SkillsModal({
               <button
                 key={`${item.kind}:${item.name}`}
                 type="button"
-                onClick={() => setSelectedName(item.name)}
+                onClick={() => {
+                  setSelectedName(item.name);
+                  setActiveRef(null);
+                }}
                 className={`w-full rounded-lg border px-2.5 py-2 text-left transition ${
                   active
                     ? "border-indigo-500/60 bg-indigo-500/15 text-white"
@@ -266,7 +289,7 @@ export function SkillsModal({
                   )}
                 </div>
                 <div className="mt-0.5 line-clamp-1 text-[10px] text-slate-400">
-                  {item.description || item.name}
+                  {item.summaryJa || item.description || item.name}
                 </div>
               </button>
             );
@@ -391,22 +414,49 @@ export function SkillsModal({
                         {selected.sourceLabel}
                       </span>
                     </div>
-                    {selected.description && (
-                      <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
+                    {(selected.summaryJa || selected.description) && (
+                      <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
+                        {selected.summaryJa || selected.description}
+                      </p>
+                    )}
+                    {selected.summaryJa && selected.description && (
+                      <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
                         {selected.description}
                       </p>
                     )}
                     {selected.references.length > 0 && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
-                        <span>Level 3 references:</span>
-                        {selected.references.map((r) => (
-                          <span
-                            key={r}
-                            className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-slate-300"
-                          >
-                            references/{r}
-                          </span>
-                        ))}
+                        <span>資料:</span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveRef(null)}
+                          className={`rounded border px-1.5 py-0.5 font-mono transition ${
+                            !activeRef
+                              ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                              : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600"
+                          }`}
+                        >
+                          SKILL.md
+                        </button>
+                        {selected.references.map((r) => {
+                          const readable = Boolean(selected.referenceContents?.[r]);
+                          const isViewing = activeRef === r;
+                          return (
+                            <button
+                              key={r}
+                              type="button"
+                              disabled={!readable}
+                              onClick={() => setActiveRef(r)}
+                              className={`rounded border px-1.5 py-0.5 font-mono transition disabled:cursor-default disabled:opacity-60 ${
+                                isViewing
+                                  ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                                  : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white"
+                              }`}
+                            >
+                              references/{r}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -428,7 +478,7 @@ export function SkillsModal({
                 </div>
 
                 <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-                  <MarkdownView content={selected.body} />
+                  <MarkdownView content={selectedRefContent ?? selected.body} />
                 </div>
               </>
             ) : (

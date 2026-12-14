@@ -2,6 +2,7 @@
 name: playbook-bugfix
 slug: bugfix
 description: Bug fix playbook — reproduce the defect first, capture it in a failing automated test, isolate root cause, apply a minimal fix, and verify no regressions. Use when diagnosing and fixing a bug, crash, or regression.
+summary_ja: バグ修正：再現確認→失敗テスト作成→根本原因の修正→回帰検証→PR 作成
 kind: playbook
 ---
 

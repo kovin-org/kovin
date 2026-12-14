@@ -2,6 +2,7 @@
 name: skill-tdd
 slug: tdd
 description: Strict Red-Green-Refactor test-driven development skill — write a failing test encoding the exact requirement or bug first, implement the minimal passing change, then refactor cleanly. Use for bug fixes, policy/business logic, parsers, and API contracts.
+summary_ja: テスト駆動開発：失敗テスト（Red）→最小実装（Green）→整理（Refactor）で実装
 kind: skill
 ---
 

@@ -2,6 +2,7 @@
 name: principle-root-cause-first
 slug: root-cause-first
 description: Fix underlying root causes instead of masking failures with silent fallbacks, arbitrary retries, or superficial symptom patches.
+summary_ja: 根本原因優先：空 catch や場当たり回避ではなく原因そのものを修正
 kind: principle
 ---
 

@@ -1035,4 +1035,73 @@ describe("SlackSocketTriggerAdapter", () => {
     await adapter.stop();
     store.close();
   });
+
+  it("answers @kovin /skills immediately with a Block Kit skill catalog without spawning a session", async () => {
+    const store = new KovinStore(":memory:");
+    const posted: Array<{ channel: string; threadTs?: string; text: string; blocks?: SlackBlock[] }> = [];
+    let createdCount = 0;
+
+    const fakeApi: SlackApiClient = {
+      authTest: async () => ({ botUserId: "U_BOT" }),
+      getChannelInfo: async (id) => ({ id, name: "dev" }),
+      listChannelMemberIds: async () => ["U_ALICE", "U_BOT"],
+      getUserInfo: async (id) => ({ id, name: "alice", realName: "Alice", email: "alice@kovin.jp" }),
+      postMessage: async (p) => {
+        posted.push(p);
+        return { ts: `msg_${posted.length}` };
+      },
+      addReaction: async () => {},
+      removeReaction: async () => {},
+    };
+
+    let emitEvent: (evt: SlackSocketEventPayload) => Promise<void> = async () => {};
+    const adapter = new SlackSocketTriggerAdapter({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      store,
+      classifierConfig,
+      webUiBaseUrl: "http://127.0.0.1:4310",
+      resolveActorForSlack: ({ slackUserId, slackUserName }) => ({
+        id: `slack:${slackUserId}`,
+        name: slackUserName,
+        role: "employee",
+        classifications: ["partner", "employee"],
+      }),
+      apiClient: fakeApi,
+      socketRunner: {
+        start: async (onEvent) => {
+          emitEvent = onEvent;
+        },
+        stop: async () => {},
+      },
+    });
+
+    await adapter.start({
+      createSession: async () => {
+        createdCount++;
+        throw new Error("should not create session for /skills");
+      },
+      sendMessage: async () => {},
+    });
+
+    await emitEvent({
+      type: "app_mention",
+      channel: "C_DEV",
+      user: "U_ALICE",
+      text: "<@U_BOT> /skills",
+      ts: "2100.001",
+    });
+
+    expect(createdCount).toBe(0);
+    expect(posted).toHaveLength(1);
+    const json = JSON.stringify(posted[0].blocks ?? []);
+    expect(json).toContain("/feature");
+    expect(json).toContain("/bugfix");
+    expect(json).toContain("/learn");
+    expect(json).toContain("/unslop");
+    expect(json).toContain("手順・知見のスキル化");
+
+    await adapter.stop();
+    store.close();
+  });
 });

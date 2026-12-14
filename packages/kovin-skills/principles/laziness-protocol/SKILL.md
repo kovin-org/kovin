@@ -1,6 +1,7 @@
 ---
 name: principle-laziness-protocol
 description: Build only what is necessary; resist speculative abstractions, premature generalizations, and unrequested scope creep.
+summary_ja: 最小実装主義：今の要件に不要な抽象化やスコープ外の変更を避ける
 kind: principle
 ---
 

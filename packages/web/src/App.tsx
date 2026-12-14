@@ -513,6 +513,7 @@ export default function App() {
   const [showRoutines, setShowRoutines] = useState<boolean>(initialRoute.view === "routines");
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
   const [showSkills, setShowSkills] = useState<boolean>(false);
+  const [initialSkillFocus, setInitialSkillFocus] = useState<string | null>(null);
   const [sessionSkills, setSessionSkills] = useState<SessionSkillsResponse | null>(null);
   const [showMcp, setShowMcp] = useState<boolean>(false);
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
@@ -1037,6 +1038,7 @@ export default function App() {
           setShowMcp(false);
         } else if (showSkills) {
           setShowSkills(false);
+          setInitialSkillFocus(null);
         } else if (showSearchModal) {
           setShowSearchModal(false);
         } else if (showSessionMenu) {
@@ -1141,6 +1143,96 @@ export default function App() {
     setComposerSlashIdx(0);
     setComposerSlashDismissed(false);
   }, [composerText]);
+
+  const openSkillsModal = useCallback((skillQuery?: string) => {
+    setInitialSkillFocus(skillQuery ?? null);
+    setShowSkills(true);
+  }, []);
+
+  const quickStartSkills = useMemo(() => {
+    const catalog = meta?.skills;
+    if (!catalog) return [];
+    const bySlug = new Map<string, (typeof catalog.playbooks)[number]>();
+    for (const s of [...catalog.playbooks, ...catalog.skills]) {
+      bySlug.set(s.slug, s);
+    }
+    const preferredOrder = ["feature", "bugfix", "research", "review", "how", "architect", "learn"];
+    const result = [];
+    for (const slug of preferredOrder) {
+      const found = bySlug.get(slug);
+      if (found) result.push(found);
+    }
+    return result;
+  }, [meta?.skills]);
+
+  const sessionUsedSkills = useMemo(() => {
+    const evts = detail?.events ?? [];
+    if (evts.length === 0) return [];
+    const catalogItems = [
+      ...(activeSkillCatalog?.playbooks ?? []),
+      ...(activeSkillCatalog?.skills ?? []),
+      ...(activeSkillCatalog?.principles ?? []),
+      ...(activeSkillCatalog?.repoRules ?? []),
+    ];
+    const findInCatalog = (raw: string) => {
+      const clean = raw.trim().replace(/^\/+/, "").toLowerCase();
+      return catalogItems.find(
+        (c) => c.slug.toLowerCase() === clean || c.name.toLowerCase() === clean,
+      );
+    };
+    const seen = new Map<
+      string,
+      {
+        key: string;
+        slug: string;
+        name: string;
+        kind: string;
+        mode: "explicit" | "auto";
+        summaryJa?: string;
+      }
+    >();
+
+    for (const evt of evts) {
+      if (evt.kind === "user" && evt.payload.activatedSkill && typeof evt.payload.activatedSkill === "object") {
+        const act = evt.payload.activatedSkill as { name?: string; slug?: string; kind?: string };
+        const rawSlug = (act.slug ?? act.name ?? "").trim();
+        if (!rawSlug) continue;
+        const cat = findInCatalog(rawSlug);
+        const slug = cat?.slug ?? rawSlug;
+        const key = slug.toLowerCase();
+        seen.set(key, {
+          key,
+          slug,
+          name: cat?.name ?? act.name ?? slug,
+          kind: cat?.kind ?? act.kind ?? "skill",
+          mode: "explicit",
+          summaryJa: cat?.summaryJa ?? cat?.description,
+        });
+      } else if (
+        (evt.kind === "tool_start" || evt.kind === "tool_end") &&
+        String(evt.payload.name ?? "") === "load_skill"
+      ) {
+        const summary = String(evt.payload.summary ?? "").trim();
+        const rawTarget = summary.replace(/\s*\(ref:[\s\S]*\)\s*$/, "").trim();
+        if (!rawTarget) continue;
+        const cat = findInCatalog(rawTarget);
+        const slug = cat?.slug ?? rawTarget.replace(/^(?:playbook|skill|principle)-/i, "");
+        const key = slug.toLowerCase();
+        const existing = seen.get(key);
+        if (!existing) {
+          seen.set(key, {
+            key,
+            slug,
+            name: cat?.name ?? rawTarget,
+            kind: cat?.kind ?? "skill",
+            mode: "auto",
+            summaryJa: cat?.summaryJa ?? cat?.description,
+          });
+        }
+      }
+    }
+    return [...seen.values()];
+  }, [detail?.events, activeSkillCatalog]);
 
   const handleInsertSlashFromModal = useCallback(
     (slug: string) => {
@@ -1710,7 +1802,7 @@ export default function App() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowSkills(true)}
+            onClick={() => openSkillsModal()}
             title="pstack Playbooks / Skills / Principles の一覧と SKILL.md 本文を表示"
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-indigo-500/40 hover:text-white"
           >
@@ -2569,6 +2661,46 @@ export default function App() {
                     </button>
                   </div>
                 </form>
+
+                {quickStartSkills.length > 0 && (
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+                    {quickStartSkills.map((sk) => {
+                      const active = newPrompt.trimStart().startsWith(`/${sk.slug} `);
+                      return (
+                        <button
+                          key={sk.name}
+                          type="button"
+                          title={sk.summaryJa || sk.description}
+                          onClick={() => {
+                            const prefix = `/${sk.slug} `;
+                            setNewPrompt((prev) => {
+                              const stripped = prev.replace(/^\/[A-Za-z0-9_-]*\s*/, "");
+                              return `${prefix}${stripped}`;
+                            });
+                            setNewSlashDismissed(true);
+                            newPromptTextareaRef.current?.focus();
+                          }}
+                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 font-mono text-[11px] transition ${
+                            active
+                              ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-100"
+                              : "border-slate-800 bg-slate-900/70 text-slate-300 hover:border-indigo-500/40 hover:bg-slate-900 hover:text-white"
+                          }`}
+                        >
+                          <span className={sk.kind === "playbook" ? "text-indigo-400" : "text-sky-400"}>
+                            /{sk.slug}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => openSkillsModal()}
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-slate-800/80 bg-transparent px-2.5 py-1 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
+                    >
+                      <span>スキル一覧</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           ) : (
@@ -3941,6 +4073,44 @@ export default function App() {
                       )}
                     </dl>
 
+                    {sessionUsedSkills.length > 0 && (
+                      <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
+                        <div className="mb-2 flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+                          <span className="inline-flex items-center gap-1.5">
+                            <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+                            <span>使用したスキル ({sessionUsedSkills.length})</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openSkillsModal()}
+                            className="text-[10px] font-normal text-slate-400 hover:text-indigo-300"
+                          >
+                            一覧
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {sessionUsedSkills.map((sk) => (
+                            <button
+                              key={sk.key}
+                              type="button"
+                              title={sk.summaryJa || sk.name}
+                              onClick={() => openSkillsModal(sk.name)}
+                              className={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition ${
+                                sk.kind === "playbook"
+                                  ? "border-indigo-500/35 bg-indigo-500/10 text-indigo-200 hover:border-indigo-400/60"
+                                  : "border-sky-500/35 bg-sky-500/10 text-sky-200 hover:border-sky-400/60"
+                              }`}
+                            >
+                              <span className="truncate font-mono font-medium">/{sk.slug}</span>
+                              <span className="shrink-0 rounded bg-slate-900/80 px-1 py-0.5 text-[9px] text-slate-400">
+                                {sk.mode === "explicit" ? "明示" : "自動"}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {(detail.forkChildren?.length ?? 0) > 0 && (
                       <div>
                         <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
@@ -4258,7 +4428,11 @@ export default function App() {
         catalog={activeSkillCatalog}
         repoLoaded={Boolean(selectedId && sessionSkills?.sessionId === selectedId && sessionSkills.repoLoaded)}
         sessionRepo={detail?.session.repo}
-        onClose={() => setShowSkills(false)}
+        initialSkillQuery={initialSkillFocus}
+        onClose={() => {
+          setShowSkills(false);
+          setInitialSkillFocus(null);
+        }}
         onInsertSlashCommand={handleInsertSlashFromModal}
       />
 

@@ -1,6 +1,7 @@
 ---
 name: principle-prove-it-works
 description: Never declare a task complete until you have verified the behavior with concrete execution evidence (tests, build output, preview, or artifacts).
+summary_ja: 実証主義：編集時はビルド・テスト等の実行証拠を確認（調査のみは省略）
 kind: principle
 ---
 

@@ -2,6 +2,7 @@
 name: principle-context-discipline
 slug: context-discipline
 description: Protect the main context window — load playbooks/skills on demand with load_skill and delegate wide exploration or independent reviews to subagents.
+summary_ja: コンテキスト節約：手順は load_skill で必要時に読み込み、広い探索はサブエージェントへ委譲
 kind: principle
 ---
 

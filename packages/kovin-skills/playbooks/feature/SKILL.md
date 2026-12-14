@@ -2,6 +2,7 @@
 name: playbook-feature
 slug: feature
 description: Feature development playbook — clarify requirements, inspect existing patterns, design minimally, implement cleanly, verify with evidence, de-slop, and open a PR on a working branch. Use when building a new feature or enhancement.
+summary_ja: 新機能開発：要件確認→最小設計→ブランチ実装→実機・テスト検証→PR 作成
 kind: playbook
 ---
 
