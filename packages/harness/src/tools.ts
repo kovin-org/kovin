@@ -7,7 +7,10 @@ import {
 } from "@earendil-works/pi-durable";
 import { num, obj, opt, str, unsafe } from "@earendil-works/pi-schema";
 import {
+  buildKovinUiPromptSection,
+  normalizeAndValidateKovinUiSpec,
   redactProxyTokens,
+  type KovinUiSpec,
   type McpToolDescriptor,
   type SandboxProvider,
   type SessionHistorySummary,
@@ -38,6 +41,13 @@ export interface KovinToolCallbacks {
     sizeBytes: number;
     contentPreview: string;
   }): void;
+  onRenderUi?(info: {
+    title: string;
+    summary?: string;
+    awaitResponse: boolean;
+    hasInteractiveButtons: boolean;
+    spec: KovinUiSpec;
+  }): { uiId: string };
   onExposePreview(port: number, label: string): Promise<{ url: string }>;
   onUploadGitHubAttachment?(params: {
     repo: string;
@@ -131,6 +141,26 @@ const writeArtifactParams = obj({
   title: str({ description: "Short human-readable title shown in the UI Outputs tab" }),
   content: str({ description: "Artifact text/markdown/JSON content" }),
   mimeType: opt(str({ description: "MIME type (default 'text/markdown')" })),
+});
+
+const renderUiParams = obj({
+  title: str({ description: "Short human-readable title for the rendered UI card (e.g. '設計案の比較')" }),
+  spec: unsafe({
+    description:
+      "A @json-render/core JSON Spec object `{ root, elements, state? }` built from catalog components (Card, Section, Text, Callout, Fields, Field, Table, Chart, Divider, Actions, Button, LinkButton). Every element must have `{ type, props, children }`.",
+  }),
+  summary: opt(
+    str({
+      description:
+        "Optional 1-line plain-text summary used for notifications and Slack fallback text",
+    }),
+  ),
+  awaitResponse: opt(
+    str({
+      description:
+        "Set 'true' when asking the user to click a Button or confirm a decision so you end your turn and wait for their response",
+    }),
+  ),
 });
 
 const exposePreviewParams = obj({
@@ -385,6 +415,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
       "- Direct pushes and force pushes to protected branches (main/master) are mechanically blocked by the proxy. Always work on a feature/fix branch and open a Pull Request via GitHub API (`$GITHUB_API_URL`).",
       "- Live Web Previews: supported container ports are 3000, 5173, 8000, and 8080 (exposed on root-origin `*.localhost` subdomains with WebSocket/HMR support). Always bind dev servers to `0.0.0.0`, detach background processes with stdio redirected so `bash` returns immediately (e.g. `nohup npm run dev -- --host 0.0.0.0 --port 5173 > /tmp/dev.log 2>&1 </dev/null &`), verify `curl -sf http://127.0.0.1:<port> >/dev/null` succeeds, and then call `expose_preview`.",
       "- Screenshots & PR Attachments: for UI changes, capture real screenshots with `capture_screenshot` (automatically displayed inline in chat and Outputs tab). To embed a screenshot or video in a GitHub PR/Issue, call `upload_github_attachment` and paste the returned Markdown `![...](https://github.com/user-attachments/assets/...)` ONLY into the GitHub PR/Issue body or comment (do NOT re-embed `user-attachments` image URLs in your kovin chat reply, because the screenshot is already shown inline in chat and private GitHub attachment URLs may not load outside github.com).",
+      ...(callbacks.onRenderUi ? [buildKovinUiPromptSection()] : []),
     ].join("\n");
   });
 
@@ -511,6 +542,63 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
       return {
         output: [{ type: "text", text: `Saved artifact ${saved.path} (${saved.sizeBytes} bytes).` }],
         details: { path: saved.path, title: args.title, sizeBytes: saved.sizeBytes },
+      };
+    },
+  });
+
+  const renderUiTool = defineTool({
+    name: "render_ui",
+    description:
+      "Render a structured, interactive Generative UI card (`@json-render/core` Spec) natively in both the kovin Web UI (React) and Slack (Block Kit). Use for comparison tables, KPI summaries, bar/line/pie charts, or clickable decision/confirmation buttons.",
+    parameters: renderUiParams,
+    async execute(args) {
+      if (!callbacks.onRenderUi) {
+        return {
+          output: [{ type: "text", text: "render_ui is not enabled in this session." }],
+          isError: true,
+        };
+      }
+      const validated = normalizeAndValidateKovinUiSpec(args.spec);
+      if (!validated.ok) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: `${validated.error}\n\nPlease fix the spec and call render_ui again.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      const title = args.title.trim() || "UI カード";
+      const summary = args.summary?.trim() || undefined;
+      const awaitResponse =
+        args.awaitResponse === "true" ||
+        (args.awaitResponse !== "false" && validated.hasInteractiveButtons);
+      const { uiId } = callbacks.onRenderUi({
+        title,
+        summary,
+        awaitResponse,
+        hasInteractiveButtons: validated.hasInteractiveButtons,
+        spec: validated.spec,
+      });
+      const nextStep = awaitResponse
+        ? " End your turn now and wait for the user to click an option or reply."
+        : "";
+      return {
+        output: [
+          {
+            type: "text",
+            text: `Rendered UI card "${title}" (${uiId}) in Web UI and Slack.${nextStep}`,
+          },
+        ],
+        details: {
+          uiId,
+          title,
+          awaitResponse,
+          hasInteractiveButtons: validated.hasInteractiveButtons,
+          elementCount: Object.keys(validated.spec.elements).length,
+        },
       };
     },
   });
@@ -1140,6 +1228,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     listFilesTool,
     loadSkillTool,
     writeArtifactTool,
+    ...(callbacks.onRenderUi ? [renderUiTool] : []),
     exposePreviewTool,
     captureScreenshotTool,
     uploadGitHubAttachmentTool,

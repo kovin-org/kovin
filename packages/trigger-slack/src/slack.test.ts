@@ -2,12 +2,16 @@ import { KovinStore, type SessionRecord, type TriggerHandlers } from "@kovin/cor
 import { describe, expect, it } from "vitest";
 import {
   SlackSocketTriggerAdapter,
+  buildSlackUiButtonActionId,
   classifySlackContext,
+  compileUiSpecToSlackBlocks,
   downloadSlackPrivateFile,
   markdownToSlackMrkdwn,
   type SlackApiClient,
+  type SlackBlock,
   type SlackChannelMetadata,
   type SlackClassifierConfig,
+  type SlackInteractivePayload,
   type SlackSocketEventPayload,
   type SlackUserProfile,
 } from "./index.js";
@@ -568,5 +572,232 @@ describe("SlackSocketTriggerAdapter", () => {
     await expect(
       downloadSlackPrivateFile("https://evil.example.com/a.png", "xoxb-secret", mockFetch),
     ).rejects.toThrow(/Refusing to fetch non-Slack file URL/);
+  });
+
+  it("compiles json-render specs into Slack Block Kit cards and handles interactive button clicks + chat.update sync", async () => {
+    const spec = {
+      root: "card",
+      elements: {
+        card: {
+          type: "Card",
+          props: { title: "実装方針の確認", subtitle: "Web UI & Slack 共通カード" },
+          children: ["fields", "table", "chart", "actions"],
+        },
+        fields: {
+          type: "Fields",
+          props: { columns: 2 },
+          children: ["f1"],
+        },
+        f1: {
+          type: "Field",
+          props: { label: "テスト", value: "54 / 54", badge: "PASS", tone: "success" },
+          children: [],
+        },
+        table: {
+          type: "Table",
+          props: {
+            columns: ["案", "特徴"],
+            rows: [
+              ["案 A", "軽量"],
+              ["案 B", "公式 json-render"],
+            ],
+          },
+          children: [],
+        },
+        chart: {
+          type: "Chart",
+          props: {
+            title: "レイテンシ",
+            type: "bar",
+            unit: "ms",
+            data: [
+              { label: "案 A", value: 12 },
+              { label: "案 B", value: 18 },
+            ],
+          },
+          children: [],
+        },
+        actions: {
+          type: "Actions",
+          props: { prompt: "どちらで進めますか？" },
+          children: ["btn_a", "btn_b", "link_pr"],
+        },
+        btn_a: {
+          type: "Button",
+          props: {
+            id: "plan_a",
+            label: "案 A で進める",
+            value: "案 A で実装してください",
+            recommended: true,
+          },
+          children: [],
+        },
+        btn_b: {
+          type: "Button",
+          props: { id: "plan_b", label: "案 B で進める", value: "案 B で実装してください" },
+          children: [],
+        },
+        link_pr: {
+          type: "LinkButton",
+          props: { label: "詳細を開く", url: "https://github.com/kovin-org/kovin" },
+          children: [],
+        },
+      },
+    };
+
+    const compiled = compileUiSpecToSlackBlocks(spec, {
+      uiId: "ui_test123",
+      title: "実装方針の確認",
+      sessionUrl: "http://127.0.0.1:4310/sessions/ses_1",
+      webUiBaseUrl: "http://127.0.0.1:4310",
+    });
+    expect(compiled.usedNativeTable).toBe(true);
+    expect(compiled.blocks.some((b) => b.type === "header")).toBe(true);
+    expect(compiled.blocks.some((b) => b.type === "table")).toBe(true);
+    const actionsBlock = compiled.blocks.find((b) => b.type === "actions") as
+      | { elements?: Array<Record<string, unknown>> }
+      | undefined;
+    expect(actionsBlock?.elements).toHaveLength(3);
+    expect(actionsBlock?.elements?.[0]).toMatchObject({
+      type: "button",
+      action_id: buildSlackUiButtonActionId("ui_test123", "plan_a"),
+      style: "primary",
+    });
+
+    // End-to-end adapter flow: post ui event -> click Slack button -> respondToUiAction -> chat.update
+    const store = new KovinStore(":memory:");
+    const posted: Array<{ channel: string; threadTs?: string; text: string; blocks?: SlackBlock[] }> = [];
+    const updated: Array<{ channel: string; ts: string; text: string; blocks?: SlackBlock[] }> = [];
+    const responded: Array<{ sessionId: string; uiId: string; buttonId: string; label: string; value?: string }> = [];
+
+    const fakeApi: SlackApiClient = {
+      authTest: async () => ({ botUserId: "U_BOT" }),
+      getChannelInfo: async (id) => ({ id, name: "dev" }),
+      listChannelMemberIds: async () => ["U_ALICE", "U_BOT"],
+      getUserInfo: async (id) => ({ id, name: "alice", realName: "Alice", email: "alice@kovin.jp" }),
+      postMessage: async (p) => {
+        posted.push(p);
+        return { ts: `msg_${posted.length}` };
+      },
+      updateMessage: async (p) => {
+        updated.push(p);
+      },
+      addReaction: async () => {},
+      removeReaction: async () => {},
+    };
+
+    let emitInteractive: (payload: SlackInteractivePayload) => Promise<void> = async () => {};
+    const adapter = new SlackSocketTriggerAdapter({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      store,
+      classifierConfig,
+      webUiBaseUrl: "http://127.0.0.1:4310",
+      resolveActorForSlack: ({ slackUserId, slackUserName }) => ({
+        id: `slack:${slackUserId}`,
+        name: `${slackUserName} (Slack)`,
+        role: "employee",
+        classifications: ["partner", "employee"],
+      }),
+      apiClient: fakeApi,
+      socketRunner: {
+        start: async (_onEvent, onInteractive) => {
+          if (onInteractive) emitInteractive = onInteractive;
+        },
+        stop: async () => {},
+      },
+    });
+
+    const session = store.createSession({
+      title: "Slack UI Test",
+      baseBranch: "main",
+      visibility: "team",
+      classification: "employee",
+      ownerId: "slack:U_ALICE",
+      ownerName: "Alice (Slack)",
+      agentName: "kovin",
+      provider: "openai-codex",
+      modelId: "gpt-6.2-sol",
+      sandboxStatus: "running",
+      sandboxImage: "base",
+      status: "idle",
+    });
+    store.upsertTriggerBinding({
+      adapter: "slack",
+      externalKey: "C_DEV:1900.001",
+      sessionId: session.id,
+      metadata: { channelId: "C_DEV", threadTs: "1900.001" },
+    });
+
+    const uiEvent = store.appendEvent(session.id, "ui", {
+      uiId: "ui_test123",
+      title: "実装方針の確認",
+      awaitResponse: true,
+      hasInteractiveButtons: true,
+      spec,
+    });
+
+    await adapter.start({
+      createSession: async () => session,
+      sendMessage: async () => {},
+      respondToUiAction: async (sid, _actor, input) => {
+        responded.push({ sessionId: sid, ...input });
+        await adapter.onSessionEvent(sid, {
+          id: "evt_action_1",
+          sessionId: sid,
+          seq: 2,
+          kind: "ui_action",
+          payload: {
+            uiId: input.uiId,
+            buttonId: input.buttonId,
+            label: input.label,
+            actorName: "Alice (Slack)",
+            source: "slack",
+          },
+          createdAt: new Date().toISOString(),
+        });
+        return { alreadyAnswered: false };
+      },
+    });
+
+    // 1. Deliver `ui` event -> posts Block Kit card
+    await adapter.onSessionEvent(session.id, uiEvent);
+    expect(posted).toHaveLength(1);
+    expect(posted[0].blocks?.some((b) => b.type === "actions")).toBe(true);
+
+    // 2. Simulate user clicking `plan_a` in Slack Socket Mode interactive payload
+    await emitInteractive({
+      type: "block_actions",
+      user: { id: "U_ALICE", name: "alice" },
+      channel: { id: "C_DEV" },
+      message: { ts: "msg_1", thread_ts: "1900.001" },
+      actions: [
+        {
+          type: "button",
+          action_id: buildSlackUiButtonActionId("ui_test123", "plan_a"),
+          value: JSON.stringify({ uiId: "ui_test123", buttonId: "plan_a", label: "案 A で進める" }),
+        },
+      ],
+    });
+
+    expect(responded).toHaveLength(1);
+    expect(responded[0]).toMatchObject({
+      sessionId: session.id,
+      uiId: "ui_test123",
+      buttonId: "plan_a",
+      label: "案 A で進める",
+      value: "案 A で実装してください",
+    });
+
+    // 3. chat.update replaced the interactive buttons with resolved confirmation while keeping LinkButton
+    expect(updated).toHaveLength(1);
+    const updatedJson = JSON.stringify(updated[0].blocks ?? []);
+    expect(updatedJson).toContain("選択済み");
+    expect(updatedJson).toContain("案 A で進める");
+    expect(updatedJson).toContain("https://github.com/kovin-org/kovin");
+    expect(updatedJson).not.toContain("kovin_ui_btn:");
+
+    await adapter.stop();
+    store.close();
   });
 });

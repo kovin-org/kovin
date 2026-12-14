@@ -79,6 +79,14 @@ const sendMessageBodySchema = z
     { message: "Either non-empty content or at least one image is required." },
   );
 
+const uiActionBodySchema = z.object({
+  uiId: z.string().min(1).max(64),
+  buttonId: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  value: z.string().max(1000).optional(),
+  wait: z.boolean().optional(),
+});
+
 const createScheduleBodySchema = z.object({
   name: z.string().min(1).max(160),
   cronExpr: z.string().min(1).max(120),
@@ -666,6 +674,24 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
       mode: parsed.mode,
     });
     return c.json(result, 202);
+  });
+
+  app.post("/api/sessions/:id/ui-action", async (c) => {
+    const actor = c.get("actor");
+    const parsed = uiActionBodySchema.parse(await c.req.json());
+    const result = await controlPlane.respondToUiAction(
+      actor,
+      c.req.param("id"),
+      {
+        uiId: parsed.uiId,
+        buttonId: parsed.buttonId,
+        label: parsed.label,
+        value: parsed.value,
+        source: "web",
+      },
+      { wait: parsed.wait },
+    );
+    return c.json(result, result.alreadyAnswered ? 200 : 202);
   });
 
   app.post("/api/sessions/:id/queue/:queueId/steer", async (c) => {

@@ -1,6 +1,7 @@
 import type {
   Actor,
   KovinStore,
+  KovinUiEventPayload,
   SessionEventRecord,
   TriggerAdapter,
   TriggerHandlers,
@@ -14,6 +15,12 @@ import {
   type SlackClassifierConfig,
   type SlackUserProfile,
 } from "./classifier.js";
+import {
+  compileUiSpecToSlackBlocks,
+  findButtonPropsInUiSpec,
+  parseSlackUiButtonActionId,
+  type SlackBlock,
+} from "./ui-blocks.js";
 
 export interface SlackChannelSummary {
   id: string;
@@ -28,7 +35,18 @@ export interface SlackApiClient {
   getChannelInfo(channelId: string): Promise<SlackChannelMetadata>;
   listChannelMemberIds(channelId: string): Promise<string[]>;
   getUserInfo(userId: string): Promise<SlackUserProfile>;
-  postMessage(params: { channel: string; threadTs?: string; text: string }): Promise<{ ts?: string }>;
+  postMessage(params: {
+    channel: string;
+    threadTs?: string;
+    text: string;
+    blocks?: SlackBlock[];
+  }): Promise<{ ts?: string }>;
+  updateMessage?(params: {
+    channel: string;
+    ts: string;
+    text: string;
+    blocks?: SlackBlock[];
+  }): Promise<void>;
   uploadFile?(params: {
     channel: string;
     threadTs?: string;
@@ -40,6 +58,21 @@ export interface SlackApiClient {
   downloadPrivateFile?(url: string): Promise<{ data: Buffer; contentType?: string }>;
   addReaction(params: { channel: string; timestamp: string; name: string }): Promise<void>;
   removeReaction(params: { channel: string; timestamp: string; name: string }): Promise<void>;
+}
+
+export interface SlackInteractiveAction {
+  action_id?: string;
+  value?: string;
+  type?: string;
+}
+
+export interface SlackInteractivePayload {
+  type: string;
+  user?: { id?: string; username?: string; name?: string };
+  channel?: { id?: string };
+  container?: { channel_id?: string; message_ts?: string; thread_ts?: string };
+  message?: { ts?: string; thread_ts?: string };
+  actions?: SlackInteractiveAction[];
 }
 
 export interface SlackFileAttachment {
@@ -65,7 +98,10 @@ export interface SlackSocketEventPayload {
 }
 
 export interface SlackSocketRunner {
-  start(onEvent: (event: SlackSocketEventPayload) => Promise<void>): Promise<void>;
+  start(
+    onEvent: (event: SlackSocketEventPayload) => Promise<void>,
+    onInteractive?: (payload: SlackInteractivePayload) => Promise<void>,
+  ): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -294,15 +330,24 @@ function createRealSlackApiClient(botToken: string): SlackApiClient {
         isStranger: Boolean(u?.is_stranger),
       };
     },
-    async postMessage({ channel, threadTs, text }) {
+    async postMessage({ channel, threadTs, text, blocks }) {
       const res = await web.chat.postMessage({
         channel,
         thread_ts: threadTs,
         text,
+        ...(blocks && blocks.length > 0 ? { blocks: blocks as never } : {}),
         unfurl_links: false,
         unfurl_media: false,
       });
       return { ts: res.ts };
+    },
+    async updateMessage({ channel, ts, text, blocks }) {
+      await web.chat.update({
+        channel,
+        ts,
+        text,
+        ...(blocks && blocks.length > 0 ? { blocks: blocks as never } : {}),
+      });
     },
     async uploadFile({ channel, threadTs, filename, title, content, initialComment }) {
       if (threadTs) {
@@ -339,17 +384,28 @@ function createRealSlackApiClient(botToken: string): SlackApiClient {
 function createRealSocketRunner(appToken: string): SlackSocketRunner {
   const client = new SocketModeClient({ appToken });
   return {
-    async start(onEvent) {
+    async start(onEvent, onInteractive) {
       client.on("slack_event", async ({ type, body, ack }) => {
         await ack();
-        if (type !== "events_api") return;
-        const event = (body as { event?: SlackSocketEventPayload } | undefined)?.event;
-        if (event) {
+        if (type === "events_api") {
+          const event = (body as { event?: SlackSocketEventPayload } | undefined)?.event;
+          if (event) {
+            console.log(
+              `[kovin:slack] received ${event.type} channel=${event.channel ?? "-"} user=${event.user ?? "-"}`,
+            );
+            void onEvent(event).catch((err) => {
+              console.error("[kovin:slack] Error handling event:", err);
+            });
+          }
+          return;
+        }
+        if (type === "interactive" && onInteractive && body && typeof body === "object") {
+          const payload = body as SlackInteractivePayload;
           console.log(
-            `[kovin:slack] received ${event.type} channel=${event.channel ?? "-"} user=${event.user ?? "-"}`,
+            `[kovin:slack] received interactive ${payload.type ?? "-"} user=${payload.user?.id ?? "-"}`,
           );
-          void onEvent(event).catch((err) => {
-            console.error("[kovin:slack] Error handling event:", err);
+          void onInteractive(payload).catch((err) => {
+            console.error("[kovin:slack] Error handling interactive payload:", err);
           });
         }
       });
@@ -461,6 +517,16 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
   private readonly lastTriggerMessageTs = new Map<string, { channel: string; ts: string }>();
   private readonly pendingRoutineEvents = new Map<string, SessionEventRecord[]>();
   private readonly sessionEventChains = new Map<string, Promise<void>>();
+  private readonly postedUiMessages = new Map<
+    string,
+    {
+      channel: string;
+      ts: string;
+      sessionId: string;
+      payload: KovinUiEventPayload;
+      usedNativeTable: boolean;
+    }
+  >();
   private channelListCache?: { channels: SlackChannelSummary[]; fetchedAt: number };
 
   private handlers?: TriggerHandlers;
@@ -478,9 +544,14 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     this.handlers = handlers;
     const auth = await this.api.authTest();
     this.botUserId = auth.botUserId;
-    await this.socket.start(async (event) => {
-      await this.handleSlackEvent(event);
-    });
+    await this.socket.start(
+      async (event) => {
+        await this.handleSlackEvent(event);
+      },
+      async (payload) => {
+        await this.handleInteractivePayload(payload);
+      },
+    );
     this.running = true;
   }
 
@@ -994,6 +1065,134 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     }
   }
 
+  async handleInteractivePayload(payload: SlackInteractivePayload): Promise<{ handled: boolean }> {
+    if (!this.handlers) return { handled: false };
+    if (payload.type !== "block_actions" || !Array.isArray(payload.actions)) {
+      return { handled: false };
+    }
+    const slackUserId = payload.user?.id?.trim();
+    const channelId = payload.channel?.id ?? payload.container?.channel_id;
+    const messageTs = payload.message?.ts ?? payload.container?.message_ts;
+    const threadTs = payload.message?.thread_ts ?? payload.container?.thread_ts ?? messageTs;
+    if (!slackUserId || !channelId) return { handled: false };
+
+    let handledAny = false;
+    for (const action of payload.actions) {
+      const actionId = typeof action.action_id === "string" ? action.action_id : "";
+      const parsedId = parseSlackUiButtonActionId(actionId);
+      if (!parsedId) continue;
+
+      let parsedVal: { uiId?: string; buttonId?: string; label?: string; value?: string } = {};
+      if (typeof action.value === "string" && action.value.trim()) {
+        try {
+          parsedVal = JSON.parse(action.value) as typeof parsedVal;
+        } catch {
+          parsedVal = {};
+        }
+      }
+
+      const uiId = parsedVal.uiId || parsedId.uiId;
+      const buttonId = parsedVal.buttonId || parsedId.buttonId;
+      const posted = this.postedUiMessages.get(uiId);
+
+      // Resolve session via cached UI message map or Slack thread binding (survives restarts)
+      const binding = threadTs
+        ? this.options.store.getTriggerBindingByKey("slack", `${channelId}:${threadTs}`)
+        : undefined;
+      const sessionId = posted?.sessionId ?? binding?.sessionId;
+      if (!sessionId) continue;
+      const session = this.options.store.getSession(sessionId);
+      if (!session) continue;
+
+      let senderName = payload.user?.name || payload.user?.username || slackUserId;
+      try {
+        const profile = await this.getCachedUser(slackUserId);
+        senderName = profile.realName || profile.name || senderName;
+      } catch {
+        // best-effort display name
+      }
+
+      // Enforce SSO account linking when required
+      const linkedActor = this.options.resolveLinkedActor?.(slackUserId);
+      if (this.options.requireAccountLink && !linkedActor) {
+        this.options.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: `slack:${slackUserId}`,
+          action: "slack.ui_action.auth_required",
+          target: `${channelId}:${uiId}:${buttonId}`,
+          allowed: false,
+          reason: `Unlinked Slack user "${senderName}" (${slackUserId}) clicked UI button without SSO link.`,
+        });
+        await this.api.postMessage({
+          channel: channelId,
+          threadTs,
+          text: `🔐 <@${slackUserId}> ボタン操作には事前の SSO アカウント連携が必要です。このスレッドへメンションまたは返信して連携を完了してください。`,
+        });
+        handledAny = true;
+        continue;
+      }
+
+      const actor =
+        linkedActor ??
+        this.options.resolveActorForSlack({
+          slackUserId,
+          slackUserName: senderName,
+          classification: session.classification,
+          isDm: session.visibility === "personal",
+        });
+
+      // Recover full label/value from persisted session UI event so long values are never lost
+      const uiEvent = this.options.store
+        .listEvents(session.id)
+        .find((e) => e.kind === "ui" && e.payload.uiId === uiId);
+      const specButton = uiEvent?.payload.spec
+        ? findButtonPropsInUiSpec(uiEvent.payload.spec as KovinUiEventPayload["spec"], buttonId)
+        : null;
+      const label = specButton?.label ?? parsedVal.label ?? buttonId;
+      const value = specButton?.value ?? parsedVal.value;
+
+      // Remember message ts so chat.update works even if this process restarted after posting
+      if (!posted && messageTs && uiEvent) {
+        this.postedUiMessages.set(uiId, {
+          channel: channelId,
+          ts: messageTs,
+          sessionId: session.id,
+          payload: uiEvent.payload as unknown as KovinUiEventPayload,
+          usedNativeTable: false,
+        });
+      }
+
+      try {
+        if (this.handlers.respondToUiAction) {
+          await this.handlers.respondToUiAction(session.id, actor, {
+            uiId,
+            buttonId,
+            label,
+            value,
+            source: "slack",
+          });
+        } else {
+          await this.handlers.sendMessage(
+            session.id,
+            actor,
+            value?.trim() || `「${label}」を選択しました`,
+          );
+        }
+        handledAny = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.api.postMessage({
+          channel: channelId,
+          threadTs,
+          text: `⚠️ 操作を反映できませんでした: ${msg}`,
+        });
+        handledAny = true;
+      }
+    }
+
+    return { handled: handledAny };
+  }
+
   async onSessionEvent(sessionId: string, event: SessionEventRecord): Promise<void> {
     const prev = this.sessionEventChains.get(sessionId) ?? Promise.resolve();
     const next = prev
@@ -1067,6 +1266,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         event.kind === "pr" ||
         event.kind === "preview" ||
         event.kind === "artifact" ||
+        event.kind === "ui" ||
         event.kind === "policy_audit"
       ) {
         const list = this.pendingRoutineEvents.get(sessionId) ?? [];
@@ -1116,6 +1316,114 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     threadTs: string,
     event: SessionEventRecord,
   ): Promise<void> {
+    if (event.kind === "ui") {
+      const uiPayload = event.payload as unknown as Partial<KovinUiEventPayload>;
+      if (!uiPayload?.uiId || !uiPayload.spec) return;
+      const fullPayload: KovinUiEventPayload = {
+        uiId: uiPayload.uiId,
+        title: uiPayload.title ?? "UI カード",
+        summary: uiPayload.summary,
+        awaitResponse: Boolean(uiPayload.awaitResponse),
+        hasInteractiveButtons: Boolean(uiPayload.hasInteractiveButtons),
+        spec: uiPayload.spec,
+      };
+      const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(sessionId)}`;
+      const compiled = compileUiSpecToSlackBlocks(fullPayload.spec, {
+        uiId: fullPayload.uiId,
+        title: fullPayload.title,
+        summary: fullPayload.summary,
+        sessionUrl,
+        webUiBaseUrl: this.options.webUiBaseUrl,
+        useNativeTableBlock: true,
+        formatMrkdwn: markdownToSlackMrkdwn,
+      });
+
+      let postedTs: string | undefined;
+      let usedNativeTable = compiled.usedNativeTable;
+      try {
+        const res = await this.api.postMessage({
+          channel,
+          threadTs,
+          text: compiled.text,
+          blocks: compiled.blocks,
+        });
+        postedTs = res.ts;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (compiled.usedNativeTable && msg.includes("invalid_blocks")) {
+          // Graceful fallback if the Slack workspace does not accept native `table` blocks
+          const fallback = compileUiSpecToSlackBlocks(fullPayload.spec, {
+            uiId: fullPayload.uiId,
+            title: fullPayload.title,
+            summary: fullPayload.summary,
+            sessionUrl,
+            webUiBaseUrl: this.options.webUiBaseUrl,
+            useNativeTableBlock: false,
+            formatMrkdwn: markdownToSlackMrkdwn,
+          });
+          usedNativeTable = false;
+          const res = await this.api.postMessage({
+            channel,
+            threadTs,
+            text: fallback.text,
+            blocks: fallback.blocks,
+          });
+          postedTs = res.ts;
+        } else {
+          throw err;
+        }
+      }
+
+      if (postedTs) {
+        this.postedUiMessages.set(fullPayload.uiId, {
+          channel,
+          ts: postedTs,
+          sessionId,
+          payload: fullPayload,
+          usedNativeTable,
+        });
+      }
+      return;
+    }
+
+    if (event.kind === "ui_action") {
+      const uiId = typeof event.payload.uiId === "string" ? event.payload.uiId : "";
+      const label = typeof event.payload.label === "string" ? event.payload.label : "";
+      const actorName = typeof event.payload.actorName === "string" ? event.payload.actorName : undefined;
+      const source =
+        event.payload.source === "web" || event.payload.source === "slack"
+          ? event.payload.source
+          : undefined;
+      if (!uiId || !this.api.updateMessage) return;
+      const posted = this.postedUiMessages.get(uiId);
+      if (!posted) return;
+
+      const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(sessionId)}`;
+      const updated = compileUiSpecToSlackBlocks(posted.payload.spec, {
+        uiId: posted.payload.uiId,
+        title: posted.payload.title,
+        summary: posted.payload.summary,
+        sessionUrl,
+        webUiBaseUrl: this.options.webUiBaseUrl,
+        useNativeTableBlock: posted.usedNativeTable,
+        formatMrkdwn: markdownToSlackMrkdwn,
+        resolvedAction: {
+          label: label || "選択済み",
+          actorName,
+          source,
+        },
+      });
+      await this.api
+        .updateMessage({
+          channel: posted.channel,
+          ts: posted.ts,
+          text: updated.text,
+          blocks: updated.blocks,
+        })
+        .catch(() => {});
+      return;
+    }
+
     if (event.kind === "pr") {
       const pr = event.payload.pullRequest as
         | { prNumber?: number; title?: string; url?: string; repo?: string }

@@ -1,5 +1,18 @@
+import { isValidElement, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { MermaidBlock } from "./MermaidBlock.tsx";
+
+function extractMermaidFromPre(children: ReactNode): string | null {
+  if (!isValidElement(children)) return null;
+  const props = children.props as { className?: string; children?: ReactNode };
+  if (typeof props.className === "string" && /\blanguage-mermaid\b/i.test(props.className)) {
+    const raw = Array.isArray(props.children) ? props.children.join("") : String(props.children ?? "");
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  return null;
+}
 
 function isSafeHref(href?: string): boolean {
   if (!href) return false;
@@ -65,11 +78,17 @@ export function MarkdownView({
               {children}
             </blockquote>
           ),
-          pre: ({ children }) => (
-            <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200 [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-slate-200">
-              {children}
-            </pre>
-          ),
+          pre: ({ children }) => {
+            const mermaidCode = extractMermaidFromPre(children);
+            if (mermaidCode) {
+              return <MermaidBlock code={mermaidCode} />;
+            }
+            return (
+              <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200 [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-slate-200">
+                {children}
+              </pre>
+            );
+          },
           code: ({ children }) => (
             <code className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[11px] text-indigo-200">
               {children}

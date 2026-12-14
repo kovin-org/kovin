@@ -225,6 +225,9 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
       ? `${record.path} (${clip(record.title, 60)})`
       : clip(record.path);
   }
+  if (name === "render_ui" && typeof record.title === "string") {
+    return clip(record.title, 80);
+  }
   if (name === "expose_preview" && record.port !== undefined) {
     return typeof record.label === "string" && record.label.trim()
       ? `port ${record.port} · ${clip(record.label, 60)}`
@@ -397,6 +400,18 @@ export class KovinHarnessRuntime {
           contentPreview: info.contentPreview,
         });
         this.emitAndPersist(sessionId, "artifact", { artifact });
+      },
+      onRenderUi: (info) => {
+        const uiId = `ui_${crypto.randomBytes(6).toString("hex")}`;
+        this.emitAndPersist(sessionId, "ui", {
+          uiId,
+          title: info.title,
+          ...(info.summary ? { summary: info.summary } : {}),
+          awaitResponse: info.awaitResponse,
+          hasInteractiveButtons: info.hasInteractiveButtons,
+          spec: info.spec,
+        });
+        return { uiId };
       },
       onExposePreview: async (port, label) => {
         const result = await this.options.exposePreview(sessionId, port, label);

@@ -10,11 +10,16 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@json-render/core": "^0.24.0",
+    "@json-render/react": "^0.24.0",
+    "@kovin/core": "workspace:*",
     "lucide-react": "^0.511.0",
+    "mermaid": "^12.4.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
+    "remark-gfm": "^4.0.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",

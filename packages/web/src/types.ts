@@ -185,6 +185,8 @@ export interface SessionEventRecord {
     | "subagent_start"
     | "subagent_end"
     | "artifact"
+    | "ui"
+    | "ui_action"
     | "pr"
     | "preview"
     | "status"

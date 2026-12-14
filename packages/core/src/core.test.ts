@@ -8,10 +8,14 @@ import {
   EnvPatCredentialProvider,
   KovinStore,
   PolicyEngine,
+  buildFullUiCatalogPrompt,
+  buildKovinUiPromptSection,
   hashProxyToken,
+  kovinUiCatalog,
   loadConfig,
   matchDomainPattern,
   matchRepoPattern,
+  normalizeAndValidateKovinUiSpec,
   redactProxyTokens,
 } from "./index.js";
 import type { Actor } from "./types.js";
@@ -727,5 +731,140 @@ describe("loadConfig .env auto-loading", () => {
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("@json-render/core UI catalog & validation", () => {
+  it("validates complex Card specs (Fields, Table, Chart, Actions/Buttons), auto-fills leaf children, and blocks unsafe specs", () => {
+    const validSpec = {
+      root: "card",
+      elements: {
+        card: {
+          type: "Card",
+          props: { title: "認証方式の比較", subtitle: "OAuth vs API Key", tone: "info" },
+          children: ["fields", "table", "chart", "actions"],
+        },
+        fields: {
+          type: "Fields",
+          props: { columns: 2 },
+          children: ["f1", "f2"],
+        },
+        f1: {
+          type: "Field",
+          props: { label: "推奨", value: "案 A (PKCE)", badge: "安全", tone: "success" },
+          // intentionally omit children to verify lossless normalization
+        },
+        f2: {
+          type: "Field",
+          props: { label: "想定工数", value: "2 時間" },
+        },
+        table: {
+          type: "Table",
+          props: {
+            columns: ["方式", "工数", "安全性"],
+            rows: [
+              ["PKCE", "中", "高"],
+              ["API Key", "小", "中"],
+            ],
+          },
+        },
+        chart: {
+          type: "Chart",
+          props: {
+            title: "パッケージ別ビルド時間",
+            type: "bar",
+            unit: "ms",
+            data: [
+              { label: "core", value: 420 },
+              { label: "web", value: 1850 },
+            ],
+          },
+        },
+        actions: {
+          type: "Actions",
+          props: { prompt: "進める方針を選んでください" },
+          children: ["btn_a", "link_doc"],
+        },
+        btn_a: {
+          type: "Button",
+          props: {
+            id: "opt_a",
+            label: "案 A で進める",
+            value: "案 A (PKCE) で実装を進めてください。",
+            recommended: true,
+            style: "primary",
+          },
+        },
+        link_doc: {
+          type: "LinkButton",
+          props: { label: "仕様を見る", url: "https://github.com/kovin-org/kovin" },
+        },
+      },
+    };
+
+    const okRes = normalizeAndValidateKovinUiSpec(validSpec);
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.hasInteractiveButtons).toBe(true);
+      expect(okRes.spec.elements.f1.children).toEqual([]);
+    }
+
+    // Reject javascript: XSS URL in LinkButton
+    const xssRes = normalizeAndValidateKovinUiSpec({
+      root: "card",
+      elements: {
+        card: { type: "Card", props: { title: "Bad" }, children: ["link"] },
+        link: { type: "LinkButton", props: { label: "Click", url: "javascript:alert(1)" } },
+      },
+    });
+    expect(xssRes.ok).toBe(false);
+    if (!xssRes.ok) {
+      expect(xssRes.error).toContain("unsafe URL");
+    }
+
+    // Reject duplicate Button id
+    const dupBtnRes = normalizeAndValidateKovinUiSpec({
+      root: "card",
+      elements: {
+        card: { type: "Card", props: {}, children: ["a"] },
+        a: { type: "Actions", props: {}, children: ["b1", "b2"] },
+        b1: { type: "Button", props: { id: "same", label: "A" } },
+        b2: { type: "Button", props: { id: "same", label: "B" } },
+      },
+    });
+    expect(dupBtnRes.ok).toBe(false);
+    if (!dupBtnRes.ok) {
+      expect(dupBtnRes.error).toContain("Duplicate Button id");
+    }
+
+    // Reject dangling child reference
+    const missingChildRes = normalizeAndValidateKovinUiSpec({
+      root: "card",
+      elements: {
+        card: { type: "Card", props: {}, children: ["missing_node"] },
+      },
+    });
+    expect(missingChildRes.ok).toBe(false);
+
+    // Reject mismatched Table cell count
+    const badTableRes = normalizeAndValidateKovinUiSpec({
+      root: "card",
+      elements: {
+        card: { type: "Card", props: {}, children: ["tbl"] },
+        tbl: {
+          type: "Table",
+          props: { columns: ["A", "B"], rows: [["only-one"]] },
+        },
+      },
+    });
+    expect(badTableRes.ok).toBe(false);
+    if (!badTableRes.ok) {
+      expect(badTableRes.error).toContain("expected 2");
+    }
+
+    expect(kovinUiCatalog.componentNames).toContain("Card");
+    expect(kovinUiCatalog.componentNames).toContain("Chart");
+    expect(buildFullUiCatalogPrompt()).toContain("Card");
+    expect(buildKovinUiPromptSection()).toContain("render_ui");
   });
 });

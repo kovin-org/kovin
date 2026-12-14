@@ -8,6 +8,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./ui-catalog": {
+      "types": "./dist/ui-catalog.d.ts",
+      "default": "./dist/ui-catalog.js"
     }
   },
   "scripts": {
@@ -15,7 +19,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@json-render/core": "^0.24.0",
     "yaml": "^2.7.0",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   }
 }

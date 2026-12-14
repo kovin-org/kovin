@@ -78,6 +78,8 @@ export type SessionEventKind =
   | "subagent_start"
   | "subagent_end"
   | "artifact"
+  | "ui"
+  | "ui_action"
   | "pr"
   | "preview"
   | "status"
@@ -601,6 +603,17 @@ export interface TriggerHandlers {
     content: string,
     images?: UserImageAttachmentInput[],
   ): Promise<void>;
+  respondToUiAction?(
+    sessionId: string,
+    actor: Actor,
+    input: {
+      uiId: string;
+      buttonId: string;
+      label: string;
+      value?: string;
+      source?: "web" | "slack";
+    },
+  ): Promise<{ alreadyAnswered: boolean }>;
 }
 
 /**

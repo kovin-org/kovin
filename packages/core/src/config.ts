@@ -57,7 +57,7 @@ export const kovinConfigSchema = z.object({
       port: z.number().int().positive().default(4310),
       dataDir: z.string().default(".kovin-data"),
     })
-    .default({}),
+    .prefault({}),
   proxy: z
     .object({
       host: z.string().default("0.0.0.0"),
@@ -74,12 +74,12 @@ export const kovinConfigSchema = z.object({
           "crates.io",
         ]),
     })
-    .default({}),
+    .prefault({}),
   preview: z
     .object({
       port: z.number().int().positive().default(4312),
     })
-    .default({}),
+    .prefault({}),
   sandbox: z
     .object({
       provider: z.enum(["docker", "mock"]).default("docker"),
@@ -91,7 +91,7 @@ export const kovinConfigSchema = z.object({
       memoryLimitMb: z.number().int().positive().default(4096),
       cpuCount: z.number().positive().default(2),
     })
-    .default({}),
+    .prefault({}),
   llm: z
     .object({
       defaultProvider: z.string().default("openai-codex"),
@@ -102,7 +102,7 @@ export const kovinConfigSchema = z.object({
       subagentProvider: z.string().default("openai-codex"),
       subagentModel: z.string().default("gpt-6-luna"),
     })
-    .default({}),
+    .prefault({}),
   github: z
     .object({
       /** Optional global repository allowlist (e.g. ["kovin-org/*"]). Empty allows all repos accessible by the PAT. */
@@ -117,7 +117,7 @@ export const kovinConfigSchema = z.object({
           public: "KOVIN_GITHUB_PAT_PUBLIC",
         }),
     })
-    .default({}),
+    .prefault({}),
   policy: z
     .object({
       // "all": allow push/PR across all repos permitted by github.allowedRepos (or PAT scope when empty)
@@ -134,7 +134,7 @@ export const kovinConfigSchema = z.object({
         },
       }),
     })
-    .default({}),
+    .prefault({}),
   auth: z
     .object({
       provider: z.enum(["dev-persona", "oidc"]).default("dev-persona"),
@@ -183,9 +183,9 @@ export const kovinConfigSchema = z.object({
           sessionTtlHours: z.number().positive().default(24),
           providerLabel: z.string().default("SSO (OIDC)"),
         })
-        .default({}),
+        .prefault({}),
     })
-    .default({}),
+    .prefault({}),
   slack: z
     .object({
       /** "auto" enables Slack whenever bot & app tokens are present in env */
@@ -208,7 +208,7 @@ export const kovinConfigSchema = z.object({
        */
       requireAccountLink: z.enum(["auto", "always", "never"]).default("auto"),
     })
-    .default({}),
+    .prefault({}),
   web: z
     .object({
       enabled: z.boolean().default(true),
@@ -248,7 +248,7 @@ export const kovinConfigSchema = z.object({
       searxngUrlEnvVar: z.string().default("SEARXNG_URL"),
       maxFetchChars: z.number().int().positive().default(24_000),
     })
-    .default({}),
+    .prefault({}),
   mcpServers: z.record(z.string(), mcpServerConfigSchema).default({}),
 });
 

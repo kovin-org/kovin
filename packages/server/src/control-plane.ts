@@ -638,6 +638,10 @@ export class KovinControlPlane {
         createSession: (req) => this.createSessionFromTrigger(req),
         sendMessage: (sid, actor, content, images) =>
           this.sendMessage(actor, sid, content, { images }).then(() => {}),
+        respondToUiAction: (sid, actor, input) =>
+          this.respondToUiAction(actor, sid, input).then((res) => ({
+            alreadyAnswered: res.alreadyAnswered,
+          })),
       });
       if (adapter.name === "slack") {
         this.slackConnected = true;
@@ -1995,6 +1999,64 @@ export class KovinControlPlane {
       images: savedImages,
       mode: options?.mode,
     });
+  }
+
+  async respondToUiAction(
+    actor: Actor,
+    sessionId: string,
+    input: {
+      uiId: string;
+      buttonId: string;
+      label: string;
+      value?: string;
+      source?: "web" | "slack";
+    },
+    options?: { wait?: boolean },
+  ): Promise<{
+    alreadyAnswered: boolean;
+    actionEvent: SessionEventRecord;
+  }> {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
+    }
+    const events = this.store.listEvents(sessionId);
+    const uiEvent = events.find(
+      (e) => e.kind === "ui" && typeof e.payload.uiId === "string" && e.payload.uiId === input.uiId,
+    );
+    if (!uiEvent) {
+      throw new NotFoundError(`UI card not found in session: ${input.uiId}`);
+    }
+    const existingAction = events.find(
+      (e) =>
+        e.kind === "ui_action" &&
+        typeof e.payload.uiId === "string" &&
+        e.payload.uiId === input.uiId,
+    );
+    if (existingAction) {
+      return { alreadyAnswered: true, actionEvent: existingAction };
+    }
+
+    const cleanLabel = input.label.trim() || input.buttonId;
+    const cleanValue = input.value?.trim();
+    const actionEvent = this.store.appendEvent(sessionId, "ui_action", {
+      uiId: input.uiId,
+      buttonId: input.buttonId,
+      label: cleanLabel,
+      ...(cleanValue ? { value: cleanValue } : {}),
+      actorId: actor.id,
+      actorName: actor.name,
+      source: input.source ?? "web",
+    });
+    this.broadcast(sessionId, actionEvent);
+
+    const replyText =
+      cleanValue && cleanValue !== cleanLabel ? cleanValue : `「${cleanLabel}」を選択しました`;
+    await this.sendMessage(actor, sessionId, replyText, {
+      wait: options?.wait,
+      mode: "steer",
+    });
+    return { alreadyAnswered: false, actionEvent };
   }
 
   cancelQueuedMessage(actor: Actor, sessionId: string, queueId: string) {

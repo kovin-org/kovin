@@ -3545,4 +3545,206 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(scTmp, { recursive: true, force: true });
     }
   });
+
+  it("renders validated @json-render/core UI cards via render_ui, self-repairs invalid specs, and handles interactive UI button actions with RBAC and idempotency", async () => {
+    const uiTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-genui-test-"));
+    const faux = fauxProvider({
+      provider: "faux-genui",
+      models: [{ id: "faux-genui-main", name: "Faux GenUI Main" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const cfg = getDefaultConfig();
+    cfg.server.dataDir = uiTmp;
+    cfg.proxy.port = 0;
+    cfg.preview.port = 0;
+    cfg.sandbox.provider = "mock";
+    cfg.llm.defaultProvider = "faux-genui";
+    cfg.llm.defaultModel = "faux-genui-main";
+    cfg.llm.subagentProvider = "faux-genui";
+    cfg.llm.subagentModel = "faux-genui-main";
+
+    const cp = new KovinControlPlane({
+      config: cfg,
+      models,
+      sandboxProvider: new LocalMockSandboxProvider({ rootDir: path.join(uiTmp, "sbx") }),
+      useInMemoryDurableStorage: true,
+      startProxies: false,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      faux.setResponses([
+        // 1. Model first tries an invalid spec (unsafe javascript: URL) -> tool rejects cleanly for repair
+        fauxAssistantMessage(
+          [
+            fauxToolCall("render_ui", {
+              title: "Broken Card",
+              spec: {
+                root: "card",
+                elements: {
+                  card: { type: "Card", props: { title: "Bad" }, children: ["link"] },
+                  link: {
+                    type: "LinkButton",
+                    props: { label: "Bad Link", url: "javascript:alert(1)" },
+                    children: [],
+                  },
+                },
+              },
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        // 2. Model repairs and renders a valid interactive Card with Table + Chart + Actions
+        fauxAssistantMessage(
+          [
+            fauxToolCall("render_ui", {
+              title: "設計案の選択",
+              summary: "案 A と案 B の比較",
+              awaitResponse: "true",
+              spec: {
+                root: "card",
+                elements: {
+                  card: {
+                    type: "Card",
+                    props: { title: "設計案の選択", subtitle: "クリックして方針を決定" },
+                    children: ["tbl", "act"],
+                  },
+                  tbl: {
+                    type: "Table",
+                    props: {
+                      columns: ["案", "工数"],
+                      rows: [
+                        ["案 A", "小"],
+                        ["案 B", "中"],
+                      ],
+                    },
+                    children: [],
+                  },
+                  act: {
+                    type: "Actions",
+                    props: { prompt: "どちらで進めますか？" },
+                    children: ["btn_a", "btn_b"],
+                  },
+                  btn_a: {
+                    type: "Button",
+                    props: {
+                      id: "opt_a",
+                      label: "案 A を採用",
+                      value: "案 A で実装を進めてください。",
+                      recommended: true,
+                    },
+                    children: [],
+                  },
+                  btn_b: {
+                    type: "Button",
+                    props: { id: "opt_b", label: "案 B を採用" },
+                    children: [],
+                  },
+                },
+              },
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("上のカードから方針を選択してください。"),
+        // 3. Follow-up turn triggered when user clicks `opt_a`
+        fauxAssistantMessage("承知しました！案 A で実装を進めます。"),
+      ]);
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          title: "GenUI Session",
+          visibility: "team",
+          classification: "employee",
+          initialPrompt: "比較カードを出して",
+          waitInitialPrompt: true,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const detailRes = await app.request(`/api/sessions/${session.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const detail = (await detailRes.json()) as {
+        events: Array<{ kind: string; payload: Record<string, unknown> }>;
+      };
+
+      // Invalid first attempt surfaced tool_end error; repaired second attempt emitted `ui` event
+      const errorRenderEnd = detail.events.find(
+        (e) => e.kind === "tool_end" && e.payload.name === "render_ui" && e.payload.isError === true,
+      );
+      expect(errorRenderEnd).toBeDefined();
+
+      const uiEvents = detail.events.filter((e) => e.kind === "ui");
+      expect(uiEvents).toHaveLength(1);
+      const uiId = String(uiEvents[0].payload.uiId);
+      expect(uiId).toMatch(/^ui_/);
+      expect(uiEvents[0].payload.hasInteractiveButtons).toBe(true);
+
+      // Partner (unauthorized for employee session) is blocked from clicking UI actions
+      const forbiddenRes = await app.request(`/api/sessions/${session.id}/ui-action`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-partner" },
+        body: JSON.stringify({
+          uiId,
+          buttonId: "opt_a",
+          label: "案 A を採用",
+          value: "案 A で実装を進めてください。",
+        }),
+      });
+      expect(forbiddenRes.status).toBe(403);
+
+      // Authorized employee clicks `opt_a` -> persists `ui_action` & triggers next agent turn
+      const actionRes = await app.request(`/api/sessions/${session.id}/ui-action`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          uiId,
+          buttonId: "opt_a",
+          label: "案 A を採用",
+          value: "案 A で実装を進めてください。",
+          wait: true,
+        }),
+      });
+      expect(actionRes.status).toBe(202);
+      const actionBody = (await actionRes.json()) as { alreadyAnswered: boolean };
+      expect(actionBody.alreadyAnswered).toBe(false);
+
+      // Duplicate click is idempotent (status 200, alreadyAnswered: true, no duplicate turn)
+      const dupRes = await app.request(`/api/sessions/${session.id}/ui-action`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          uiId,
+          buttonId: "opt_b",
+          label: "案 B を採用",
+        }),
+      });
+      expect(dupRes.status).toBe(200);
+      expect(((await dupRes.json()) as { alreadyAnswered: boolean }).alreadyAnswered).toBe(true);
+
+      const finalDetailRes = await app.request(`/api/sessions/${session.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const finalDetail = (await finalDetailRes.json()) as {
+        events: Array<{ kind: string; payload: Record<string, unknown> }>;
+      };
+      expect(finalDetail.events.filter((e) => e.kind === "ui_action")).toHaveLength(1);
+      expect(
+        finalDetail.events.some(
+          (e) => e.kind === "assistant" && String(e.payload.text ?? "").includes("案 A で実装を進めます"),
+        ),
+      ).toBe(true);
+    } finally {
+      await cp.stop();
+      fs.rmSync(uiTmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -67,11 +67,14 @@ import {
   refreshMcpServers,
   sendMessage,
   sendSideChatMessage,
+  sendUiAction,
   unarchiveSession,
   unlinkIdentity,
   updateSessionThinkingLevel,
 } from "./api.ts";
+import type { KovinUiActionEventPayload, KovinUiSpec } from "@kovin/core/ui-catalog";
 import { CodeView, DiffView } from "./DiffView.tsx";
+import { GenerativeUiCard } from "./GenerativeUi.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { RoutinesView } from "./RoutinesView.tsx";
@@ -178,6 +181,11 @@ function buildTimelineDisplayItems(events: SessionEventRecord[]): TimelineDispla
     if (evt.kind === "tool_end") {
       const callId = typeof evt.payload.callId === "string" ? evt.payload.callId : "";
       const name = String(evt.payload.name ?? "");
+      const isError = Boolean(evt.payload.isError);
+      // Successful render_ui calls render directly as rich GenerativeUiCard elements
+      if (name === "render_ui" && !isError) {
+        continue;
+      }
       const summary =
         (typeof evt.payload.summary === "string" && evt.payload.summary) ||
         (callId ? startSummaryByCallId.get(callId) ?? "" : "");
@@ -188,7 +196,7 @@ function buildTimelineDisplayItems(events: SessionEventRecord[]): TimelineDispla
           name,
           summary,
           output: String(evt.payload.output ?? ""),
-          isError: Boolean(evt.payload.isError),
+          isError,
         },
       });
       continue;
@@ -965,6 +973,8 @@ export default function App() {
       "subagent_start",
       "subagent_end",
       "artifact",
+      "ui",
+      "ui_action",
       "pr",
       "preview",
       "policy_audit",
@@ -1286,6 +1296,28 @@ export default function App() {
     }
     return map;
   }, [detail?.forkChildren]);
+
+  const uiActionByUiId = useMemo(() => {
+    const map = new Map<string, KovinUiActionEventPayload>();
+    for (const evt of detail?.events ?? []) {
+      if (evt.kind === "ui_action" && typeof evt.payload.uiId === "string") {
+        map.set(evt.payload.uiId, evt.payload as unknown as KovinUiActionEventPayload);
+      }
+    }
+    return map;
+  }, [detail?.events]);
+
+  const handleRespondUiAction = useCallback(
+    async (input: { uiId: string; buttonId: string; label: string; value?: string }) => {
+      if (!selectedId) return;
+      try {
+        await sendUiAction(effectiveActor, selectedId, input);
+      } catch (err) {
+        setGlobalError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [selectedId, effectiveActor],
+  );
 
   const forkModelThinkingLevels = useMemo(() => {
     const prov = meta?.providers.find((p) => p.id === forkProvider);
@@ -3050,6 +3082,26 @@ export default function App() {
                             </details>
                           )}
                           {text && <MarkdownView content={text} />}
+                        </div>
+                      );
+                    }
+
+                    if (evt.kind === "ui") {
+                      const uiId = typeof evt.payload.uiId === "string" ? evt.payload.uiId : evt.id;
+                      const spec = evt.payload.spec as KovinUiSpec | undefined;
+                      if (!spec || typeof spec !== "object" || !spec.root || !spec.elements) {
+                        return null;
+                      }
+                      const resolvedAction = uiActionByUiId.get(uiId);
+                      return (
+                        <div key={evt.id}>
+                          <GenerativeUiCard
+                            uiId={uiId}
+                            spec={spec}
+                            resolvedAction={resolvedAction}
+                            disabled={detail.session.status === "closed"}
+                            onRespond={handleRespondUiAction}
+                          />
                         </div>
                       );
                     }

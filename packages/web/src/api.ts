@@ -248,6 +248,26 @@ export function sendMessage(
   );
 }
 
+export function sendUiAction(
+  actorId: string,
+  sessionId: string,
+  body: {
+    uiId: string;
+    buttonId: string;
+    label: string;
+    value?: string;
+  },
+): Promise<{ alreadyAnswered: boolean }> {
+  return request<{ alreadyAnswered: boolean }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/ui-action`,
+    actorId,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
 export function cancelQueuedMessage(
   actorId: string,
   sessionId: string,
