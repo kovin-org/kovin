@@ -16,6 +16,11 @@ import {
   type SlackUserProfile,
 } from "./classifier.js";
 import {
+  extractChartsFromUiSpec,
+  renderChartToPngBuffer,
+  type KovinChartInput,
+} from "./chart-image.js";
+import {
   compileUiSpecToSlackBlocks,
   findButtonPropsInUiSpec,
   parseSlackUiButtonActionId,
@@ -357,7 +362,7 @@ function createRealSlackApiClient(botToken: string): SlackApiClient {
           file: content,
           filename,
           title,
-          initial_comment: initialComment,
+          ...(initialComment ? { initial_comment: initialComment } : {}),
         });
       } else {
         await web.filesUploadV2({
@@ -365,7 +370,7 @@ function createRealSlackApiClient(botToken: string): SlackApiClient {
           file: content,
           filename,
           title,
-          initial_comment: initialComment,
+          ...(initialComment ? { initial_comment: initialComment } : {}),
         });
       }
     },
@@ -525,6 +530,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       sessionId: string;
       payload: KovinUiEventPayload;
       usedNativeTable: boolean;
+      chartImageUploaded: boolean;
     }
   >();
   private channelListCache?: { channels: SlackChannelSummary[]; fetchedAt: number };
@@ -1042,16 +1048,37 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       const visLabel = decision.visibility === "personal" ? "個人 (DM)" : "チーム共有";
       const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(session.id)}`;
 
+      const startSummaryText = [
+        `🤖 kovin セッションを開始しました (${session.id})`,
+        `公開範囲: ${visLabel} / 情報区分: ${clsLabel}`,
+        `判定理由: ${effectiveReason}`,
+        `Web UI: ${sessionUrl}`,
+      ].join(" · ");
+
       await this.api.postMessage({
         channel: channelId,
         threadTs,
-        text: [
-          `🤖 *kovin セッションを開始しました* (\`${session.id}\`)`,
-          `• 公開範囲: *${visLabel}* / 情報区分: *${clsLabel}*`,
-          `• 判定理由: ${effectiveReason}`,
-          `• Web UI: ${sessionUrl}`,
-          `_このスレッドに続けて返信すると、メンション無しでも同じセッションで会話を継続できます。_`,
-        ].join("\n"),
+        text: startSummaryText,
+        blocks: [
+          {
+            type: "context",
+            elements: [
+              {
+                type: "mrkdwn",
+                text: `🤖 *kovin* · ${visLabel} / *${clsLabel}* · <${sessionUrl}|Web UI で開く>`,
+              },
+            ],
+          },
+          {
+            type: "context",
+            elements: [
+              {
+                type: "mrkdwn",
+                text: `判定: ${effectiveReason} · このスレッドへの返信で継続できます`,
+              },
+            ],
+          },
+        ],
       });
       return { sessionId: session.id };
     } catch (err) {
@@ -1153,12 +1180,16 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
 
       // Remember message ts so chat.update works even if this process restarted after posting
       if (!posted && messageTs && uiEvent) {
+        const uiSpec = uiEvent.payload.spec as KovinUiEventPayload["spec"] | undefined;
         this.postedUiMessages.set(uiId, {
           channel: channelId,
           ts: messageTs,
           sessionId: session.id,
           payload: uiEvent.payload as unknown as KovinUiEventPayload,
           usedNativeTable: false,
+          chartImageUploaded: Boolean(
+            this.api.uploadFile && uiSpec && extractChartsFromUiSpec(uiSpec).length > 0,
+          ),
         });
       }
 
@@ -1328,6 +1359,21 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         spec: uiPayload.spec,
       };
       const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(sessionId)}`;
+
+      // Render charts strictly locally (zero external API calls) when Slack file upload is available
+      const renderedCharts: Array<{ chart: KovinChartInput; png: Buffer }> = [];
+      if (this.api.uploadFile) {
+        const extractedCharts = extractChartsFromUiSpec(fullPayload.spec).slice(0, 4);
+        for (const chart of extractedCharts) {
+          try {
+            renderedCharts.push({ chart, png: renderChartToPngBuffer(chart) });
+          } catch {
+            // Best-effort local rendering; fall back cleanly if rendering fails
+          }
+        }
+      }
+
+      const initialChartMode: "image" | "text" = renderedCharts.length > 0 ? "image" : "text";
       const compiled = compileUiSpecToSlackBlocks(fullPayload.spec, {
         uiId: fullPayload.uiId,
         title: fullPayload.title,
@@ -1335,6 +1381,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         sessionUrl,
         webUiBaseUrl: this.options.webUiBaseUrl,
         useNativeTableBlock: true,
+        chartMode: initialChartMode,
         formatMrkdwn: markdownToSlackMrkdwn,
       });
 
@@ -1359,6 +1406,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
             sessionUrl,
             webUiBaseUrl: this.options.webUiBaseUrl,
             useNativeTableBlock: false,
+            chartMode: initialChartMode,
             formatMrkdwn: markdownToSlackMrkdwn,
           });
           usedNativeTable = false;
@@ -1374,6 +1422,48 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         }
       }
 
+      let uploadedChartCount = 0;
+      if (renderedCharts.length > 0 && this.api.uploadFile) {
+        for (let i = 0; i < renderedCharts.length; i++) {
+          const { chart, png } = renderedCharts[i];
+          const chartTitle = chart.title || `${fullPayload.title} — グラフ${renderedCharts.length > 1 ? ` ${i + 1}` : ""}`;
+          try {
+            await this.api.uploadFile({
+              channel,
+              threadTs,
+              filename: `kovin-chart-${i + 1}.png`,
+              title: chartTitle,
+              content: png,
+            });
+            uploadedChartCount++;
+          } catch {
+            // Fall back to text chart below if upload fails (e.g. missing files:write scope)
+          }
+        }
+
+        // If no chart PNG could be uploaded, seamlessly swap the card to the aligned text fallback
+        if (uploadedChartCount === 0 && postedTs && this.api.updateMessage) {
+          const textFallback = compileUiSpecToSlackBlocks(fullPayload.spec, {
+            uiId: fullPayload.uiId,
+            title: fullPayload.title,
+            summary: fullPayload.summary,
+            sessionUrl,
+            webUiBaseUrl: this.options.webUiBaseUrl,
+            useNativeTableBlock: usedNativeTable,
+            chartMode: "text",
+            formatMrkdwn: markdownToSlackMrkdwn,
+          });
+          await this.api
+            .updateMessage({
+              channel,
+              ts: postedTs,
+              text: textFallback.text,
+              blocks: textFallback.blocks,
+            })
+            .catch(() => {});
+        }
+      }
+
       if (postedTs) {
         this.postedUiMessages.set(fullPayload.uiId, {
           channel,
@@ -1381,6 +1471,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
           sessionId,
           payload: fullPayload,
           usedNativeTable,
+          chartImageUploaded: uploadedChartCount > 0,
         });
       }
       return;
@@ -1406,6 +1497,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         sessionUrl,
         webUiBaseUrl: this.options.webUiBaseUrl,
         useNativeTableBlock: posted.usedNativeTable,
+        chartMode: posted.chartImageUploaded ? "image" : "text",
         formatMrkdwn: markdownToSlackMrkdwn,
         resolvedAction: {
           label: label || "選択済み",

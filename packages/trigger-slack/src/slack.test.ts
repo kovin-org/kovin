@@ -6,7 +6,9 @@ import {
   classifySlackContext,
   compileUiSpecToSlackBlocks,
   downloadSlackPrivateFile,
+  extractChartsFromUiSpec,
   markdownToSlackMrkdwn,
+  renderChartToPngBuffer,
   type SlackApiClient,
   type SlackBlock,
   type SlackChannelMetadata,
@@ -796,6 +798,239 @@ describe("SlackSocketTriggerAdapter", () => {
     expect(updatedJson).toContain("案 A で進める");
     expect(updatedJson).toContain("https://github.com/kovin-org/kovin");
     expect(updatedJson).not.toContain("kovin_ui_btn:");
+
+    await adapter.stop();
+    store.close();
+  });
+
+  it("renders local PNG charts (bar/line/pie), uploads them to Slack on ui events, wraps table columns, and falls back gracefully if upload fails", async () => {
+    const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    // 1. Verify all three chart types render strictly locally into valid PNG buffers
+    const barPng = renderChartToPngBuffer({
+      title: "用途別の適性（5段階の目安）",
+      type: "bar",
+      unit: "点",
+      data: [
+        { label: "同時書き込み：PostgreSQL", value: 5 },
+        { label: "同時書き込み：SQLite", value: 2 },
+        { label: "組み込みの手軽さ：PostgreSQL", value: 2 },
+        { label: "組み込みの手軽さ：SQLite", value: 5 },
+      ],
+    });
+    const linePng = renderChartToPngBuffer({
+      title: "応答時間推移",
+      type: "line",
+      unit: "ms",
+      data: [
+        { label: "11/10", value: 185 },
+        { label: "11/17", value: 140 },
+        { label: "11/24", value: 94 },
+      ],
+    });
+    const piePng = renderChartToPngBuffer({
+      title: "内訳",
+      type: "pie",
+      unit: "件",
+      data: [
+        { label: "実装", value: 18 },
+        { label: "修正", value: 12 },
+      ],
+    });
+    for (const buf of [barPng, linePng, piePng]) {
+      expect(buf.length).toBeGreaterThan(2000);
+      expect(buf.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
+    }
+
+    // 2. Verify table column_settings (is_wrapped + numeric right-align), fallback header, blockquote callout, and image chartMode
+    const spec = {
+      root: "card",
+      elements: {
+        card: {
+          type: "Card",
+          props: {}, // intentionally omit Card.props.title to verify fallback to options.title
+          children: ["callout", "table", "chart", "actions"],
+        },
+        callout: {
+          type: "Callout",
+          props: { title: "注意点", message: "本番運用では接続数に注意", tone: "warning" },
+          children: [],
+        },
+        table: {
+          type: "Table",
+          props: {
+            columns: ["DB", "説明", "推奨スコア"],
+            rows: [
+              ["PostgreSQL", "複数トランザクションが並行書き込み可能", "5 点"],
+              ["SQLite", "アプリ組み込みで運用不要", "4 点"],
+            ],
+          },
+          children: [],
+        },
+        chart: {
+          type: "Chart",
+          props: {
+            title: "用途別の適性",
+            type: "bar",
+            unit: "点",
+            data: [
+              { label: "同時書き込み：PostgreSQL", value: 5 },
+              { label: "同時書き込み：SQLite", value: 2 },
+            ],
+          },
+          children: [],
+        },
+        actions: {
+          type: "Actions",
+          props: { prompt: "どちらにしますか？" },
+          children: ["btn_pg"],
+        },
+        btn_pg: {
+          type: "Button",
+          props: { id: "pg", label: "PostgreSQL を選ぶ", recommended: true },
+          children: [],
+        },
+      },
+    };
+
+    expect(extractChartsFromUiSpec(spec)).toHaveLength(1);
+    const compiledImg = compileUiSpecToSlackBlocks(spec, {
+      uiId: "ui_chart_1",
+      title: "DB 比較カード",
+      sessionUrl: "http://127.0.0.1:4310/sessions/ses_2",
+      chartMode: "image",
+    });
+    expect(compiledImg.hasChart).toBe(true);
+    expect(compiledImg.blocks.some((b) => b.type === "header")).toBe(true);
+    const headerBlock = compiledImg.blocks.find((b) => b.type === "header") as {
+      text?: { text?: string };
+    };
+    expect(headerBlock.text?.text).toBe("DB 比較カード");
+
+    const tableBlock = compiledImg.blocks.find((b) => b.type === "table") as {
+      column_settings?: Array<{ align: string; is_wrapped: boolean }>;
+    };
+    expect(tableBlock.column_settings).toEqual([
+      { align: "left", is_wrapped: true },
+      { align: "left", is_wrapped: true },
+      { align: "right", is_wrapped: true },
+    ]);
+
+    const serializedImg = JSON.stringify(compiledImg.blocks);
+    expect(serializedImg).toContain("> ⚠️ *注意点*");
+    expect(serializedImg).toContain("下の画像に表示しています");
+    expect(serializedImg).not.toContain("████");
+
+    // 3. Adapter end-to-end: uploads PNG chart cleanly and preserves image mode on ui_action update
+    const store = new KovinStore(":memory:");
+    const posted: Array<{ channel: string; threadTs?: string; text: string; blocks?: SlackBlock[] }> = [];
+    const updated: Array<{ channel: string; ts: string; text: string; blocks?: SlackBlock[] }> = [];
+    const uploaded: Array<{ filename: string; title: string; content: Buffer }> = [];
+    let failUpload = false;
+
+    const fakeApi: SlackApiClient = {
+      authTest: async () => ({ botUserId: "U_BOT" }),
+      getChannelInfo: async (id) => ({ id, name: "dev" }),
+      listChannelMemberIds: async () => ["U_ALICE", "U_BOT"],
+      getUserInfo: async (id) => ({ id, name: "alice", realName: "Alice", email: "alice@kovin.jp" }),
+      postMessage: async (p) => {
+        posted.push(p);
+        return { ts: `msg_${posted.length}` };
+      },
+      updateMessage: async (p) => {
+        updated.push(p);
+      },
+      uploadFile: async (p) => {
+        if (failUpload) throw new Error("missing_scope:files:write");
+        uploaded.push({ filename: p.filename, title: p.title, content: p.content });
+      },
+      addReaction: async () => {},
+      removeReaction: async () => {},
+    };
+
+    const adapter = new SlackSocketTriggerAdapter({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      store,
+      classifierConfig,
+      webUiBaseUrl: "http://127.0.0.1:4310",
+      resolveActorForSlack: ({ slackUserId, slackUserName }) => ({
+        id: `slack:${slackUserId}`,
+        name: slackUserName,
+        role: "employee",
+        classifications: ["partner", "employee"],
+      }),
+      apiClient: fakeApi,
+      socketRunner: { start: async () => {}, stop: async () => {} },
+    });
+
+    const session = store.createSession({
+      title: "Chart PNG Test",
+      baseBranch: "main",
+      visibility: "team",
+      classification: "employee",
+      ownerId: "slack:U_ALICE",
+      ownerName: "Alice",
+      agentName: "kovin",
+      provider: "openai-codex",
+      modelId: "gpt-6.2-sol",
+      sandboxStatus: "running",
+      sandboxImage: "base",
+      status: "idle",
+    });
+    store.upsertTriggerBinding({
+      adapter: "slack",
+      externalKey: "C_DEV:2000.001",
+      sessionId: session.id,
+      metadata: { channelId: "C_DEV", threadTs: "2000.001" },
+    });
+
+    const uiEvt = store.appendEvent(session.id, "ui", {
+      uiId: "ui_chart_1",
+      title: "DB 比較カード",
+      awaitResponse: true,
+      hasInteractiveButtons: true,
+      spec,
+    });
+
+    await adapter.start({
+      createSession: async () => session,
+      sendMessage: async () => {},
+    });
+
+    await adapter.onSessionEvent(session.id, uiEvt);
+    expect(posted).toHaveLength(1);
+    expect(JSON.stringify(posted[0].blocks)).not.toContain("████");
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0].filename).toBe("kovin-chart-1.png");
+    expect(uploaded[0].title).toBe("用途別の適性");
+    expect(uploaded[0].content.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
+
+    // Clicking button updates card while keeping image mode (no ASCII chart resurrection)
+    await adapter.onSessionEvent(session.id, {
+      id: "evt_act_png",
+      sessionId: session.id,
+      seq: 2,
+      kind: "ui_action",
+      payload: { uiId: "ui_chart_1", buttonId: "pg", label: "PostgreSQL を選ぶ", actorName: "Alice", source: "slack" },
+      createdAt: new Date().toISOString(),
+    });
+    expect(updated).toHaveLength(1);
+    expect(JSON.stringify(updated[0].blocks)).toContain("選択済み");
+    expect(JSON.stringify(updated[0].blocks)).not.toContain("████");
+
+    // 4. When files:write fails, adapter falls back cleanly to aligned text bar chart via chat.update
+    failUpload = true;
+    const uiEvt2 = store.appendEvent(session.id, "ui", {
+      uiId: "ui_chart_2",
+      title: "フォールバック確認",
+      awaitResponse: false,
+      hasInteractiveButtons: false,
+      spec,
+    });
+    await adapter.onSessionEvent(session.id, uiEvt2);
+    expect(updated).toHaveLength(2);
+    expect(JSON.stringify(updated[1].blocks)).toContain("████");
 
     await adapter.stop();
     store.close();

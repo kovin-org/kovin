@@ -1,4 +1,5 @@
 import { isSafeUiUrl, type KovinUiSpec } from "@kovin/core";
+import { clipByDisplayWidth, measureDisplayWidth } from "./chart-image.js";
 
 export type SlackBlock = Record<string, unknown>;
 
@@ -21,6 +22,12 @@ export interface CompileSlackUiOptions {
   resolvedAction?: SlackUiResolvedAction;
   /** Emit Slack's native `table` block for the first eligible Table element (default true). */
   useNativeTableBlock?: boolean;
+  /**
+   * How `Chart` elements should be represented inside the Block Kit message:
+   * - `"image"`: chart PNGs are uploaded locally via `filesUploadV2`, so emit a compact caption instead of ASCII bars.
+   * - `"text"` (default): render an aligned Unicode bar fallback inside the message.
+   */
+  chartMode?: "image" | "text";
   /** Optional text transformer for Markdown -> Slack mrkdwn. */
   formatMrkdwn?: (text: string) => string;
 }
@@ -29,6 +36,7 @@ export interface CompiledSlackUiMessage {
   text: string;
   blocks: SlackBlock[];
   usedNativeTable: boolean;
+  hasChart: boolean;
 }
 
 export function buildSlackUiButtonActionId(uiId: string, buttonId: string): string {
@@ -109,6 +117,26 @@ function formatCodeTable(columns: string[], rows: string[][]): string {
   return `\`\`\`\n${headerLine}\n${sepLine}\n${bodyLines.join("\n")}${suffix}\n\`\`\``;
 }
 
+function padDisplayRight(text: string, targetUnits: number): string {
+  const clipped = clipByDisplayWidth(text, targetUnits);
+  const used = measureDisplayWidth(clipped);
+  const padSpaces = Math.max(0, Math.round(targetUnits - used));
+  return `${clipped}${" ".repeat(padSpaces)}`;
+}
+
+function isNumericCell(value: string): boolean {
+  return /^[+-]?[$¥€£]?\d[\d,]*(?:\.\d+)?(?:\s*(?:%|ms|s|pt|点|件|円|KB|MB|GB))?$/i.test(
+    value.trim(),
+  );
+}
+
+function formatBlockquote(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => (line.trim() ? `> ${line}` : ">"))
+    .join("\n");
+}
+
 function formatVisualChartMrkdwn(props: {
   title?: string;
   type?: string;
@@ -120,20 +148,20 @@ function formatVisualChartMrkdwn(props: {
     0.0001,
   );
   const totalVal = props.data.reduce((acc, d) => acc + Math.max(0, Number(d.value) || 0), 0);
-  const labelWidth = Math.min(18, Math.max(...props.data.map((d) => d.label.length), 4));
+  const labelUnits = Math.min(
+    30,
+    Math.max(...props.data.map((d) => Math.ceil(measureDisplayWidth(d.label))), 6),
+  );
   const barWidth = 12;
   const lines = props.data.map((d) => {
     const val = Number(d.value) || 0;
     const filled = Math.max(0, Math.min(barWidth, Math.round((Math.abs(val) / maxVal) * barWidth)));
     const bar = `${"█".repeat(filled)}${"░".repeat(barWidth - filled)}`;
-    const lbl =
-      d.label.length > labelWidth
-        ? `${d.label.slice(0, Math.max(1, labelWidth - 1))}…`
-        : d.label.padEnd(labelWidth, " ");
+    const lbl = padDisplayRight(d.label, labelUnits);
     const unitStr = props.unit ? ` ${props.unit}` : "";
     const pctStr =
       props.type === "pie" && totalVal > 0 ? ` (${Math.round((Math.max(0, val) / totalVal) * 100)}%)` : "";
-    return `${lbl} ${bar} ${val}${unitStr}${pctStr}`;
+    return `${lbl}  ${bar}  ${val}${unitStr}${pctStr}`;
   });
   const header = props.title ? `📊 *${props.title}*\n` : "";
   return `${header}\`\`\`\n${lines.join("\n")}\n\`\`\``;
@@ -179,6 +207,12 @@ export function compileUiSpecToSlackBlocks(
     }
   };
 
+  const pushDivider = () => {
+    const last = blocks[blocks.length - 1];
+    if (last && last.type === "divider") return;
+    pushBlock({ type: "divider" });
+  };
+
   const renderNode = (key: string) => {
     if (visited.has(key) || blocks.length >= MAX_SLACK_BLOCKS) return;
     const el = spec.elements[key];
@@ -190,9 +224,14 @@ export function compileUiSpecToSlackBlocks(
 
     switch (el.type) {
       case "Card": {
-        const title = typeof props.title === "string" ? props.title.trim() : "";
+        const isRoot = key === spec.root;
+        const explicitTitle = typeof props.title === "string" ? props.title.trim() : "";
+        const title = explicitTitle || (isRoot ? options.title.trim() : "");
         const subtitle = typeof props.subtitle === "string" ? props.subtitle.trim() : "";
         const prefix = toneEmoji(typeof props.tone === "string" ? props.tone : undefined);
+        if (isRoot) {
+          pushBlock({ type: "divider" });
+        }
         if (title) {
           pushBlock({
             type: "header",
@@ -260,7 +299,7 @@ export function compileUiSpecToSlackBlocks(
         const body = title ? `${emoji} *${title}*\n${fmt(message)}` : `${emoji} ${fmt(message)}`;
         pushBlock({
           type: "section",
-          text: { type: "mrkdwn", text: clipText(body, 2950) },
+          text: { type: "mrkdwn", text: clipText(formatBlockquote(body), 2950) },
         });
         break;
       }
@@ -325,6 +364,14 @@ export function compileUiSpecToSlackBlocks(
           rows.length + 1 <= 100;
         if (canUseNative) {
           usedNativeTable = true;
+          const columnSettings = columns.map((_, colIdx) => {
+            const nonEmpty = rows.map((r) => String(r[colIdx] ?? "").trim()).filter(Boolean);
+            const numericCol = nonEmpty.length > 0 && nonEmpty.every((v) => isNumericCell(v));
+            return {
+              align: numericCol ? "right" : "left",
+              is_wrapped: true,
+            };
+          });
           const rawRows = [
             columns.map((c) => ({ type: "raw_text", text: clipText(c, 200) })),
             ...rows.map((r) =>
@@ -333,6 +380,7 @@ export function compileUiSpecToSlackBlocks(
           ];
           pushBlock({
             type: "table",
+            column_settings: columnSettings,
             rows: rawRows,
           });
         } else {
@@ -350,21 +398,32 @@ export function compileUiSpecToSlackBlocks(
           ? (props.data as Array<{ label: string; value: number }>)
           : [];
         if (data.length === 0) break;
-        const text = formatVisualChartMrkdwn({
-          title: typeof props.title === "string" ? props.title : undefined,
-          type: typeof props.type === "string" ? props.type : "bar",
-          unit: typeof props.unit === "string" ? props.unit : undefined,
-          data,
-        });
-        pushBlock({
-          type: "section",
-          text: { type: "mrkdwn", text: clipText(text, 2950) },
-        });
+        const chartTitle = typeof props.title === "string" ? props.title.trim() : "";
+        if (options.chartMode === "image") {
+          const note = chartTitle
+            ? `📊 グラフ「${clipText(chartTitle, 80)}」は下の画像に表示しています`
+            : "📊 グラフは下の画像に表示しています";
+          pushBlock({
+            type: "context",
+            elements: [{ type: "mrkdwn", text: note }],
+          });
+        } else {
+          const text = formatVisualChartMrkdwn({
+            title: chartTitle || undefined,
+            type: typeof props.type === "string" ? props.type : "bar",
+            unit: typeof props.unit === "string" ? props.unit : undefined,
+            data,
+          });
+          pushBlock({
+            type: "section",
+            text: { type: "mrkdwn", text: clipText(text, 2950) },
+          });
+        }
         break;
       }
 
       case "Divider": {
-        pushBlock({ type: "divider" });
+        pushDivider();
         break;
       }
 
@@ -427,6 +486,9 @@ export function compileUiSpecToSlackBlocks(
           }
         }
 
+        if (interactiveBtns.length > 0 || linkBtns.length > 0) {
+          pushDivider();
+        }
         if (options.resolvedAction && interactiveBtns.length > 0) {
           const who = options.resolvedAction.actorName ? `（${options.resolvedAction.actorName}）` : "";
           const via = options.resolvedAction.source === "web" ? " [Web UI]" : "";
@@ -466,6 +528,16 @@ export function compileUiSpecToSlackBlocks(
     }
   };
 
+  if (spec.elements[spec.root]?.type !== "Card") {
+    pushBlock({ type: "divider" });
+    if (options.title.trim()) {
+      pushBlock({
+        type: "header",
+        text: { type: "plain_text", text: clipText(options.title, 150), emoji: true },
+      });
+    }
+  }
+
   renderNode(spec.root);
 
   if (blocks.length === 0) {
@@ -480,7 +552,9 @@ export function compileUiSpecToSlackBlocks(
 
   if (options.sessionUrl) {
     const hints: string[] = [];
-    if (hasChart) hints.push("インタラクティブなグラフは Web UI で閲覧できます");
+    if (hasChart && options.chartMode !== "image") {
+      hints.push("インタラクティブなグラフは Web UI で閲覧できます");
+    }
     if (hasInteractiveButtons && !options.resolvedAction) {
       hints.push("スレッドへの自由記述返信でも回答できます");
     }
@@ -504,5 +578,6 @@ export function compileUiSpecToSlackBlocks(
     text: clipText(fallbackText, 3000),
     blocks,
     usedNativeTable,
+    hasChart,
   };
 }
