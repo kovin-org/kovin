@@ -24,6 +24,8 @@ describe("@kovin/skills", () => {
     expect(bundle.principles.map((p) => p.name)).toEqual([
       "principle-context-discipline",
       "principle-laziness-protocol",
+      "principle-minimize-reader-load",
+      "principle-model-the-domain",
       "principle-prove-it-works",
       "principle-root-cause-first",
     ]);
