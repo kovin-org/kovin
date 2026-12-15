@@ -26,7 +26,7 @@ Use this playbook when asked to review recent agent sessions, extract recurring 
      - Multiple user turns (`userMessageCount >= 2` — often contains human corrections or clarifications)
      - Non-zero tool errors (`toolErrorCount > 0`) or `status: "failed"`
      - Compactions (`compactionCount > 0`, indicating long/complex runs)
-   - Use `read_session_transcript` to inspect key sessions and `search_past_sessions` to check whether a friction pattern occurred across multiple sessions.
+   - Use `read_session_transcript` to inspect key sessions and `search_past_sessions` to check whether a friction pattern recurred. For apparent duplicates in a `[Fork]` session, check the transcript without `onlyErrors` to see the fork marker. Count matching inherited events once (compare timestamps and content, not sequence numbers); count new events after the fork separately.
    - If there are many candidate sessions (e.g. 6+), delegate parallel read-only transcript triage using `spawn_subagent` (`readOnly: "true"`).
 
 3. **Synthesize Actionable Findings**
