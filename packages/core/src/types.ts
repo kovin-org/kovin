@@ -4,6 +4,8 @@ export type ClassificationId = "public" | "partner" | "employee" | (string & {})
 
 export type SessionVisibility = "personal" | "team";
 
+export type SessionMode = "standard" | "optchat";
+
 export type SessionStatus = "idle" | "running" | "paused" | "failed" | "closed";
 
 export type SandboxStatus = "creating" | "running" | "paused" | "stopped" | "error";
@@ -40,6 +42,8 @@ export interface SessionRecord {
   baseBranch: string;
   workingBranch?: string;
   visibility: SessionVisibility;
+  /** "standard" (default task session) or "optchat" (endless personal single session with O(log N) binary summary tree). */
+  sessionMode?: SessionMode;
   classification: ClassificationId;
   ownerId: string;
   ownerName: string;
@@ -87,6 +91,7 @@ export type SessionEventKind =
   | "queue"
   | "compaction"
   | "compaction_status"
+  | "optchat_memory"
   | "policy_audit"
   | "error";
 
@@ -144,6 +149,64 @@ export interface SideChatSnapshot {
   running: boolean;
   forkedAtEntryId?: number;
   messages: SideChatMessageRecord[];
+}
+
+export type OptChatEntrySource = "web" | "slack_dm";
+
+export interface OptChatEntryRecord {
+  sessionId: string;
+  seq: number;
+  role: "user" | "assistant";
+  content: string;
+  source: OptChatEntrySource;
+  summary: string;
+  createdAt: string;
+}
+
+export interface OptChatNodeRecord {
+  sessionId: string;
+  level: number;
+  startSeq: number;
+  endSeq: number;
+  summary: string;
+  createdAt: string;
+}
+
+export interface OptChatFrontierItem {
+  kind: "node" | "leaf";
+  level: number;
+  startSeq: number;
+  endSeq: number;
+  summary: string;
+  createdAt: string;
+  role?: "user" | "assistant";
+  source?: OptChatEntrySource;
+}
+
+export interface OptChatMemorySnapshot {
+  totalEntries: number;
+  totalNodes: number;
+  recentWindow: number;
+  frontier: OptChatFrontierItem[];
+  recentEntries: OptChatEntryRecord[];
+}
+
+export interface OptChatZoomResult {
+  startSeq: number;
+  endSeq: number;
+  summary?: string;
+  kind: "nodes" | "entries";
+  children: OptChatFrontierItem[];
+  entries: OptChatEntryRecord[];
+}
+
+export interface OptChatSearchHit {
+  seq: number;
+  role: "user" | "assistant";
+  source: OptChatEntrySource;
+  summary: string;
+  snippet: string;
+  createdAt: string;
 }
 
 export interface ScheduledJobRecord {
@@ -613,11 +676,16 @@ export interface TriggerSessionRequest {
 
 export interface TriggerHandlers {
   createSession(req: TriggerSessionRequest): Promise<SessionRecord>;
+  getOrCreateOptChatSession?(
+    actor: Actor,
+    options?: { classification?: ClassificationId },
+  ): Promise<SessionRecord>;
   sendMessage(
     sessionId: string,
     actor: Actor,
     content: string,
     images?: UserImageAttachmentInput[],
+    options?: { source?: OptChatEntrySource },
   ): Promise<void>;
   respondToUiAction?(
     sessionId: string,

@@ -1109,4 +1109,160 @@ describe("SlackSocketTriggerAdapter", () => {
     await adapter.stop();
     store.close();
   });
+
+  it("routes top-level Slack DMs into a persistent personal OptChat single session when dmSingleSession is enabled and replies without forcing threads", async () => {
+    const store = new KovinStore(":memory:");
+    const posted: Array<{ channel: string; threadTs?: string; text: string }> = [];
+    const sentMessages: Array<{ sessionId: string; content: string; source?: string }> = [];
+    let createStandardCount = 0;
+
+    const optSession = store.createSession({
+      title: "マイセッション (OptChat)",
+      baseBranch: "main",
+      visibility: "personal",
+      classification: "employee",
+      sessionMode: "optchat",
+      ownerId: "user-me",
+      ownerName: "Me",
+      agentName: "kovin",
+      provider: "openai-codex",
+      modelId: "gpt-6.3",
+      sandboxStatus: "running",
+      sandboxImage: "base",
+      status: "idle",
+    });
+
+    const fakeApi: SlackApiClient = {
+      authTest: async () => ({ botUserId: "U_BOT" }),
+      getChannelInfo: async (id) => ({ id, isIm: true }),
+      listChannelMemberIds: async () => [],
+      getUserInfo: async (id) => ({ id, name: "alice", realName: "Alice", email: "alice@kovin.jp" }),
+      postMessage: async (p) => {
+        posted.push({ channel: p.channel, threadTs: p.threadTs, text: p.text });
+        return { ts: `msg_${posted.length}` };
+      },
+      addReaction: async () => {},
+      removeReaction: async () => {},
+    };
+
+    let emitEvent: (evt: SlackSocketEventPayload) => Promise<void> = async () => {};
+    const adapter = new SlackSocketTriggerAdapter({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      store,
+      classifierConfig,
+      webUiBaseUrl: "http://127.0.0.1:4310",
+      dmSingleSession: true,
+      resolveActorForSlack: ({ slackUserName }) => ({
+        id: "user-me",
+        name: slackUserName,
+        role: "employee",
+        classifications: ["partner", "employee"],
+      }),
+      apiClient: fakeApi,
+      socketRunner: {
+        start: async (onEvent) => {
+          emitEvent = onEvent;
+        },
+        stop: async () => {},
+      },
+    });
+
+    await adapter.start({
+      createSession: async () => {
+        createStandardCount++;
+        return optSession;
+      },
+      getOrCreateOptChatSession: async () => optSession,
+      sendMessage: async (sid, _actor, content, _images, opts) => {
+        sentMessages.push({ sessionId: sid, content, source: opts?.source });
+      },
+    });
+
+    // 1. First top-level DM binds DM -> personal OptChat session and sends with source="slack_dm"
+    await emitEvent({
+      type: "message",
+      channel: "D_ALICE",
+      channel_type: "im",
+      user: "U_ALICE",
+      text: "昨日のリリース手順をメモしておいて",
+      ts: "3000.001",
+    });
+    expect(createStandardCount).toBe(0);
+    expect(sentMessages).toEqual([
+      {
+        sessionId: optSession.id,
+        content: "昨日のリリース手順をメモしておいて",
+        source: "slack_dm",
+      },
+    ]);
+    // Connection notice posted at top-level DM (no forced threadTs)
+    expect(posted).toHaveLength(1);
+    expect(posted[0].threadTs).toBeUndefined();
+    expect(posted[0].text).toContain("OptChat");
+
+    // Simulate assistant reply + idle settlement for the Slack DM turn
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_dm_1",
+      sessionId: optSession.id,
+      seq: 1,
+      kind: "assistant",
+      payload: { text: "メモしました！" },
+      createdAt: new Date().toISOString(),
+    });
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_dm_idle_1",
+      sessionId: optSession.id,
+      seq: 2,
+      kind: "status",
+      payload: { status: "idle" },
+      createdAt: new Date().toISOString(),
+    });
+    expect(posted).toHaveLength(2);
+    expect(posted[1]).toMatchObject({ channel: "D_ALICE", threadTs: undefined, text: "メモしました！" });
+
+    // 2. A Web UI turn while Slack DM is idle MUST NOT spam Slack DM
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_web_1",
+      sessionId: optSession.id,
+      seq: 3,
+      kind: "assistant",
+      payload: { text: "Web UI だけの応答" },
+      createdAt: new Date().toISOString(),
+    });
+    expect(posted).toHaveLength(2);
+
+    // 3. Second top-level DM reuses the EXACT SAME OptChat session without re-posting the connect notice
+    await emitEvent({
+      type: "message",
+      channel: "D_ALICE",
+      channel_type: "im",
+      user: "U_ALICE",
+      text: "さっきのリリース手順を見せて",
+      ts: "3000.002",
+    });
+    expect(createStandardCount).toBe(0);
+    expect(sentMessages).toHaveLength(2);
+    expect(sentMessages[1].sessionId).toBe(optSession.id);
+    expect(sentMessages[1].source).toBe("slack_dm");
+    expect(posted).toHaveLength(2); // no duplicate connect notice
+
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_dm_2",
+      sessionId: optSession.id,
+      seq: 4,
+      kind: "assistant",
+      payload: { text: "こちらがリリース手順です。" },
+      createdAt: new Date().toISOString(),
+    });
+    expect(posted).toHaveLength(3);
+    expect(posted[2]).toMatchObject({
+      channel: "D_ALICE",
+      threadTs: undefined,
+      text: "こちらがリリース手順です。",
+    });
+
+    await adapter.stop();
+    store.close();
+  });
 });

@@ -20,6 +20,7 @@ import {
   GitPullRequest,
   Globe,
   Image as ImageIcon,
+  Infinity as InfinityIcon,
   Link2,
   Lock,
   LogIn,
@@ -58,12 +59,14 @@ import {
   fetchGitHubBranches,
   fetchGitHubRepos,
   fetchMeta,
+  fetchOptChatMemory,
   fetchScheduledJobs,
   fetchSessionDetail,
   fetchSessionSkills,
   fetchSessions,
   fetchWorkspaceFiles,
   forkSession,
+  openOptChatSession,
   readArtifact,
   readWorkspaceFile,
   refreshMcpServers,
@@ -83,6 +86,7 @@ import {
 } from "./FileMentionMenu.tsx";
 import { GenerativeUiCard } from "./GenerativeUi.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { OptChatMemoryPanel } from "./OptChatMemoryPanel.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { RoutinesView } from "./RoutinesView.tsx";
 import { SessionSearchModal } from "./SessionSearchModal.tsx";
@@ -102,6 +106,7 @@ import type {
   GitHubRepoOption,
   KovinMeta,
   McpServerStatus,
+  OptChatMemorySnapshot,
   QueuedMessageRecord,
   ScheduledJobRecord,
   SessionDetail,
@@ -122,7 +127,7 @@ import type {
   WorkspaceFileEntry,
 } from "./types.ts";
 
-type RightTab = "overview" | "changes" | "sidechat";
+type RightTab = "overview" | "memory" | "changes" | "sidechat";
 
 const EFFORT_LABELS: Record<ThinkingLevel, string> = {
   off: "オフ",
@@ -655,6 +660,7 @@ export default function App() {
   const [forkError, setForkError] = useState<string | null>(null);
   const [forking, setForking] = useState<boolean>(false);
   const [rightTab, setRightTab] = useState<RightTab>("overview");
+  const [openingOptChat, setOpeningOptChat] = useState<boolean>(false);
   const [filterVis, setFilterVis] = useState<"all" | "team" | "personal">("all");
   const [showArchived, setShowArchived] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -777,6 +783,12 @@ export default function App() {
     syncRoutePath("/routines", replace);
   }, []);
 
+  useEffect(() => {
+    if (detail && detail.session.sessionMode !== "optchat" && rightTab === "memory") {
+      setRightTab("overview");
+    }
+  }, [detail, rightTab]);
+
   // Support browser Back / Forward across /, /routines, and /sessions/:id
   useEffect(() => {
     const onPopState = () => {
@@ -843,6 +855,27 @@ export default function App() {
   }, []);
 
   const effectiveActor = authStatus?.provider === "oidc" ? "" : actorId;
+
+  const handleOpenOptChatSession = useCallback(async () => {
+    if (openingOptChat) return;
+    setOpeningOptChat(true);
+    setGlobalError(null);
+    try {
+      const res = await openOptChatSession(effectiveActor);
+      openSession(res.session.id);
+      setRightTab("memory");
+      void fetchSessions(effectiveActor)
+        .then((r) => {
+          setSessions(r.sessions);
+          if (r.usageBySession) setUsageBySession(r.usageBySession);
+        })
+        .catch(() => {});
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningOptChat(false);
+    }
+  }, [effectiveActor, openSession, openingOptChat]);
 
   useEffect(() => {
     void loadMetaAndSessions(actorId);
@@ -1100,6 +1133,18 @@ export default function App() {
           setCompactingSession(Boolean(evt.payload.active));
           return;
         }
+        if (evt.kind === "optchat_memory") {
+          void fetchOptChatMemory(effectiveActor, selectedId)
+            .then((nextMemory) => {
+              setDetail((prev) =>
+                prev && prev.session.id === selectedId
+                  ? { ...prev, optChatMemory: nextMemory }
+                  : prev,
+              );
+            })
+            .catch(() => {});
+          return;
+        }
         if (
           evt.kind === "assistant" ||
           evt.kind === "thinking" ||
@@ -1169,6 +1214,7 @@ export default function App() {
       "queue",
       "compaction",
       "compaction_status",
+      "optchat_memory",
       "error",
     ];
     for (const k of kinds) {
@@ -1493,8 +1539,17 @@ export default function App() {
     [sessions],
   );
 
+  const myOptChatSession = useMemo(
+    () =>
+      sessions.find(
+        (s) => s.sessionMode === "optchat" && (!meta || s.ownerId === meta.actor.id),
+      ),
+    [sessions, meta],
+  );
+
   const filteredSessions = useMemo(() => {
     return sessions.filter((s) => {
+      if (s.sessionMode === "optchat") return false;
       const isArchived = s.status === "closed";
       if (showArchived ? !isArchived : isArchived) return false;
       if (filterVis !== "all" && s.visibility !== filterVis) return false;
@@ -2325,6 +2380,39 @@ export default function App() {
 
             <button
               type="button"
+              disabled={openingOptChat}
+              onClick={() => void handleOpenOptChatSession()}
+              title="全会話を O(log N) 二分木記憶で永続保持する自分専用の常駐セッション（Slack DM 連携対応）"
+              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition disabled:opacity-60 ${
+                detail?.session.sessionMode === "optchat" && !showCreate && !showRoutines
+                  ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
+                  : "text-slate-200 hover:bg-slate-800/70 hover:text-white"
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <InfinityIcon
+                  className={`h-4 w-4 shrink-0 ${
+                    detail?.session.sessionMode === "optchat" && !showCreate && !showRoutines
+                      ? "text-indigo-300"
+                      : "text-violet-400"
+                  }`}
+                />
+                <span className="truncate">
+                  {openingOptChat ? "読み込み中..." : "マイセッション"}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1.5">
+                {myOptChatSession?.status === "running" && (
+                  <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                )}
+                <span className="shrink-0 whitespace-nowrap rounded-full border border-violet-500/30 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] text-violet-300">
+                  OptChat
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => openRoutines()}
               className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                 showRoutines
@@ -3059,6 +3147,14 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <StatusDot status={detail.session.status} />
                     <h2 className="truncate text-sm font-semibold text-white">{detail.session.title}</h2>
+                    {detail.session.sessionMode === "optchat" && (
+                      <span
+                        title="毎ターン O(log N) の二分木フロンティア記憶からフレッシュ実行されるシングルセッション"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200"
+                      >
+                        <InfinityIcon className="h-3 w-3 shrink-0" /> OptChat
+                      </span>
+                    )}
                     {detail.session.status === "closed" && (
                       <span className="shrink-0 whitespace-nowrap rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
                         アーカイブ済み
@@ -4266,14 +4362,31 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-2">
-                        {(compactingSession ||
-                          (detail.usage?.context?.percentUsed ?? 0) >= 60) && (
-                          <ContextWindowRing
-                            context={detail.usage?.context}
-                            compacting={compactingSession}
-                            disabled={detail.session.status === "closed"}
-                            onCompact={(instructions) => handleCompactSession(instructions)}
-                          />
+                        {detail.session.sessionMode === "optchat" ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRightTab("memory");
+                              setShowMobileInspector(true);
+                            }}
+                            title="OptChat の O(log N) 二分木記憶ツリーを確認"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-1 font-mono text-[10px] text-violet-200 transition hover:border-violet-400/50 hover:bg-violet-500/20"
+                          >
+                            <InfinityIcon className="h-3 w-3 shrink-0 text-violet-300" />
+                            <span>
+                              記憶 {detail.optChatMemory?.totalEntries ?? 0}件
+                            </span>
+                          </button>
+                        ) : (
+                          (compactingSession ||
+                            (detail.usage?.context?.percentUsed ?? 0) >= 60) && (
+                            <ContextWindowRing
+                              context={detail.usage?.context}
+                              compacting={compactingSession}
+                              disabled={detail.session.status === "closed"}
+                              onCompact={(instructions) => handleCompactSession(instructions)}
+                            />
+                          )
                         )}
                         <button
                           type="submit"
@@ -4331,33 +4444,51 @@ export default function App() {
               } shrink-0 flex-col border-l border-slate-800/90 lg:static lg:z-auto lg:flex lg:w-80 lg:bg-slate-900/40 lg:shadow-none xl:w-96`}
             >
               <div className="flex items-center border-b border-slate-800/90 text-xs">
-                <div className="grid flex-1 grid-cols-3">
+                <div
+                  className={`grid flex-1 ${
+                    detail?.session.sessionMode === "optchat" ? "grid-cols-4" : "grid-cols-3"
+                  }`}
+                >
                   {(
-                    [
-                      ["overview", "詳細", "セッション情報・分岐・コスト"],
-                      ["changes", "変更", "ワークスペース変更・Diff・成果物"],
-                      ["sidechat", "サイドチャット", "メインと並列に質問できるサイドチャット (/btw)"],
-                    ] as const
+                    detail?.session.sessionMode === "optchat"
+                      ? ([
+                          ["overview", "詳細", "セッション情報・分岐・コスト"],
+                          ["memory", "記憶", "OptChat O(log N) 二分木記憶ツリー・検索"],
+                          ["changes", "変更", "ワークスペース変更・Diff・成果物"],
+                          ["sidechat", "サイド", "メインと並列に質問できるサイドチャット (/btw)"],
+                        ] as const)
+                      : ([
+                          ["overview", "詳細", "セッション情報・分岐・コスト"],
+                          ["changes", "変更", "ワークスペース変更・Diff・成果物"],
+                          ["sidechat", "サイドチャット", "メインと並列に質問できるサイドチャット (/btw)"],
+                        ] as const)
                   ).map(([id, label, tip]) => {
                     const sideCount =
                       detail?.sideChat?.messages.filter((m) => m.role === "user").length ?? 0;
                     const sideRunning = Boolean(detail?.sideChat?.running);
+                    const memoryCount = detail?.optChatMemory?.totalEntries ?? 0;
                     return (
                       <button
                         key={id}
                         type="button"
                         title={tip}
                         onClick={() => setRightTab(id)}
-                        className={`flex items-center justify-center gap-1.5 truncate border-b-2 px-2 py-2.5 font-medium transition ${
+                        className={`flex items-center justify-center gap-1 truncate border-b-2 px-1.5 py-2.5 font-medium transition ${
                           rightTab === id
                             ? id === "sidechat"
                               ? "border-sky-500 text-sky-200"
-                              : "border-indigo-500 text-white"
+                              : id === "memory"
+                                ? "border-violet-500 text-violet-200"
+                                : "border-indigo-500 text-white"
                             : "border-transparent text-slate-400 hover:text-slate-200"
                         }`}
                       >
                         <span className="truncate">{label}</span>
-                        {id === "sidechat" && sideRunning ? (
+                        {id === "memory" && memoryCount > 0 ? (
+                          <span className="shrink-0 rounded-full bg-violet-500/20 px-1.5 font-mono text-[10px] text-violet-300">
+                            {memoryCount}
+                          </span>
+                        ) : id === "sidechat" && sideRunning ? (
                           <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
                         ) : id === "sidechat" && sideCount > 0 ? (
                           <span className="shrink-0 rounded-full bg-sky-500/20 px-1.5 font-mono text-[10px] text-sky-300">
@@ -4393,6 +4524,21 @@ export default function App() {
                   <div className="py-10 text-center text-slate-500">
                     セッションを選択すると詳細が表示されます
                   </div>
+                ) : rightTab === "memory" && detail.session.sessionMode === "optchat" ? (
+                  <OptChatMemoryPanel
+                    actorId={effectiveActor}
+                    sessionId={detail.session.id}
+                    memory={detail.optChatMemory}
+                    slackDmEnabled={Boolean(meta?.slackDmSingleSession)}
+                    onMemoryChange={(nextMemory: OptChatMemorySnapshot) =>
+                      setDetail((prev) =>
+                        prev && prev.session.id === detail.session.id
+                          ? { ...prev, optChatMemory: nextMemory }
+                          : prev,
+                      )
+                    }
+                    onError={(msg) => setGlobalError(msg)}
+                  />
                 ) : rightTab === "sidechat" ? (
                   <SideChatPanel
                     actorId={effectiveActor}

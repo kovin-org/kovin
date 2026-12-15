@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hashProxyToken, redactProxyTokens } from "./policy.js";
+import {
+  DEFAULT_OPTCHAT_RECENT_WINDOW,
+  buildFallbackLeafSummary,
+  buildOptChatMemorySnapshot,
+  resolveOptChatZoom,
+} from "./optchat.js";
 import { THINKING_LEVELS } from "./types.js";
 import type {
   ArtifactRecord,
@@ -10,6 +16,12 @@ import type {
   DailyUsagePoint,
   ExternalIdentityLinkRecord,
   ModelUsageBreakdown,
+  OptChatEntryRecord,
+  OptChatEntrySource,
+  OptChatMemorySnapshot,
+  OptChatNodeRecord,
+  OptChatSearchHit,
+  OptChatZoomResult,
   PreviewRecord,
   PullRequestRecord,
   SandboxStatus,
@@ -19,6 +31,7 @@ import type {
   SessionEventRecord,
   SessionContextUsage,
   SessionHistorySummary,
+  SessionMode,
   SessionRecord,
   SessionSearchHit,
   SessionStatus,
@@ -62,6 +75,7 @@ export class KovinStore {
         base_branch TEXT NOT NULL,
         working_branch TEXT,
         visibility TEXT NOT NULL,
+        session_mode TEXT NOT NULL DEFAULT 'standard',
         classification TEXT NOT NULL,
         owner_id TEXT NOT NULL,
         owner_name TEXT NOT NULL,
@@ -273,12 +287,43 @@ export class KovinStore {
       );
       CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job
         ON scheduled_job_runs(job_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS optchat_entries (
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'web',
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, seq),
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS optchat_nodes (
+        session_id TEXT NOT NULL,
+        level INTEGER NOT NULL,
+        start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, level, start_seq),
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_optchat_nodes_range
+        ON optchat_nodes(session_id, start_seq, end_seq);
     `);
 
     // Safe additive schema migrations & plaintext scrubbing for existing databases
     const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{
       name?: string;
     }>;
+    if (!sessionCols.some((col) => col.name === "session_mode")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'standard';");
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sessions_owner_mode ON sessions(owner_id, session_mode);",
+    );
     const hasHashCol = sessionCols.some((col) => col.name === "proxy_token_hash");
     if (!hasHashCol) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN proxy_token_hash TEXT;");
@@ -343,6 +388,7 @@ export class KovinStore {
       baseBranch: String(row.base_branch),
       workingBranch: row.working_branch ? String(row.working_branch) : undefined,
       visibility: row.visibility as SessionRecord["visibility"],
+      sessionMode: (row.session_mode === "optchat" ? "optchat" : "standard") as SessionMode,
       classification: String(row.classification),
       ownerId: String(row.owner_id),
       ownerName: String(row.owner_name),
@@ -383,11 +429,11 @@ export class KovinStore {
     const id = input.id ?? `ses_${crypto.randomBytes(6).toString("hex")}`;
     const stmt = this.db.prepare(`
       INSERT INTO sessions (
-        id, title, repo, base_branch, working_branch, visibility, classification,
+        id, title, repo, base_branch, working_branch, visibility, session_mode, classification,
         owner_id, owner_name, agent_name, provider, model_id, thinking_level,
         durable_conversation_id, forked_from_session_id, forked_at_entry_id,
         sandbox_id, sandbox_status, sandbox_image, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       id,
@@ -396,6 +442,7 @@ export class KovinStore {
       input.baseBranch,
       input.workingBranch ?? null,
       input.visibility,
+      input.sessionMode ?? "standard",
       input.classification,
       input.ownerId,
       input.ownerName,
@@ -414,6 +461,188 @@ export class KovinStore {
       now,
     );
     return this.getSession(id)!;
+  }
+
+  findOptChatSessionForOwner(ownerId: string): SessionRecord | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM sessions WHERE owner_id = ? AND session_mode = 'optchat' AND visibility = 'personal' ORDER BY created_at ASC LIMIT 1",
+      )
+      .get(ownerId) as Record<string, unknown> | undefined;
+    return row ? this.mapSession(row) : undefined;
+  }
+
+  appendOptChatEntry(
+    sessionId: string,
+    input: {
+      role: "user" | "assistant";
+      content: string;
+      source?: OptChatEntrySource;
+      summary?: string;
+    },
+  ): OptChatEntryRecord {
+    const cleanContent = redactProxyTokens(input.content);
+    const cleanSummary = redactProxyTokens(
+      input.summary?.trim() || buildFallbackLeafSummary(input.role, cleanContent),
+    );
+    const source: OptChatEntrySource = input.source === "slack_dm" ? "slack_dm" : "web";
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(seq), -1) AS maxSeq FROM optchat_entries WHERE session_id = ?")
+      .get(sessionId) as { maxSeq: number } | undefined;
+    const seq = (row?.maxSeq ?? -1) + 1;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO optchat_entries (session_id, seq, role, content, source, summary, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(sessionId, seq, input.role, cleanContent, source, cleanSummary, createdAt);
+    return {
+      sessionId,
+      seq,
+      role: input.role,
+      content: cleanContent,
+      source,
+      summary: cleanSummary,
+      createdAt,
+    };
+  }
+
+  listOptChatEntries(sessionId: string): OptChatEntryRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM optchat_entries WHERE session_id = ? ORDER BY seq ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      sessionId: String(row.session_id),
+      seq: Number(row.seq),
+      role: row.role === "assistant" ? "assistant" : "user",
+      content: String(row.content),
+      source: row.source === "slack_dm" ? "slack_dm" : "web",
+      summary: String(row.summary),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  getOptChatEntry(sessionId: string, seq: number): OptChatEntryRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM optchat_entries WHERE session_id = ? AND seq = ?")
+      .get(sessionId, seq) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      sessionId: String(row.session_id),
+      seq: Number(row.seq),
+      role: row.role === "assistant" ? "assistant" : "user",
+      content: String(row.content),
+      source: row.source === "slack_dm" ? "slack_dm" : "web",
+      summary: String(row.summary),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  upsertOptChatNode(
+    sessionId: string,
+    input: { level: number; startSeq: number; endSeq: number; summary: string },
+  ): OptChatNodeRecord {
+    const cleanSummary = redactProxyTokens(input.summary.trim());
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO optchat_nodes (session_id, level, start_seq, end_seq, summary, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, level, start_seq) DO UPDATE SET
+           end_seq = excluded.end_seq,
+           summary = excluded.summary,
+           created_at = excluded.created_at`,
+      )
+      .run(sessionId, input.level, input.startSeq, input.endSeq, cleanSummary, createdAt);
+    return {
+      sessionId,
+      level: input.level,
+      startSeq: input.startSeq,
+      endSeq: input.endSeq,
+      summary: cleanSummary,
+      createdAt,
+    };
+  }
+
+  getOptChatNode(
+    sessionId: string,
+    level: number,
+    startSeq: number,
+  ): OptChatNodeRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM optchat_nodes WHERE session_id = ? AND level = ? AND start_seq = ?")
+      .get(sessionId, level, startSeq) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      sessionId: String(row.session_id),
+      level: Number(row.level),
+      startSeq: Number(row.start_seq),
+      endSeq: Number(row.end_seq),
+      summary: String(row.summary),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listOptChatNodes(sessionId: string): OptChatNodeRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM optchat_nodes WHERE session_id = ? ORDER BY level DESC, start_seq ASC")
+      .all(sessionId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      sessionId: String(row.session_id),
+      level: Number(row.level),
+      startSeq: Number(row.start_seq),
+      endSeq: Number(row.end_seq),
+      summary: String(row.summary),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  getOptChatMemorySnapshot(
+    sessionId: string,
+    recentWindow = DEFAULT_OPTCHAT_RECENT_WINDOW,
+  ): OptChatMemorySnapshot {
+    const entries = this.listOptChatEntries(sessionId);
+    const nodes = this.listOptChatNodes(sessionId);
+    return buildOptChatMemorySnapshot(entries, nodes, recentWindow);
+  }
+
+  zoomOptChatMemory(sessionId: string, startSeq: number, endSeq: number): OptChatZoomResult {
+    const entries = this.listOptChatEntries(sessionId);
+    const nodes = this.listOptChatNodes(sessionId);
+    return resolveOptChatZoom(entries, nodes, startSeq, endSeq);
+  }
+
+  searchOptChatEntries(sessionId: string, rawQuery: string, limit = 15): OptChatSearchHit[] {
+    const q = rawQuery.trim().toLowerCase();
+    if (!q) return [];
+    const tokens = q.split(/\s+/).filter(Boolean).slice(0, 6);
+    const entries = this.listOptChatEntries(sessionId);
+    const hits: OptChatSearchHit[] = [];
+
+    for (let i = entries.length - 1; i >= 0 && hits.length < limit; i--) {
+      const e = entries[i];
+      const hay = `${e.content}\n${e.summary}`.toLowerCase();
+      if (!tokens.every((t) => hay.includes(t))) continue;
+      const firstPos = e.content.toLowerCase().indexOf(tokens[0]);
+      let snippet: string;
+      if (firstPos >= 0) {
+        const start = Math.max(0, firstPos - 60);
+        const end = Math.min(e.content.length, firstPos + 160);
+        snippet = `${start > 0 ? "…" : ""}${e.content.slice(start, end).replace(/\s+/g, " ")}${end < e.content.length ? "…" : ""}`;
+      } else {
+        snippet = e.summary;
+      }
+      hits.push({
+        seq: e.seq,
+        role: e.role,
+        source: e.source,
+        summary: e.summary,
+        snippet,
+        createdAt: e.createdAt,
+      });
+    }
+    return hits;
   }
 
   getSession(id: string): SessionRecord | undefined {

@@ -24,15 +24,21 @@ import {
   type Cursor,
   type EntryId,
   type EntryRecord,
+  type Extension,
   type LiveState,
   type Storage,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
+  buildFallbackPairSummary,
+  formatOptChatFrontierPrompt,
+  listCompletedFoldBlocksAt,
   redactProxyTokens,
   type KovinStore,
   type McpToolDescriptor,
   type MessageDispatchMode,
+  type OptChatEntrySource,
   type QueuedMessageRecord,
   type SandboxProvider,
   type SessionEventRecord,
@@ -167,6 +173,14 @@ export interface KovinHarnessRuntimeOptions {
       limit?: number;
     },
   ): Promise<SessionSearchHit[]> | SessionSearchHit[];
+  summarizeOptChatPair?(params: {
+    sessionId: string;
+    level: number;
+    startSeq: number;
+    endSeq: number;
+    leftSummary: string;
+    rightSummary: string;
+  }): Promise<string>;
   onEvent?: (event: SessionEventRecord) => void;
 }
 
@@ -178,6 +192,7 @@ interface QueuedTurnItem {
   imageRefs: UserImageRef[];
   files: SubmitFileInput[];
   fileRefs: UserFileRef[];
+  source?: OptChatEntrySource;
   createdAt: string;
   resolve?: () => void;
   reject?: (err: unknown) => void;
@@ -198,8 +213,10 @@ interface SideChatRuntimeState {
 interface ManagedHarness {
   sessionId: string;
   harness: Harness;
+  sandboxExtension: Extension<ToolRegistration<any>>;
   rootConversation: Conversation;
   storage: Storage;
+  handleView: (view: ConversationView, isInitial: boolean) => void;
   detachObserver: () => void;
   seenEntryIds: Set<number>;
   startedToolCalls: Set<string>;
@@ -225,6 +242,10 @@ interface ManagedHarness {
   queuedMessages: QueuedTurnItem[];
   pendingSteers: QueuedMessageRecord[];
   activeSteerWaits: Set<Promise<void>>;
+  optChatTurnBuffer?: {
+    source: OptChatEntrySource;
+    userTexts: string[];
+  };
   sideChat?: SideChatRuntimeState;
   lastDeltaText: string;
   lastDeltaThinking: string;
@@ -303,6 +324,15 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
   if (name === "search_past_sessions" && typeof record.query === "string") {
     const scope = typeof record.repo === "string" && record.repo.trim() ? ` [${clip(record.repo, 40)}]` : "";
     return `${clip(record.query, 80)}${scope}`;
+  }
+  if (name === "optchat_zoom" && typeof record.startSeq === "number") {
+    const start = Math.max(0, Math.floor(record.startSeq));
+    const end =
+      typeof record.endSeq === "number" ? Math.max(start, Math.floor(record.endSeq)) : start;
+    return start === end ? `#${start}` : `#${start}-${end}`;
+  }
+  if (name === "optchat_search" && typeof record.query === "string") {
+    return `"${clip(record.query, 80)}"`;
   }
   if (name.startsWith("mcp__")) {
     for (const key of ["query", "libraryName", "libraryId", "topic", "url", "path", "id", "title", "name"]) {
@@ -475,6 +505,16 @@ export class KovinHarnessRuntime {
       onSearchPastSessions: this.options.searchPastSessions
         ? (params) => this.options.searchPastSessions!(sessionId, params)
         : undefined,
+      ...(session.sessionMode === "optchat"
+        ? {
+            getOptChatMemoryPrompt: () =>
+              formatOptChatFrontierPrompt(this.options.store.getOptChatMemorySnapshot(sessionId)),
+            onOptChatZoom: ({ startSeq, endSeq }) =>
+              this.options.store.zoomOptChatMemory(sessionId, startSeq, endSeq),
+            onOptChatSearch: ({ query, limit }) =>
+              this.options.store.searchOptChatEntries(sessionId, query, limit),
+          }
+        : {}),
       onSpawnSubagent: async ({ role, prompt, readOnly }) => {
         if (!openedHarness) {
           throw new Error("Harness not initialized");
@@ -544,8 +584,10 @@ export class KovinHarnessRuntime {
     const state: ManagedHarness = {
       sessionId,
       harness,
+      sandboxExtension,
       rootConversation,
       storage,
+      handleView: () => {},
       detachObserver: () => {},
       seenEntryIds,
       startedToolCalls,
@@ -650,6 +692,7 @@ export class KovinHarnessRuntime {
       }
     };
 
+    state.handleView = handleView;
     const observation = await harness.observeConversation(
       rootConversation.id,
       {
@@ -1204,6 +1247,7 @@ export class KovinHarnessRuntime {
         images: item.images,
         files: item.files,
         mode: "steer",
+        source: item.source,
       });
       item.resolve?.();
       return {
@@ -1341,12 +1385,168 @@ export class KovinHarnessRuntime {
     return { trimmedContent, imageRefs, fileRefs, activatedSkill, submissionContent };
   }
 
+  private async rotateOptChatTurnConversation(
+    managed: ManagedHarness,
+    session: SessionRecord,
+  ): Promise<void> {
+    const latestPage = await managed.rootConversation.entries(
+      { order: "descending" },
+      1,
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+    if (latestPage.items.length === 0) {
+      await managed.rootConversation.configure(
+        {
+          model: {
+            provider: session.provider,
+            modelId: session.modelId,
+          },
+          ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          extensions: [managed.sandboxExtension],
+        },
+        BACKGROUND_CONTEXT,
+      );
+      return;
+    }
+
+    const freshConv = await managed.harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: {
+          model: {
+            provider: session.provider,
+            modelId: session.modelId,
+          },
+          ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          extensions: [managed.sandboxExtension],
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    managed.detachObserver();
+    managed.rootConversation = freshConv;
+    managed.seenEntryIds.clear();
+    managed.startedToolCalls.clear();
+    managed.toolSummaryByCallId.clear();
+
+    const observation = await managed.harness.observeConversation(
+      freshConv.id,
+      {
+        advance: (call) => {
+          if (call.kind === "value") {
+            managed.handleView(call.value, false);
+          }
+        },
+        end: () => {},
+      },
+      BACKGROUND_CONTEXT,
+    );
+    managed.handleView(observation.value, true);
+    managed.detachObserver = () => observation.detach();
+
+    this.options.store.updateSession(session.id, {
+      durableConversationId: String(freshConv.id),
+    });
+  }
+
+  private async foldOptChatBlocksForSeq(sessionId: string, latestSeq: number): Promise<void> {
+    const completedBlocks = listCompletedFoldBlocksAt(latestSeq);
+    for (const block of completedBlocks) {
+      let leftSummary = "";
+      let rightSummary = "";
+      if (block.level === 1) {
+        leftSummary = this.options.store.getOptChatEntry(sessionId, block.leftStart)?.summary ?? "";
+        rightSummary = this.options.store.getOptChatEntry(sessionId, block.rightStart)?.summary ?? "";
+      } else {
+        leftSummary =
+          this.options.store.getOptChatNode(sessionId, block.level - 1, block.leftStart)?.summary ??
+          this.options.store.getOptChatEntry(sessionId, block.leftStart)?.summary ??
+          "";
+        rightSummary =
+          this.options.store.getOptChatNode(sessionId, block.level - 1, block.rightStart)?.summary ??
+          this.options.store.getOptChatEntry(sessionId, block.rightEnd)?.summary ??
+          "";
+      }
+
+      let summary = "";
+      if (this.options.summarizeOptChatPair) {
+        try {
+          summary = (
+            await this.options.summarizeOptChatPair({
+              sessionId,
+              level: block.level,
+              startSeq: block.startSeq,
+              endSeq: block.endSeq,
+              leftSummary,
+              rightSummary,
+            })
+          ).trim();
+        } catch {
+          summary = "";
+        }
+      }
+      if (!summary) {
+        summary = buildFallbackPairSummary(leftSummary, rightSummary);
+      }
+
+      this.options.store.upsertOptChatNode(sessionId, {
+        level: block.level,
+        startSeq: block.startSeq,
+        endSeq: block.endSeq,
+        summary,
+      });
+    }
+  }
+
+  private async recordOptChatTurnAndFold(
+    sessionId: string,
+    userText: string,
+    assistantText: string,
+    source: OptChatEntrySource,
+  ): Promise<void> {
+    if (userText) {
+      const userEntry = this.options.store.appendOptChatEntry(sessionId, {
+        role: "user",
+        content: userText,
+        source,
+      });
+      await this.foldOptChatBlocksForSeq(sessionId, userEntry.seq);
+    }
+    if (assistantText) {
+      const assistantEntry = this.options.store.appendOptChatEntry(sessionId, {
+        role: "assistant",
+        content: assistantText,
+        source,
+      });
+      await this.foldOptChatBlocksForSeq(sessionId, assistantEntry.seq);
+    }
+    const snapshot = this.options.store.getOptChatMemorySnapshot(sessionId);
+    this.options.onEvent?.({
+      id: `optchat_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId,
+      seq: -1,
+      kind: "optchat_memory",
+      payload: {
+        totalEntries: snapshot.totalEntries,
+        totalNodes: snapshot.totalNodes,
+      },
+      createdAt: new Date().toISOString(),
+    });
+  }
+
   private async executeTurn(
     managed: ManagedHarness,
     content: string,
     images: SubmitImageInput[],
     files: SubmitFileInput[],
-    options?: { emitRunningStatus?: boolean; onSettled?: () => void; onFailed?: (err: unknown) => void },
+    options?: {
+      emitRunningStatus?: boolean;
+      source?: OptChatEntrySource;
+      onSettled?: () => void;
+      onFailed?: (err: unknown) => void;
+    },
   ): Promise<{ submissionId: string; settlePromise: Promise<void> }> {
     const sessionId = managed.sessionId;
     managed.activeTurn = true;
@@ -1361,6 +1561,25 @@ export class KovinHarnessRuntime {
 
     const { trimmedContent, imageRefs, fileRefs, activatedSkill, submissionContent } =
       await this.prepareSubmissionInput(sessionId, content, images, files);
+
+    const currentSession = this.options.store.getSession(sessionId);
+    if (currentSession?.sessionMode === "optchat") {
+      await this.rotateOptChatTurnConversation(managed, currentSession);
+      const turnSource = options?.source ?? "web";
+      const fallbackLabel =
+        trimmedContent ||
+        (fileRefs.length > 0
+          ? `[添付ファイル: ${fileRefs.map((f) => f.name).join(", ")}]`
+          : imageRefs.length > 0
+            ? `[添付画像: ${imageRefs.map((i) => i.name).join(", ")}]`
+            : "");
+      managed.optChatTurnBuffer = {
+        source: turnSource,
+        userTexts: fallbackLabel ? [fallbackLabel] : [],
+      };
+    } else {
+      managed.optChatTurnBuffer = undefined;
+    }
 
     managed.pendingUserSubmissions.push({
       displayText: trimmedContent,
@@ -1381,6 +1600,7 @@ export class KovinHarnessRuntime {
       );
     } catch (err) {
       managed.activeTurn = false;
+      managed.optChatTurnBuffer = undefined;
       options?.onFailed?.(err);
       throw err;
     }
@@ -1388,13 +1608,16 @@ export class KovinHarnessRuntime {
     const settlePromise = submission
       .wait(BACKGROUND_CONTEXT)
       .then(async (settled) => {
-        options?.onSettled?.();
         if (!this.options.store.getSession(sessionId)) {
           managed.activeTurn = false;
+          managed.optChatTurnBuffer = undefined;
+          options?.onSettled?.();
           return;
         }
         if (managed.aborted) {
           managed.activeTurn = false;
+          managed.optChatTurnBuffer = undefined;
+          options?.onSettled?.();
           return;
         }
         // Wait for any in-flight mid-turn steers to finish settling before draining queue or going idle
@@ -1403,8 +1626,41 @@ export class KovinHarnessRuntime {
         }
         if (!this.options.store.getSession(sessionId) || managed.aborted) {
           managed.activeTurn = false;
+          managed.optChatTurnBuffer = undefined;
+          options?.onSettled?.();
           return;
         }
+
+        // Persist OptChat turn into append-only binary-tree memory before draining queued follow-ups
+        const optChatBuf = managed.optChatTurnBuffer;
+        managed.optChatTurnBuffer = undefined;
+        if (
+          optChatBuf &&
+          settled.status === "done" &&
+          this.options.store.getSession(sessionId)?.sessionMode === "optchat"
+        ) {
+          let assistantText = "";
+          try {
+            const ctx = await managed.rootConversation.context(BACKGROUND_CONTEXT);
+            assistantText = ctx.messages
+              .filter((m) => m.role === "assistant")
+              .map((m) => redactProxyTokens(extractTextFromContent(m.content).trim()))
+              .filter(Boolean)
+              .join("\n\n");
+          } catch {
+            assistantText = "";
+          }
+          const userText = optChatBuf.userTexts.filter(Boolean).join("\n\n").trim();
+          await this.recordOptChatTurnAndFold(
+            sessionId,
+            userText,
+            assistantText,
+            optChatBuf.source,
+          );
+        }
+
+        options?.onSettled?.();
+
         // Automatically drain the next queued user message without dropping back to idle
         if (managed.queuedMessages.length > 0) {
           const next = managed.queuedMessages.shift()!;
@@ -1412,6 +1668,7 @@ export class KovinHarnessRuntime {
           try {
             await this.executeTurn(managed, next.content, next.images, next.files, {
               emitRunningStatus: false,
+              source: next.source,
               onSettled: next.resolve,
               onFailed: next.reject,
             });
@@ -1438,6 +1695,7 @@ export class KovinHarnessRuntime {
         });
       })
       .catch((err) => {
+        managed.optChatTurnBuffer = undefined;
         options?.onFailed?.(err);
         managed.activeTurn = false;
         if (!this.options.store.getSession(sessionId)) return;
@@ -1474,6 +1732,7 @@ export class KovinHarnessRuntime {
       images?: SubmitImageInput[];
       files?: SubmitFileInput[];
       mode?: MessageDispatchMode;
+      source?: OptChatEntrySource;
     },
   ): Promise<{
     submissionId: string;
@@ -1531,6 +1790,9 @@ export class KovinHarnessRuntime {
             images,
             files,
           );
+          if (managed.optChatTurnBuffer && prepared.trimmedContent) {
+            managed.optChatTurnBuffer.userTexts.push(prepared.trimmedContent);
+          }
           managed.pendingUserSubmissions.push({
             displayText: prepared.trimmedContent,
             images: prepared.imageRefs,
@@ -1606,6 +1868,7 @@ export class KovinHarnessRuntime {
         imageRefs,
         files,
         fileRefs,
+        source: options?.source,
         createdAt: new Date().toISOString(),
         resolve: resolveWaiter,
         reject: rejectWaiter,
@@ -1637,6 +1900,7 @@ export class KovinHarnessRuntime {
       files,
       {
         emitRunningStatus: true,
+        source: options?.source,
       },
     );
 
@@ -1674,6 +1938,7 @@ export class KovinHarnessRuntime {
     const managed = this.managed.get(sessionId);
     if (!managed) return;
     managed.aborted = true;
+    managed.optChatTurnBuffer = undefined;
     if (managed.queuedMessages.length > 0 || managed.pendingSteers.length > 0) {
       const dropped = managed.queuedMessages.splice(0, managed.queuedMessages.length);
       for (const item of dropped) {
@@ -1703,6 +1968,13 @@ export class KovinHarnessRuntime {
     entryId?: number;
     reason?: string;
   }> {
+    if (this.options.store.getSession(sessionId)?.sessionMode === "optchat") {
+      return {
+        compacted: false,
+        reason:
+          "OptChat シングルセッションは毎ターン自動で O(log N) 二分木記憶へ畳み込むため、手動コンパクションは不要です。",
+      };
+    }
     const managed = await this.ensureSessionHarness(sessionId);
     const ctxBefore = await managed.rootConversation.context(BACKGROUND_CONTEXT);
     if (ctxBefore.messages.length < 2) {
@@ -1935,23 +2207,31 @@ export class KovinHarnessRuntime {
     });
   }
 
-  private buildSideChatInstructions(): string {
-    return [
+  private buildSideChatInstructions(session: SessionRecord): string {
+    const base = [
       "You are running inside kovin's parallel Side Chat for the current coding session.",
       "You have inherited the main conversation's context up to its fork point, and your replies NEVER modify the main conversation or its context window.",
-      "Answer directly and concisely from the inherited conversation context whenever sufficient. Only call read-only tools (`read_file`, `list_files`, `load_skill`) if you genuinely need to check a file not already in context.",
+      "Answer directly and concisely from the inherited conversation context whenever sufficient. Only call read-only tools (`read_file`, `list_files`, `load_skill`, `optchat_zoom`, `optchat_search`) if you genuinely need to check a file or past OptChat memory not already in context.",
       "You are strictly read-only: NEVER modify workspace files or run mutating commands.",
       "Respond concisely in the user's language.",
-    ].join("\n");
+    ];
+    if (session.sessionMode === "optchat") {
+      base.push(
+        "",
+        formatOptChatFrontierPrompt(this.options.store.getOptChatMemorySnapshot(session.id)),
+      );
+    }
+    return base.join("\n");
   }
 
-  private async resolveSideChatTools(managed: ManagedHarness) {
+  private async resolveSideChatTools(managed: ManagedHarness, session: SessionRecord) {
     const rootAgent = await managed.rootConversation.agent(BACKGROUND_CONTEXT);
-    return rootAgent.tools.filter((t) =>
-      SIDE_CHAT_READ_ONLY_TOOL_NAMES.includes(
-        t.name as (typeof SIDE_CHAT_READ_ONLY_TOOL_NAMES)[number],
-      ),
-    );
+    const allowed = new Set<string>(SIDE_CHAT_READ_ONLY_TOOL_NAMES);
+    if (session.sessionMode === "optchat") {
+      allowed.add("optchat_zoom");
+      allowed.add("optchat_search");
+    }
+    return rootAgent.tools.filter((t) => allowed.has(t.name));
   }
 
   private async ensureSideChat(
@@ -1968,8 +2248,8 @@ export class KovinHarnessRuntime {
       return managed.sideChat;
     }
 
-    const tools = await this.resolveSideChatTools(managed);
-    const instructions = this.buildSideChatInstructions();
+    const tools = await this.resolveSideChatTools(managed, session);
+    const instructions = this.buildSideChatInstructions(session);
 
     if (managed.sideChat) {
       managed.sideChat.detachObserver();

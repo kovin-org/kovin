@@ -207,6 +207,8 @@ export const kovinConfigSchema = z.object({
        * - "never": disable account linking check
        */
       requireAccountLink: z.enum(["auto", "always", "never"]).default("auto"),
+      /** Route direct messages (DMs) directly into the caller's persistent personal OptChat single session */
+      dmSingleSession: z.boolean().default(true),
     })
     .prefault({}),
   web: z

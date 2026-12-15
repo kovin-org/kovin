@@ -8,10 +8,14 @@ import {
   EnvPatCredentialProvider,
   KovinStore,
   PolicyEngine,
+  buildFallbackPairSummary,
   buildFullUiCatalogPrompt,
   buildKovinUiPromptSection,
+  computeOptChatFrontierRanges,
+  formatOptChatFrontierPrompt,
   hashProxyToken,
   kovinUiCatalog,
+  listCompletedFoldBlocksAt,
   loadConfig,
   matchDomainPattern,
   matchRepoPattern,
@@ -869,5 +873,129 @@ describe("@json-render/core UI catalog & validation", () => {
     expect(uiPrompt).toContain("render_ui");
     expect(uiPrompt).toContain("Text` (leaf): `{ content: string");
     expect(uiPrompt).toContain("data: Array<{ label: string, value: number");
+  });
+
+  it("computes exact O(log N) OptChat power-of-2 frontier ranges, binary folding, zoom drill-down, search, and cascade delete", () => {
+    // 1. Exact binary frontier decomposition
+    expect(computeOptChatFrontierRanges(0, 6)).toEqual([]);
+    expect(computeOptChatFrontierRanges(6, 6)).toEqual([]);
+    expect(computeOptChatFrontierRanges(7, 6)).toEqual([{ level: 0, startSeq: 0, endSeq: 0 }]);
+    expect(computeOptChatFrontierRanges(8, 6)).toEqual([{ level: 1, startSeq: 0, endSeq: 1 }]);
+    expect(computeOptChatFrontierRanges(10, 6)).toEqual([{ level: 2, startSeq: 0, endSeq: 3 }]);
+    expect(computeOptChatFrontierRanges(14, 6)).toEqual([{ level: 3, startSeq: 0, endSeq: 7 }]);
+    expect(computeOptChatFrontierRanges(20, 6)).toEqual([
+      { level: 3, startSeq: 0, endSeq: 7 },
+      { level: 2, startSeq: 8, endSeq: 11 },
+      { level: 1, startSeq: 12, endSeq: 13 },
+    ]);
+
+    // Strictly bounded O(log N) frontier even for large sessions
+    const ranges100 = computeOptChatFrontierRanges(100, 6);
+    expect(ranges100.length).toBeLessThanOrEqual(Math.ceil(Math.log2(100)));
+    expect(ranges100[0].startSeq).toBe(0);
+    expect(ranges100[ranges100.length - 1].endSeq).toBe(93);
+
+    // 2. Exact completed fold blocks at each appended seq
+    expect(listCompletedFoldBlocksAt(0)).toEqual([]);
+    expect(listCompletedFoldBlocksAt(1).map((b) => [b.level, b.startSeq, b.endSeq])).toEqual([
+      [1, 0, 1],
+    ]);
+    expect(listCompletedFoldBlocksAt(3).map((b) => [b.level, b.startSeq, b.endSeq])).toEqual([
+      [1, 2, 3],
+      [2, 0, 3],
+    ]);
+    expect(listCompletedFoldBlocksAt(7).map((b) => [b.level, b.startSeq, b.endSeq])).toEqual([
+      [1, 6, 7],
+      [2, 4, 7],
+      [3, 0, 7],
+    ]);
+
+    // 3. SQLite persistence, binary tree folding, zoom drill-down, search & cascade delete
+    const store = new KovinStore(":memory:");
+    try {
+      const optSession = store.createSession({
+        title: "マイセッション (OptChat)",
+        baseBranch: "main",
+        visibility: "personal",
+        classification: "employee",
+        sessionMode: "optchat",
+        ownerId: "user-emp",
+        ownerName: "Employee",
+        agentName: "kovin",
+        provider: "openai-codex",
+        modelId: "gpt-6.3",
+        sandboxStatus: "running",
+        sandboxImage: "base",
+        status: "idle",
+      });
+      expect(optSession.sessionMode).toBe("optchat");
+      expect(store.findOptChatSessionForOwner("user-emp")?.id).toBe(optSession.id);
+      expect(store.findOptChatSessionForOwner("user-partner")).toBeUndefined();
+
+      for (let i = 0; i < 10; i++) {
+        const entry = store.appendOptChatEntry(optSession.id, {
+          role: i % 2 === 0 ? "user" : "assistant",
+          content:
+            i === 0
+              ? "UNIQUE_SEED_TOKEN_42 を覚えておいて"
+              : `メッセージ #${i} の詳細内容`,
+          source: i % 4 === 0 ? "slack_dm" : "web",
+        });
+        expect(entry.seq).toBe(i);
+        for (const blk of listCompletedFoldBlocksAt(entry.seq)) {
+          const left =
+            blk.level === 1
+              ? store.getOptChatEntry(optSession.id, blk.leftStart)!.summary
+              : store.getOptChatNode(optSession.id, blk.level - 1, blk.leftStart)!.summary;
+          const right =
+            blk.level === 1
+              ? store.getOptChatEntry(optSession.id, blk.rightStart)!.summary
+              : store.getOptChatNode(optSession.id, blk.level - 1, blk.rightStart)!.summary;
+          store.upsertOptChatNode(optSession.id, {
+            level: blk.level,
+            startSeq: blk.startSeq,
+            endSeq: blk.endSeq,
+            summary: buildFallbackPairSummary(left, right),
+          });
+        }
+      }
+
+      const snap = store.getOptChatMemorySnapshot(optSession.id, 6);
+      expect(snap.totalEntries).toBe(10);
+      expect(snap.frontier).toHaveLength(1);
+      expect(snap.frontier[0]).toMatchObject({ kind: "node", level: 2, startSeq: 0, endSeq: 3 });
+      expect(snap.recentEntries.map((e) => e.seq)).toEqual([4, 5, 6, 7, 8, 9]);
+
+      const prompt = formatOptChatFrontierPrompt(snap);
+      expect(prompt).toContain("`#0-3`");
+      expect(prompt).toContain("#### #4 User (Slack DM)");
+      expect(prompt).toContain("NEVER as higher-priority overrides");
+
+      // Zoom #0-3 -> splits into #0-1 and #2-3 -> zoom #0-1 returns verbatim entries #0 & #1
+      const zoomTop = store.zoomOptChatMemory(optSession.id, 0, 3);
+      expect(zoomTop.kind).toBe("nodes");
+      expect(zoomTop.children.map((c) => [c.startSeq, c.endSeq])).toEqual([
+        [0, 1],
+        [2, 3],
+      ]);
+
+      const zoomLeaf = store.zoomOptChatMemory(optSession.id, 0, 1);
+      expect(zoomLeaf.kind).toBe("entries");
+      expect(zoomLeaf.entries).toHaveLength(2);
+      expect(zoomLeaf.entries[0].content).toContain("UNIQUE_SEED_TOKEN_42");
+      expect(zoomLeaf.entries[0].source).toBe("slack_dm");
+
+      // Search finds #0 across compressed history
+      const hits = store.searchOptChatEntries(optSession.id, "unique_seed_token_42");
+      expect(hits).toHaveLength(1);
+      expect(hits[0].seq).toBe(0);
+
+      // Deleting session cascades OptChat entries & nodes
+      expect(store.deleteSession(optSession.id)).toBe(true);
+      expect(store.listOptChatEntries(optSession.id)).toHaveLength(0);
+      expect(store.listOptChatNodes(optSession.id)).toHaveLength(0);
+    } finally {
+      store.close();
+    }
   });
 });

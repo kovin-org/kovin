@@ -3880,4 +3880,224 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(fileTmp, { recursive: true, force: true });
     }
   });
+
+  it("runs OptChat single-session mode with fresh O(log N) per-turn context, binary tree folding, zoom/search tools, and strict personal isolation", async () => {
+    const optTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-optchat-test-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = optTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-opt";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-opt";
+    config.llm.subagentModel = "faux-sub";
+
+    const faux = fauxProvider({
+      provider: "faux-opt",
+      models: [{ id: "faux-main" }, { id: "faux-sub" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const sandboxProvider = new LocalMockSandboxProvider({ rootDir: path.join(optTmp, "sbx") });
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      // 1. POST /api/optchat/session is idempotent per actor and strictly personal + optchat
+      const open1 = await app.request("/api/optchat/session", {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(open1.status).toBe(200);
+      const body1 = (await open1.json()) as {
+        session: { id: string; visibility: string; sessionMode: string; ownerId: string };
+        memory: { totalEntries: number };
+      };
+      expect(body1.session.visibility).toBe("personal");
+      expect(body1.session.sessionMode).toBe("optchat");
+      expect(body1.session.ownerId).toBe("user-employee");
+      expect(body1.memory.totalEntries).toBe(0);
+
+      const open2 = await app.request("/api/optchat/session", {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(open2.status).toBe(200);
+      const body2 = (await open2.json()) as { session: { id: string } };
+      expect(body2.session.id).toBe(body1.session.id);
+
+      // Strict owner isolation: other actors cannot read the OptChat session or its memory APIs
+      const partnerSessionRes = await app.request(`/api/sessions/${body1.session.id}`, {
+        headers: { "x-kovin-actor": "user-partner" },
+      });
+      expect(partnerSessionRes.status).toBe(403);
+      const partnerMemRes = await app.request(`/api/sessions/${body1.session.id}/optchat-memory`, {
+        headers: { "x-kovin-actor": "user-partner" },
+      });
+      expect(partnerMemRes.status).toBe(403);
+      const adminMemRes = await app.request(`/api/sessions/${body1.session.id}/optchat-memory`, {
+        headers: { "x-kovin-actor": "user-me" },
+      });
+      expect(adminMemRes.status).toBe(403);
+
+      // 2. Run 5 turns (10 entries: #0..#9) -> folds power-of-2 tree including level-2 node #0-3
+      const seenUserMessageCounts: number[] = [];
+      const seenTotalMessageCounts: number[] = [];
+      const seenSystemPrompts: string[] = [];
+
+      const captureCtx = (ctx: {
+        systemPrompt?: string;
+        messages: Array<{ role?: string; content?: unknown }>;
+      }) => {
+        seenTotalMessageCounts.push(ctx.messages.length);
+        seenUserMessageCounts.push(ctx.messages.filter((m) => m.role === "user").length);
+        const sysMsgText = ctx.messages
+          .filter((m) => m.role === "system")
+          .map((m) => JSON.stringify(m))
+          .join("\n");
+        seenSystemPrompts.push(`${String(ctx.systemPrompt ?? "")}\n${sysMsgText}`);
+      };
+
+      const captureAndReply =
+        (replyText: string) =>
+        (ctx: { systemPrompt?: string; messages: Array<{ role?: string; content?: unknown }> }) => {
+          captureCtx(ctx);
+          return fauxAssistantMessage(replyText);
+        };
+
+      faux.setResponses([
+        captureAndReply("了解しました。ALPHA_SECRET_KEY=tokyo-99 を記録しました。"),
+        captureAndReply("ターン2: API 設計メモを整理しました。"),
+        captureAndReply("ターン3: テスト方針を確認しました。"),
+        captureAndReply("ターン4: CI の並列化案をまとめました。"),
+        captureAndReply("ターン5: デプロイ手順をメモしました。"),
+        // Turn 6: model inspects compressed frontier #0-3 via optchat_search + optchat_zoom!
+        (ctx) => {
+          captureCtx(ctx as { systemPrompt?: string; messages: Array<{ role?: string; content?: unknown }> });
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("optchat_search", { query: "ALPHA_SECRET_KEY" }),
+              fauxToolCall("optchat_zoom", { startSeq: 0, endSeq: 3 }),
+              fauxToolCall("optchat_zoom", { startSeq: 0, endSeq: 1 }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        },
+        fauxAssistantMessage("最初のキーは ALPHA_SECRET_KEY=tokyo-99 でした。"),
+      ]);
+
+      const prompts = [
+        "ALPHA_SECRET_KEY=tokyo-99 を覚えておいて",
+        "API 設計のメモを残したい",
+        "テスト方針を整理して",
+        "CI の並列化を考えよう",
+        "デプロイ手順を確認して",
+      ];
+      for (const p of prompts) {
+        const res = await app.request(`/api/sessions/${body1.session.id}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+          body: JSON.stringify({ content: p, wait: true }),
+        });
+        expect(res.status).toBe(202);
+      }
+
+      // Every single turn started from a fresh constant-size conversation (1 user message; never linear growth)!
+      expect(seenUserMessageCounts).toEqual([1, 1, 1, 1, 1]);
+      expect(seenTotalMessageCounts.every((c) => c === seenTotalMessageCounts[0])).toBe(true);
+
+      // Verify memory snapshot after 5 turns (10 entries: #0-3 folded into 1 frontier node, #4..#9 verbatim)
+      const memRes = await app.request(`/api/sessions/${body1.session.id}/optchat-memory`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(memRes.status).toBe(200);
+      const mem = (await memRes.json()) as {
+        totalEntries: number;
+        totalNodes: number;
+        frontier: Array<{ level: number; startSeq: number; endSeq: number; summary: string }>;
+        recentEntries: Array<{ seq: number; role: string }>;
+      };
+      expect(mem.totalEntries).toBe(10);
+      expect(mem.totalNodes).toBeGreaterThanOrEqual(7);
+      expect(mem.frontier).toHaveLength(1);
+      expect(mem.frontier[0]).toMatchObject({ level: 2, startSeq: 0, endSeq: 3 });
+      expect(mem.recentEntries.map((e) => e.seq)).toEqual([4, 5, 6, 7, 8, 9]);
+
+      // 3. Turn 6: system prompt contains `#0-3` compressed frontier; model zooms & searches back to #0 verbatim!
+      const turn6Res = await app.request(`/api/sessions/${body1.session.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "最初に覚えたキー何だった？", wait: true }),
+      });
+      expect(turn6Res.status).toBe(202);
+      expect(seenUserMessageCounts[5]).toBe(1);
+      expect(seenTotalMessageCounts[5]).toBe(seenTotalMessageCounts[0]);
+      expect(seenSystemPrompts[5]).toContain("`#0-3`");
+      expect(seenSystemPrompts[5]).toContain("#### #9 Assistant");
+
+      const events = cp.store.listEvents(body1.session.id);
+      const searchToolEnd = events.find(
+        (e) => e.kind === "tool_end" && e.payload.name === "optchat_search",
+      );
+      expect(searchToolEnd?.payload.isError).toBe(false);
+      expect(String(searchToolEnd?.payload.output ?? "")).toContain("#0");
+      expect(String(searchToolEnd?.payload.output ?? "")).toContain("ALPHA_SECRET_KEY=tokyo-99");
+
+      const zoomToolEnds = events.filter(
+        (e) => e.kind === "tool_end" && e.payload.name === "optchat_zoom",
+      );
+      expect(zoomToolEnds).toHaveLength(2);
+      expect(String(zoomToolEnds[0].payload.output ?? "")).toContain("`#0-1`");
+      expect(String(zoomToolEnds[0].payload.output ?? "")).toContain("`#2-3`");
+      expect(String(zoomToolEnds[1].payload.output ?? "")).toContain("ALPHA_SECRET_KEY=tokyo-99");
+
+      // 4. HTTP zoom & search endpoints return exact results
+      const zoomApiRes = await app.request(
+        `/api/sessions/${body1.session.id}/optchat-memory/zoom?start=0&end=3`,
+        { headers: { "x-kovin-actor": "user-employee" } },
+      );
+      expect(zoomApiRes.status).toBe(200);
+      const zoomApiBody = (await zoomApiRes.json()) as {
+        kind: string;
+        children: Array<{ startSeq: number; endSeq: number }>;
+      };
+      expect(zoomApiBody.kind).toBe("nodes");
+      expect(zoomApiBody.children.map((c) => [c.startSeq, c.endSeq])).toEqual([
+        [0, 1],
+        [2, 3],
+      ]);
+
+      const searchApiRes = await app.request(
+        `/api/sessions/${body1.session.id}/optchat-memory/search?q=tokyo-99`,
+        { headers: { "x-kovin-actor": "user-employee" } },
+      );
+      expect(searchApiRes.status).toBe(200);
+      const searchApiBody = (await searchApiRes.json()) as { hits: Array<{ seq: number }> };
+      expect(searchApiBody.hits.some((h) => h.seq === 0)).toBe(true);
+
+      // 5. Team session of the SAME owner still CANNOT read the personal OptChat session!
+      const teamSess = await cp.createSession(
+        {
+          id: "user-employee",
+          name: "Employee",
+          role: "employee",
+          classifications: ["public", "partner", "employee"],
+        },
+        { title: "Team Session", visibility: "team", classification: "employee" },
+      );
+      const visibleToTeam = cp.listPastSessionsForSession(teamSess.id, {});
+      expect(visibleToTeam.some((s) => s.id === body1.session.id)).toBe(false);
+    } finally {
+      await cp.stop();
+      fs.rmSync(optTmp, { recursive: true, force: true });
+    }
+  });
 });

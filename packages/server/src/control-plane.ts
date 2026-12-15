@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Models } from "@earendil-works/pi-ai";
+import { contentText, type Models } from "@earendil-works/pi-ai";
 import {
   DevPersonaAuthProvider,
   EnvPatCredentialProvider,
@@ -23,6 +23,10 @@ import {
   type KovinConfig,
   type McpServerStatus,
   type MessageDispatchMode,
+  type OptChatEntrySource,
+  type OptChatMemorySnapshot,
+  type OptChatSearchHit,
+  type OptChatZoomResult,
   type SandboxProvider,
   type ScheduledJobRecord,
   type ScheduledJobRunRecord,
@@ -504,6 +508,35 @@ export class KovinControlPlane {
       readSessionTranscript: (sessionId, params) =>
         this.readSessionTranscriptForSession(sessionId, params),
       searchPastSessions: (sessionId, params) => this.searchPastSessionsForSession(sessionId, params),
+      summarizeOptChatPair: async ({ level, startSeq, endSeq, leftSummary, rightSummary }) => {
+        const providerId = this.config.llm.subagentProvider || this.config.llm.defaultProvider;
+        const modelId = this.config.llm.subagentModel || this.config.llm.defaultModel;
+        // Never consume scripted test responses from faux providers
+        if (!providerId || providerId.toLowerCase().startsWith("faux")) {
+          return "";
+        }
+        const model = this.models.getModel(providerId, modelId);
+        if (!model) return "";
+        const auth = await this.models.checkAuth(providerId).catch(() => undefined);
+        if (!auth) return "";
+        const reply = await this.models.completeSimple(
+          model,
+          {
+            systemPrompt:
+              "You summarize two adjacent conversation memory blocks into ONE dense, factual line (<= 220 chars, in the user's language) preserving file paths, repo names, decisions, errors, and identifiers so an AI agent knows whether to zoom in later. Output ONLY the summary line.",
+            messages: [
+              {
+                role: "user",
+                content: `Combine memory blocks for #${startSeq}-${endSeq} (tree level ${level}):\n[Left]\n${leftSummary}\n\n[Right]\n${rightSummary}`,
+                timestamp: Date.now(),
+              },
+            ],
+          },
+          { maxTokens: 160 },
+        );
+        if (reply.stopReason === "error") return "";
+        return contentText(reply.content).replace(/\s+/g, " ").trim().slice(0, 260);
+      },
       onEvent: (evt) => {
         this.broadcast(evt.sessionId, evt);
       },
@@ -600,6 +633,7 @@ export class KovinControlPlane {
             appToken,
             store: this.store,
             webUiBaseUrl,
+            dmSingleSession: this.config.slack.dmSingleSession,
             requireAccountLink: this.isSlackAccountLinkRequired(),
             resolveLinkedActor: (slackUserId) => this.resolveLinkedSlackActor(slackUserId),
             createLinkChallenge: async (input) => this.createSlackLinkChallenge(input),
@@ -643,8 +677,9 @@ export class KovinControlPlane {
     for (const adapter of this.triggerAdapters) {
       await adapter.start({
         createSession: (req) => this.createSessionFromTrigger(req),
-        sendMessage: (sid, actor, content, images) =>
-          this.sendMessage(actor, sid, content, { images }).then(() => {}),
+        getOrCreateOptChatSession: (actor, opts) => this.getOrCreateOptChatSession(actor, opts),
+        sendMessage: (sid, actor, content, images, opts) =>
+          this.sendMessage(actor, sid, content, { images, source: opts?.source }).then(() => {}),
         respondToUiAction: (sid, actor, input) =>
           this.respondToUiAction(actor, sid, input).then((res) => ({
             alreadyAnswered: res.alreadyAnswered,
@@ -1080,6 +1115,8 @@ export class KovinControlPlane {
       authProvider: this.authProvider.name,
       sandboxProvider: this.sandboxProvider.name,
       slackConnected: this.slackConnected,
+      slackDmSingleSession: this.config.slack.dmSingleSession,
+      optChatSessionId: this.store.findOptChatSessionForOwner(actor.id)?.id,
       writeScope: this.config.policy.writeScope,
       classifications: this.policyEngine.listClassifications(),
       allowedRepos: this.policyEngine.getAllowedRepos(),
@@ -1607,6 +1644,150 @@ export class KovinControlPlane {
     });
   }
 
+  /**
+   * Return (or lazily create) the caller's persistent personal OptChat single session.
+   * Strictly owner-isolated (`visibility: "personal"`, `sessionMode: "optchat"`, Org-wide workspace).
+   */
+  async getOrCreateOptChatSession(
+    actor: Actor,
+    options?: {
+      classification?: ClassificationId;
+      provider?: string;
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+    },
+  ): Promise<SessionRecord> {
+    const existing = this.store.findOptChatSessionForOwner(actor.id);
+    if (existing) {
+      if (!this.policyEngine.canViewSession(actor, existing)) {
+        throw new PolicyDeniedError("Actor is not permitted to access this OptChat session.");
+      }
+      if (existing.status === "closed") {
+        this.store.updateSession(existing.id, { status: "idle" });
+      }
+      try {
+        await this.ensureSandboxForSession(existing.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.updateSession(existing.id, { sandboxStatus: "error" });
+        this.store.appendEvent(existing.id, "error", {
+          stage: "sandbox_resume",
+          message,
+        });
+      }
+      return this.store.getSession(existing.id)!;
+    }
+
+    // Choose requested classification if authorized; otherwise actor's highest cleared classification
+    let classification: ClassificationId;
+    if (options?.classification?.trim()) {
+      classification = this.resolveAuthorizedClassification(actor, options.classification);
+    } else {
+      const sorted = [...actor.classifications].sort(
+        (a, b) =>
+          (this.policyEngine.getClassification(b)?.level ?? 0) -
+          (this.policyEngine.getClassification(a)?.level ?? 0),
+      );
+      classification = sorted[0] ?? "partner";
+    }
+
+    const decision = this.policyEngine.canCreateSession(actor, {
+      visibility: "personal",
+      classification,
+      repo: undefined,
+    });
+    this.store.recordAuditLog({
+      actorId: actor.id,
+      action: "session.create",
+      target: `optchat:personal:${classification}:(org-wide)`,
+      allowed: decision.allowed,
+      reason: decision.reason,
+    });
+    if (!decision.allowed) {
+      throw new PolicyDeniedError(decision.reason ?? "OptChat session creation denied by policy");
+    }
+
+    const resolvedProvider = options?.provider?.trim() || this.config.llm.defaultProvider;
+    const resolvedModelId = options?.modelId?.trim() || this.config.llm.defaultModel;
+    if (options?.provider?.trim() || options?.modelId?.trim()) {
+      const check = await validateModelSelection(this.models, resolvedProvider, resolvedModelId);
+      if (!check.ok) {
+        throw new BadRequestError(check.reason);
+      }
+    }
+    const resolvedThinkingLevel = resolveEffectiveThinkingLevel(
+      this.models,
+      resolvedProvider,
+      resolvedModelId,
+      options?.thinkingLevel ?? this.config.llm.defaultThinkingLevel,
+    );
+
+    const session = this.store.createSession({
+      title: "マイセッション (OptChat)",
+      repo: undefined,
+      baseBranch: "main",
+      visibility: "personal",
+      classification,
+      sessionMode: "optchat",
+      ownerId: actor.id,
+      ownerName: actor.name,
+      agentName: "kovin",
+      provider: resolvedProvider,
+      modelId: resolvedModelId,
+      thinkingLevel: resolvedThinkingLevel,
+      sandboxStatus: "creating",
+      sandboxImage: "base",
+      status: "idle",
+    });
+
+    try {
+      await this.ensureSandboxForSession(session.id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.store.updateSession(session.id, { sandboxStatus: "error", status: "failed" });
+      this.store.appendEvent(session.id, "error", {
+        stage: "sandbox_create",
+        message,
+      });
+    }
+
+    return this.store.getSession(session.id)!;
+  }
+
+  getOptChatMemory(actor: Actor, sessionId: string): OptChatMemorySnapshot {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (session.sessionMode !== "optchat") {
+      throw new BadRequestError("Session is not in OptChat single-session mode.");
+    }
+    return this.store.getOptChatMemorySnapshot(sessionId);
+  }
+
+  zoomOptChatMemory(
+    actor: Actor,
+    sessionId: string,
+    startSeq: number,
+    endSeq: number,
+  ): OptChatZoomResult {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (session.sessionMode !== "optchat") {
+      throw new BadRequestError("Session is not in OptChat single-session mode.");
+    }
+    return this.store.zoomOptChatMemory(sessionId, startSeq, endSeq);
+  }
+
+  searchOptChatMemory(
+    actor: Actor,
+    sessionId: string,
+    query: string,
+    limit?: number,
+  ): OptChatSearchHit[] {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (session.sessionMode !== "optchat") {
+      throw new BadRequestError("Session is not in OptChat single-session mode.");
+    }
+    return this.store.searchOptChatEntries(sessionId, query, limit);
+  }
+
   getSessionDetail(actor: Actor, sessionId: string) {
     const session = this.requireViewAccess(actor, sessionId);
     const contextWindow = resolveModelContextWindow(
@@ -1661,6 +1842,9 @@ export class KovinControlPlane {
       forkParent,
       forkChildren,
       sideChat: this.buildSideChatSnapshot(session),
+      ...(session.sessionMode === "optchat"
+        ? { optChatMemory: this.store.getOptChatMemorySnapshot(sessionId) }
+        : {}),
       supportedThinkingLevels: resolveSupportedThinkingLevels(
         this.models,
         session.provider,
@@ -2057,6 +2241,7 @@ export class KovinControlPlane {
       images?: UserImageAttachmentInput[];
       files?: UserTextFileAttachmentInput[];
       mode?: MessageDispatchMode;
+      source?: OptChatEntrySource;
     },
   ) {
     const session = this.requireViewAccess(actor, sessionId);
@@ -2076,6 +2261,7 @@ export class KovinControlPlane {
       images: savedImages,
       files: savedFiles,
       mode: options?.mode,
+      source: options?.source,
     });
   }
 
@@ -2133,6 +2319,7 @@ export class KovinControlPlane {
     await this.sendMessage(actor, sessionId, replyText, {
       wait: options?.wait,
       mode: "steer",
+      source: input.source === "slack" ? "slack_dm" : "web",
     });
     return { alreadyAnswered: false, actionEvent };
   }

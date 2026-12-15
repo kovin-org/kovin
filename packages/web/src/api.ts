@@ -5,6 +5,9 @@ import type {
   KovinMeta,
   McpServerStatus,
   MessageDispatchMode,
+  OptChatMemorySnapshot,
+  OptChatSearchHit,
+  OptChatZoomResult,
   QueuedMessageRecord,
   ScheduledJobRecord,
   ScheduledJobRunRecord,
@@ -150,6 +153,58 @@ export function fetchSessionSkills(
 ): Promise<SessionSkillsResponse> {
   return request<SessionSkillsResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/skills`,
+    actorId,
+  );
+}
+
+export function openOptChatSession(
+  actorId: string,
+): Promise<{ session: SessionRecord; memory: OptChatMemorySnapshot }> {
+  return request<{ session: SessionRecord; memory: OptChatMemorySnapshot }>(
+    "/api/optchat/session",
+    actorId,
+    { method: "POST" },
+  );
+}
+
+export function fetchOptChatMemory(
+  actorId: string,
+  sessionId: string,
+): Promise<OptChatMemorySnapshot> {
+  return request<OptChatMemorySnapshot>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/optchat-memory`,
+    actorId,
+  );
+}
+
+export function zoomOptChatMemory(
+  actorId: string,
+  sessionId: string,
+  startSeq: number,
+  endSeq: number,
+): Promise<OptChatZoomResult> {
+  const qs = new URLSearchParams({
+    start: String(startSeq),
+    end: String(endSeq),
+  });
+  return request<OptChatZoomResult>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/optchat-memory/zoom?${qs.toString()}`,
+    actorId,
+  );
+}
+
+export function searchOptChatMemory(
+  actorId: string,
+  sessionId: string,
+  query: string,
+  limit = 15,
+): Promise<{ query: string; hits: OptChatSearchHit[] }> {
+  const qs = new URLSearchParams({
+    q: query,
+    limit: String(limit),
+  });
+  return request<{ query: string; hits: OptChatSearchHit[] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/optchat-memory/search?${qs.toString()}`,
     actorId,
   );
 }

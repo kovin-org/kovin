@@ -122,12 +122,64 @@ export interface SlackChannelsResponse {
   error?: string;
 }
 
+export type SessionMode = "standard" | "optchat";
+
+export type OptChatEntrySource = "web" | "slack_dm";
+
+export interface OptChatEntryRecord {
+  sessionId: string;
+  seq: number;
+  role: "user" | "assistant";
+  content: string;
+  source: OptChatEntrySource;
+  summary: string;
+  createdAt: string;
+}
+
+export interface OptChatFrontierItem {
+  kind: "node" | "leaf";
+  level: number;
+  startSeq: number;
+  endSeq: number;
+  summary: string;
+  createdAt: string;
+  role?: "user" | "assistant";
+  source?: OptChatEntrySource;
+}
+
+export interface OptChatMemorySnapshot {
+  totalEntries: number;
+  totalNodes: number;
+  recentWindow: number;
+  frontier: OptChatFrontierItem[];
+  recentEntries: OptChatEntryRecord[];
+}
+
+export interface OptChatZoomResult {
+  startSeq: number;
+  endSeq: number;
+  summary?: string;
+  kind: "nodes" | "entries";
+  children: OptChatFrontierItem[];
+  entries: OptChatEntryRecord[];
+}
+
+export interface OptChatSearchHit {
+  seq: number;
+  role: "user" | "assistant";
+  source: OptChatEntrySource;
+  createdAt: string;
+  snippet: string;
+}
+
 export interface KovinMeta {
   actor: Actor;
   actors: Actor[];
   authProvider: string;
   sandboxProvider: string;
   slackConnected?: boolean;
+  slackDmSingleSession?: boolean;
+  optChatSessionId?: string;
   writeScope?: "all" | "session-repo" | "classification";
   classifications: ClassificationInfo[];
   allowedRepos: string[];
@@ -153,6 +205,7 @@ export interface SessionRecord {
   workingBranch?: string;
   visibility: "personal" | "team";
   classification: string;
+  sessionMode?: SessionMode;
   ownerId: string;
   ownerName: string;
   agentName: string;
@@ -196,6 +249,7 @@ export interface SessionEventRecord {
     | "queue"
     | "compaction"
     | "compaction_status"
+    | "optchat_memory"
     | "policy_audit"
     | "error";
   payload: Record<string, unknown>;
@@ -225,6 +279,7 @@ export interface ForkChildSummary {
   status: SessionRecord["status"];
   visibility: "personal" | "team";
   classification: string;
+  sessionMode?: SessionMode;
   ownerId: string;
   ownerName: string;
   provider: string;
@@ -547,5 +602,6 @@ export interface SessionDetail {
   forkParent?: ForkParentSummary;
   forkChildren?: ForkChildSummary[];
   sideChat?: SideChatSnapshot;
+  optChatMemory?: OptChatMemorySnapshot;
   supportedThinkingLevels?: ThinkingLevel[];
 }

@@ -634,6 +634,13 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     return c.json({ ok: true, removed });
   });
 
+  app.post("/api/optchat/session", async (c) => {
+    const actor = c.get("actor");
+    const session = await controlPlane.getOrCreateOptChatSession(actor);
+    const memory = controlPlane.getOptChatMemory(actor, session.id);
+    return c.json({ session, memory });
+  });
+
   app.get("/api/sessions", (c) => {
     const actor = c.get("actor");
     return c.json(controlPlane.listVisibleSessionsWithUsage(actor));
@@ -674,6 +681,39 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const actor = c.get("actor");
     const result = await controlPlane.getSessionSkills(actor, c.req.param("id"));
     return c.json(result);
+  });
+
+  app.get("/api/sessions/:id/optchat-memory", (c) => {
+    const actor = c.get("actor");
+    return c.json(controlPlane.getOptChatMemory(actor, c.req.param("id")));
+  });
+
+  app.get("/api/sessions/:id/optchat-memory/zoom", (c) => {
+    const actor = c.get("actor");
+    const startRaw = c.req.query("start");
+    const endRaw = c.req.query("end");
+    const start = Number(startRaw);
+    const end = Number(endRaw ?? startRaw);
+    if (
+      startRaw === undefined ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      end < 0
+    ) {
+      throw new BadRequestError("Valid non-negative integer query parameters `start` and `end` are required.");
+    }
+    return c.json(
+      controlPlane.zoomOptChatMemory(actor, c.req.param("id"), Math.floor(start), Math.floor(end)),
+    );
+  });
+
+  app.get("/api/sessions/:id/optchat-memory/search", (c) => {
+    const actor = c.get("actor");
+    const q = c.req.query("q") ?? "";
+    const limit = Number(c.req.query("limit") ?? "15") || 15;
+    const hits = controlPlane.searchOptChatMemory(actor, c.req.param("id"), q, limit);
+    return c.json({ query: q.trim(), hits });
   });
 
   app.post("/api/sessions/:id/messages", async (c) => {

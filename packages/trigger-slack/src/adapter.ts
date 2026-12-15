@@ -135,6 +135,8 @@ export interface SlackTriggerAdapterOptions {
     classification: string;
     isDm: boolean;
   }): Actor;
+  /** When true, Slack DMs route directly into each user's persistent personal OptChat single session */
+  dmSingleSession?: boolean;
   /** When true, Slack users must complete one-time SSO account linking before starting/continuing sessions */
   requireAccountLink?: boolean;
   /** Look up the linked SSO Actor for a Slack user ID */
@@ -1061,6 +1063,84 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         isDm: decision.visibility === "personal",
       });
 
+    // Direct Slack DM -> personal OptChat single session binding (unified memory with Web UI)
+    if (
+      isDm &&
+      this.options.dmSingleSession &&
+      this.handlers.getOrCreateOptChatSession
+    ) {
+      const dmExternalKey = `dm:${channelId}`;
+      const hadDmBinding = Boolean(
+        this.options.store.getTriggerBindingByKey("slack", dmExternalKey),
+      );
+      const replyThreadTs = event.thread_ts ?? "";
+      try {
+        const session = await this.handlers.getOrCreateOptChatSession(actor, {
+          classification: effectiveClassification,
+        });
+
+        this.options.store.upsertTriggerBinding({
+          adapter: "slack",
+          externalKey: dmExternalKey,
+          sessionId: session.id,
+          metadata: {
+            channelId,
+            threadTs: replyThreadTs,
+            isOptChatDm: true,
+            channelName: channelInfo.name,
+            classificationReason: effectiveReason,
+          },
+        });
+        this.lastTriggerMessageTs.set(session.id, { channel: channelId, ts: messageTs });
+
+        this.options.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: actor.id,
+          action: "slack.optchat_dm",
+          target: channelId,
+          allowed: true,
+          reason: `OptChat DM (${effectiveClassification}): ${effectiveReason}`,
+        });
+
+        if (!hadDmBinding) {
+          const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(session.id)}`;
+          await this.api.postMessage({
+            channel: channelId,
+            threadTs: replyThreadTs || undefined,
+            text: `∞ マイセッション (OptChat) に接続しました · Web UI: ${sessionUrl}`,
+            blocks: [
+              {
+                type: "context",
+                elements: [
+                  {
+                    type: "mrkdwn",
+                    text: `∞ *マイセッション (OptChat)* に接続しました（Web UI と同じ記憶ツリーを共有） · <${sessionUrl}|Web UI で開く>`,
+                  },
+                ],
+              },
+            ],
+          });
+        }
+
+        await this.handlers.sendMessage(
+          session.id,
+          actor,
+          prompt,
+          images.length > 0 ? images : undefined,
+          { source: "slack_dm" },
+        );
+        return { sessionId: session.id };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.api.postMessage({
+          channel: channelId,
+          threadTs: replyThreadTs || undefined,
+          text: `⚠️ OptChat セッションへの送信に失敗しました: ${msg}`,
+        });
+        return {};
+      }
+    }
+
     try {
       const session = await this.handlers.createSession({
         prompt,
@@ -1171,14 +1251,19 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       const buttonId = parsedVal.buttonId || parsedId.buttonId;
       const posted = this.postedUiMessages.get(uiId);
 
-      // Resolve session via cached UI message map or Slack thread binding (survives restarts)
-      const binding = threadTs
-        ? this.options.store.getTriggerBindingByKey("slack", `${channelId}:${threadTs}`)
-        : undefined;
+      // Resolve session via cached UI message map, Slack thread binding, or OptChat DM binding (survives restarts)
+      const binding =
+        (threadTs
+          ? this.options.store.getTriggerBindingByKey("slack", `${channelId}:${threadTs}`)
+          : undefined) ??
+        this.options.store.getTriggerBindingByKey("slack", `dm:${channelId}`);
       const sessionId = posted?.sessionId ?? binding?.sessionId;
       if (!sessionId) continue;
       const session = this.options.store.getSession(sessionId);
       if (!session) continue;
+      if (binding?.metadata.isOptChatDm) {
+        this.lastTriggerMessageTs.set(session.id, { channel: channelId, ts: messageTs ?? "" });
+      }
 
       let senderName = payload.user?.name || payload.user?.username || slackUserId;
       try {
@@ -1291,8 +1376,17 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
 
     const channel = String(binding.metadata.channelId ?? "");
     const threadTs = String(binding.metadata.threadTs ?? "");
+    const isOptChatDm = Boolean(binding.metadata.isOptChatDm);
     const isPendingRoutineRoot = !threadTs && binding.metadata.source === "routine";
-    if (!channel || (!threadTs && !isPendingRoutineRoot)) return;
+    if (!channel || (!threadTs && !isPendingRoutineRoot && !isOptChatDm)) return;
+
+    // For persistent OptChat DM bindings, only mirror turns that originated from Slack DM
+    // (always allow ui_action updates so previously posted Slack button cards mark resolved).
+    if (isOptChatDm && event.kind !== "ui_action" && !this.lastTriggerMessageTs.has(sessionId)) {
+      return;
+    }
+
+    const effectiveThreadTs = threadTs || undefined;
 
     if (event.kind === "assistant") {
       const rawText = String(event.payload.text ?? "");
@@ -1334,7 +1428,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       }
 
       for (const chunk of splitSlackText(formatted)) {
-        await this.api.postMessage({ channel, threadTs, text: chunk });
+        await this.api.postMessage({ channel, threadTs: effectiveThreadTs, text: chunk });
       }
       return;
     }
@@ -1387,13 +1481,13 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       return;
     }
 
-    await this.deliverBoundEvent(sessionId, channel, threadTs, event);
+    await this.deliverBoundEvent(sessionId, channel, effectiveThreadTs, event);
   }
 
   private async deliverBoundEvent(
     sessionId: string,
     channel: string,
-    threadTs: string,
+    threadTs: string | undefined,
     event: SessionEventRecord,
   ): Promise<void> {
     if (event.kind === "ui") {
@@ -1655,16 +1749,27 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       return;
     }
 
-    if (event.kind === "status" && event.payload.status === "idle") {
+    if (
+      event.kind === "status" &&
+      (event.payload.status === "idle" || event.payload.status === "failed")
+    ) {
       const lastMsg = this.lastTriggerMessageTs.get(sessionId);
       if (lastMsg) {
         this.lastTriggerMessageTs.delete(sessionId);
-        void this.api
-          .removeReaction({ channel: lastMsg.channel, timestamp: lastMsg.ts, name: "eyes" })
-          .catch(() => {});
-        void this.api
-          .addReaction({ channel: lastMsg.channel, timestamp: lastMsg.ts, name: "white_check_mark" })
-          .catch(() => {});
+        if (lastMsg.ts) {
+          void this.api
+            .removeReaction({ channel: lastMsg.channel, timestamp: lastMsg.ts, name: "eyes" })
+            .catch(() => {});
+          if (event.payload.status === "idle") {
+            void this.api
+              .addReaction({
+                channel: lastMsg.channel,
+                timestamp: lastMsg.ts,
+                name: "white_check_mark",
+              })
+              .catch(() => {});
+          }
+        }
       }
     }
   }
