@@ -2,9 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
 import { KovinStore } from "@kovin/core";
 import { LocalMockSandboxProvider } from "@kovin/sandbox-docker";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { KovinHarnessRuntime } from "./index.js";
 
 describe("@kovin/harness with @earendil-works/pi-durable", () => {
@@ -59,18 +60,22 @@ describe("@kovin/harness with @earendil-works/pi-durable", () => {
     // 2. Root calls spawn_subagent
     // 3. Subagent answers with review summary
     // 4. Root returns final response
+    const systemPrompts: string[] = [];
     faux.setResponses([
-      fauxAssistantMessage(
-        [
-          fauxToolCall("write_file", { path: "src/app.ts", content: "export const v = 1;\n" }),
-          fauxToolCall("write_artifact", {
-            path: "verification.md",
-            title: "Verification Log",
-            content: "# Verified\nAll green.",
-          }),
-        ],
-        { stopReason: "toolUse" },
-      ),
+      (context) => {
+        systemPrompts.push(getCurrentSystemPrompt(context.messages));
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("write_file", { path: "src/app.ts", content: "export const v = 1;\n" }),
+            fauxToolCall("write_artifact", {
+              path: "verification.md",
+              title: "Verification Log",
+              content: "# Verified\nAll green.",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      },
       fauxAssistantMessage(
         [
           fauxToolCall("spawn_subagent", {
@@ -98,6 +103,7 @@ describe("@kovin/harness with @earendil-works/pi-durable", () => {
 
     let runtime2: KovinHarnessRuntime | undefined;
     try {
+      vi.setSystemTime(new Date("2030-04-30T23:59:00Z"));
       await runtime1.submitMessage(session.id, "Implement app.ts and have reviewer check it", { wait: true });
 
       expect(await sandboxProvider.readFile(sbx.id, "src/app.ts")).toContain("export const v = 1;");
@@ -128,7 +134,11 @@ describe("@kovin/harness with @earendil-works/pi-durable", () => {
       // Simulate Control Plane process crash/restart by closing runtime1 and reopening from SQLite
       await runtime1.closeAll();
 
-      faux.setResponses([fauxAssistantMessage("Resumed from durable SQLite successfully!")]);
+      vi.setSystemTime(new Date("2030-05-01T00:01:00Z"));
+      faux.setResponses([(context) => {
+        systemPrompts.push(getCurrentSystemPrompt(context.messages));
+        return fauxAssistantMessage("Resumed from durable SQLite successfully!");
+      }]);
 
       runtime2 = new KovinHarnessRuntime({
         dataDir: tmpDir,
@@ -147,7 +157,11 @@ describe("@kovin/harness with @earendil-works/pi-durable", () => {
       await runtime2.submitMessage(session.id, "Are you still there after restart?", { wait: true });
       const restoredMessagesAfter = await runtime2.getTranscriptMessages(session.id);
       expect(restoredMessagesAfter.length).toBeGreaterThan(restoredMessagesBefore.length);
+      expect(systemPrompts[0]).toContain("Current date (UTC): 2030-04-30");
+      expect(systemPrompts[1]).toContain("Current date (UTC): 2030-05-01");
+      expect(systemPrompts[1]).not.toContain("Current date (UTC): 2030-04-30");
     } finally {
+      vi.useRealTimers();
       await runtime1.closeAll();
       await runtime2?.closeAll();
       store.close();
