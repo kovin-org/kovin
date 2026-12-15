@@ -207,6 +207,7 @@ export interface QueuedMessageRecord {
   sessionId: string;
   content: string;
   images: UserImageRef[];
+  files?: UserFileRef[];
   createdAt: string;
 }
 
@@ -386,6 +387,20 @@ export interface UserImageRef {
   name: string;
   mimeType: string;
   sizeBytes: number;
+}
+
+export interface UserTextFileAttachmentInput {
+  name: string;
+  mimeType?: string;
+  content: string;
+}
+
+export interface UserFileRef {
+  path: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  lineCount: number;
 }
 
 export type DiffScope = "branch" | "working";

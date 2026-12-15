@@ -7,9 +7,12 @@ import {
   FolderOpen,
   GitBranch,
   GitCompare,
+  GitPullRequest,
+  MessageSquarePlus,
   Play,
   RefreshCw,
   Search,
+  Sparkles,
 } from "lucide-react";
 import {
   fetchWorkspaceChanges,
@@ -123,6 +126,8 @@ export function WorkspaceChangesPanel({
   refreshNonce,
   onOpenDiff,
   onOpenFile,
+  onMentionFile,
+  onQuickPrompt,
   onError,
 }: {
   actorId: string;
@@ -131,6 +136,8 @@ export function WorkspaceChangesPanel({
   refreshNonce: number;
   onOpenDiff: (diff: WorkspaceFileDiffResponse) => void;
   onOpenFile: (file: WorkspaceFileContentResponse) => void;
+  onMentionFile?: (workspacePath: string) => void;
+  onQuickPrompt?: (prompt: string) => void;
   onError: (message: string) => void;
 }) {
   const [mode, setMode] = useState<"diff" | "files">("diff");
@@ -401,6 +408,36 @@ export function WorkspaceChangesPanel({
                         </span>
                       )}
                     </div>
+                    {onQuickPrompt && (repo.files.length > 0 || repo.aheadCount > 0) && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = repo.repoPath === "." ? "現在の変更" : `\`${repo.repoPath}\` の変更`;
+                            onQuickPrompt(
+                              `/unslop ${target}（${repo.branch} vs ${repo.baseRef}）を清掃・テスト検証して、問題なければ PR を作成してください。`,
+                            );
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/12 px-2 py-1 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/22"
+                        >
+                          <GitPullRequest className="h-3 w-3 shrink-0" />
+                          <span>/unslop して PR 作成</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = repo.repoPath === "." ? "現在の差分" : `\`${repo.repoPath}\` の差分`;
+                            onQuickPrompt(
+                              `/review ${target}（${repo.branch} vs ${repo.baseRef}）をレビューして、バグや改善点があれば指摘してください。`,
+                            );
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-indigo-500/40 bg-indigo-500/12 px-2 py-1 text-[10px] font-medium text-indigo-200 transition hover:bg-indigo-500/22"
+                        >
+                          <Sparkles className="h-3 w-3 shrink-0" />
+                          <span>差分レビュー</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {repo.files.length === 0 ? (
@@ -413,47 +450,62 @@ export function WorkspaceChangesPanel({
                         const { dir, name } = splitPathParts(file.path);
                         const isOpening = openingPath === file.workspacePath;
                         return (
-                          <button
+                          <div
                             key={file.path}
-                            type="button"
-                            disabled={isOpening}
-                            onClick={() => void handleClickDiffFile(repo.repoPath, file)}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition hover:bg-slate-800/60 disabled:opacity-50"
+                            className="group flex items-center gap-1 pr-1.5 transition hover:bg-slate-800/60"
                           >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span
-                                className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border font-mono text-[10px] font-bold ${statusBadgeStyle(file.status)}`}
-                              >
-                                {file.status}
-                              </span>
-                              <div className="min-w-0">
-                                <div className="truncate font-mono text-[11px] font-medium text-slate-100">
-                                  {name}
-                                </div>
-                                {dir && (
-                                  <div className="truncate font-mono text-[10px] text-slate-500">
-                                    {dir}
+                            <button
+                              type="button"
+                              disabled={isOpening}
+                              onClick={() => void handleClickDiffFile(repo.repoPath, file)}
+                              className="flex min-w-0 flex-1 items-center justify-between gap-2 px-2.5 py-2 text-left disabled:opacity-50"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border font-mono text-[10px] font-bold ${statusBadgeStyle(file.status)}`}
+                                >
+                                  {file.status}
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="truncate font-mono text-[11px] font-medium text-slate-100">
+                                    {name}
                                   </div>
+                                  {dir && (
+                                    <div className="truncate font-mono text-[10px] text-slate-500">
+                                      {dir}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="shrink-0 font-mono text-[10px]">
+                                {file.isBinary ? (
+                                  <span className="text-slate-500">bin</span>
+                                ) : file.untracked ? (
+                                  <span className="text-emerald-400">new</span>
+                                ) : (
+                                  <>
+                                    {file.additions > 0 && (
+                                      <span className="text-emerald-400">+{file.additions}</span>
+                                    )}{" "}
+                                    {file.deletions > 0 && (
+                                      <span className="text-rose-400">-{file.deletions}</span>
+                                    )}
+                                  </>
                                 )}
                               </div>
-                            </div>
-                            <div className="shrink-0 font-mono text-[10px]">
-                              {file.isBinary ? (
-                                <span className="text-slate-500">bin</span>
-                              ) : file.untracked ? (
-                                <span className="text-emerald-400">new</span>
-                              ) : (
-                                <>
-                                  {file.additions > 0 && (
-                                    <span className="text-emerald-400">+{file.additions}</span>
-                                  )}{" "}
-                                  {file.deletions > 0 && (
-                                    <span className="text-rose-400">-{file.deletions}</span>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                          </button>
+                            </button>
+                            {onMentionFile && (
+                              <button
+                                type="button"
+                                title={`\`${file.workspacePath}\` への修正指示をチャット欄へ入力`}
+                                aria-label={`${file.path} に修正指示`}
+                                onClick={() => onMentionFile(file.workspacePath)}
+                                className="shrink-0 rounded-md p-1 text-slate-500 opacity-70 transition hover:bg-indigo-500/20 hover:text-indigo-200 group-hover:opacity-100"
+                              >
+                                <MessageSquarePlus className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
                         );
                       })}
                     </div>

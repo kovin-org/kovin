@@ -19,6 +19,7 @@ import type {
   ThinkingLevel,
   UsageAnalyticsResponse,
   UserImageAttachmentInput,
+  UserTextFileAttachmentInput,
   WorkspaceChangesResponse,
   WorkspaceFileContentResponse,
   WorkspaceFileDiffResponse,
@@ -182,6 +183,7 @@ export function createSession(
     thinkingLevel?: ThinkingLevel;
     initialPrompt?: string;
     images?: UserImageAttachmentInput[];
+    files?: UserTextFileAttachmentInput[];
   },
 ): Promise<{ session: SessionRecord }> {
   return request<{ session: SessionRecord }>("/api/sessions", actorId, {
@@ -219,6 +221,7 @@ export function sendMessage(
   content: string,
   images?: UserImageAttachmentInput[],
   mode?: MessageDispatchMode,
+  files?: UserTextFileAttachmentInput[],
 ): Promise<{
   submissionId: string;
   queued?: boolean;
@@ -242,6 +245,7 @@ export function sendMessage(
       body: JSON.stringify({
         content,
         ...(images && images.length > 0 ? { images } : {}),
+        ...(files && files.length > 0 ? { files } : {}),
         ...(mode ? { mode } : {}),
       }),
     },

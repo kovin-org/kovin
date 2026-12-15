@@ -28,6 +28,7 @@ import {
   Minimize2,
   MoreHorizontal,
   PanelRight,
+  Paperclip,
   Plug,
   RefreshCw,
   Repeat,
@@ -61,6 +62,7 @@ import {
   fetchSessionDetail,
   fetchSessionSkills,
   fetchSessions,
+  fetchWorkspaceFiles,
   forkSession,
   readArtifact,
   readWorkspaceFile,
@@ -73,7 +75,12 @@ import {
   updateSessionThinkingLevel,
 } from "./api.ts";
 import type { KovinUiActionEventPayload, KovinUiSpec } from "@kovin/core/ui-catalog";
-import { CodeView, DiffView } from "./DiffView.tsx";
+import { CodeView, DiffView, type SelectedCodeLine } from "./DiffView.tsx";
+import {
+  FileMentionMenu,
+  applyAtFileMention,
+  getAtFileMentionContext,
+} from "./FileMentionMenu.tsx";
 import { GenerativeUiCard } from "./GenerativeUi.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
@@ -106,10 +113,13 @@ import type {
   SideChatMessageRecord,
   SideChatSnapshot,
   ThinkingLevel,
+  UserFileRef,
   UserImageAttachmentInput,
   UserImageRef,
+  UserTextFileAttachmentInput,
   WorkspaceFileContentResponse,
   WorkspaceFileDiffResponse,
+  WorkspaceFileEntry,
 } from "./types.ts";
 
 type RightTab = "overview" | "changes" | "sidechat";
@@ -262,12 +272,59 @@ function summarizeToolGroupNames(items: TimelineToolDoneItem[]): string {
 
 const MAX_USER_IMAGES = 4;
 const MAX_USER_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_USER_FILES = 4;
+const MAX_USER_TEXT_FILE_BYTES = 200 * 1024;
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   "image/png",
   "image/jpeg",
   "image/webp",
   "image/gif",
 ]);
+const ALLOWED_TEXT_FILE_EXTS = new Set([
+  ".log",
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".csv",
+  ".tsv",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".rb",
+  ".php",
+  ".sql",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ps1",
+  ".xml",
+  ".html",
+  ".css",
+  ".scss",
+  ".diff",
+  ".patch",
+  ".ini",
+  ".conf",
+  ".cfg",
+  ".env",
+  ".example",
+  ".graphql",
+  ".proto",
+]);
+const ATTACHMENT_INPUT_ACCEPT =
+  "image/png,image/jpeg,image/webp,image/gif,.log,.txt,.md,.json,.jsonl,.yaml,.yml,.toml,.csv,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sql,.sh,.ps1,.diff,.patch,.xml,.html,.css,text/*";
 
 interface DraftImage {
   id: string;
@@ -276,6 +333,15 @@ interface DraftImage {
   dataBase64: string;
   previewUrl: string;
   sizeBytes: number;
+}
+
+interface DraftTextFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  content: string;
+  sizeBytes: number;
+  lineCount: number;
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -287,63 +353,146 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-async function readImagesFromFiles(
+function readFileAsUtf8Text(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error ?? new Error("ファイルの読み込みに失敗しました"));
+    reader.readAsText(file, "utf-8");
+  });
+}
+
+function isSupportedTextFile(file: File): boolean {
+  const mime = file.type.toLowerCase();
+  if (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/xml" ||
+    mime === "application/javascript" ||
+    mime === "application/x-yaml" ||
+    mime === "application/yaml"
+  ) {
+    return true;
+  }
+  const lowerName = file.name.toLowerCase();
+  const dotIdx = lowerName.lastIndexOf(".");
+  if (dotIdx >= 0 && ALLOWED_TEXT_FILE_EXTS.has(lowerName.slice(dotIdx))) {
+    return true;
+  }
+  return false;
+}
+
+async function readAttachmentsFromFiles(
   fileList: FileList | File[],
-  currentCount: number,
-): Promise<{ accepted: DraftImage[]; error: string | null }> {
+  currentImageCount: number,
+  currentFileCount: number,
+): Promise<{
+  acceptedImages: DraftImage[];
+  acceptedFiles: DraftTextFile[];
+  error: string | null;
+}> {
   const files = Array.from(fileList);
-  const accepted: DraftImage[] = [];
+  const acceptedImages: DraftImage[] = [];
+  const acceptedFiles: DraftTextFile[] = [];
   const errors: string[] = [];
-  let remaining = Math.max(0, MAX_USER_IMAGES - currentCount);
+  let remainingImages = Math.max(0, MAX_USER_IMAGES - currentImageCount);
+  let remainingFiles = Math.max(0, MAX_USER_FILES - currentFileCount);
 
   for (const file of files) {
-    if (remaining <= 0) {
-      errors.push(`画像は1メッセージにつき最大 ${MAX_USER_IMAGES} 枚まで添付できます。`);
-      break;
-    }
     const mime = file.type.toLowerCase();
-    if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
-      errors.push(`「${file.name || "画像"}」は未対応形式です（PNG / JPEG / WebP / GIF のみ対応）。`);
+    if (ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+      if (remainingImages <= 0) {
+        errors.push(`画像は1メッセージにつき最大 ${MAX_USER_IMAGES} 枚まで添付できます。`);
+        continue;
+      }
+      if (file.size === 0) {
+        errors.push(`「${file.name || "画像"}」は空のファイルです。`);
+        continue;
+      }
+      if (file.size > MAX_USER_IMAGE_BYTES) {
+        errors.push(`「${file.name || "画像"}」が上限（5 MB）を超えています。`);
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const commaIdx = dataUrl.indexOf(",");
+        const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        const ext =
+          mime === "image/jpeg"
+            ? "jpg"
+            : mime === "image/webp"
+              ? "webp"
+              : mime === "image/gif"
+                ? "gif"
+                : "png";
+        acceptedImages.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name?.trim() || `screenshot-${Date.now()}.${ext}`,
+          mimeType: mime,
+          dataBase64,
+          previewUrl: dataUrl,
+          sizeBytes: file.size,
+        });
+        remainingImages -= 1;
+      } catch {
+        errors.push(`「${file.name || "画像"}」の読み込みに失敗しました。`);
+      }
       continue;
     }
-    if (file.size === 0) {
-      errors.push(`「${file.name || "画像"}」は空のファイルです。`);
+
+    if (isSupportedTextFile(file)) {
+      if (remainingFiles <= 0) {
+        errors.push(`テキスト・ログファイルは1メッセージにつき最大 ${MAX_USER_FILES} 件まで添付できます。`);
+        continue;
+      }
+      if (file.size === 0) {
+        errors.push(`「${file.name || "ファイル"}」は空のファイルです。`);
+        continue;
+      }
+      if (file.size > MAX_USER_TEXT_FILE_BYTES) {
+        errors.push(`「${file.name || "ファイル"}」が上限（200 KB）を超えています。`);
+        continue;
+      }
+      try {
+        const content = await readFileAsUtf8Text(file);
+        if (content.includes("\u0000")) {
+          errors.push(`「${file.name}」はバイナリ形式のため添付できません。`);
+          continue;
+        }
+        acceptedFiles.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name?.trim() || `log-${Date.now()}.txt`,
+          mimeType: mime || "text/plain",
+          content,
+          sizeBytes: file.size,
+          lineCount: content.split(/\r?\n/).length,
+        });
+        remainingFiles -= 1;
+      } catch {
+        errors.push(`「${file.name || "ファイル"}」の読み込みに失敗しました。`);
+      }
       continue;
     }
-    if (file.size > MAX_USER_IMAGE_BYTES) {
-      errors.push(`「${file.name || "画像"}」が上限（5 MB）を超えています。`);
-      continue;
-    }
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      const commaIdx = dataUrl.indexOf(",");
-      const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-      const ext =
-        mime === "image/jpeg"
-          ? "jpg"
-          : mime === "image/webp"
-            ? "webp"
-            : mime === "image/gif"
-              ? "gif"
-              : "png";
-      accepted.push({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name: file.name?.trim() || `screenshot-${Date.now()}.${ext}`,
-        mimeType: mime,
-        dataBase64,
-        previewUrl: dataUrl,
-        sizeBytes: file.size,
-      });
-      remaining -= 1;
-    } catch {
-      errors.push(`「${file.name || "画像"}」の読み込みに失敗しました。`);
-    }
+
+    errors.push(
+      `「${file.name || "ファイル"}」は未対応形式です（画像 PNG/JPEG/WebP/GIF またはログ・テキスト・コードファイルに対応）。`,
+    );
   }
 
   return {
-    accepted,
+    acceptedImages,
+    acceptedFiles,
     error: errors.length > 0 ? errors[0] : null,
   };
+}
+
+function toFileInputs(drafts: DraftTextFile[]): UserTextFileAttachmentInput[] | undefined {
+  if (drafts.length === 0) return undefined;
+  return drafts.map((d) => ({
+    name: d.name,
+    mimeType: d.mimeType,
+    content: d.content,
+  }));
 }
 
 function extractClipboardImageFiles(data: DataTransfer | null): File[] {
@@ -552,6 +701,7 @@ export default function App() {
   const [updatingThinkingLevel, setUpdatingThinkingLevel] = useState<boolean>(false);
   const [newPrompt, setNewPrompt] = useState("");
   const [newImages, setNewImages] = useState<DraftImage[]>([]);
+  const [newFiles, setNewFiles] = useState<DraftTextFile[]>([]);
   const [newDragOver, setNewDragOver] = useState(false);
   const [showModelPopover, setShowModelPopover] = useState(false);
   const [showSessionMenu, setShowSessionMenu] = useState(false);
@@ -562,7 +712,9 @@ export default function App() {
 
   // Composer state
   const [composerText, setComposerText] = useState("");
+  const [composerCursorPos, setComposerCursorPos] = useState(0);
   const [composerImages, setComposerImages] = useState<DraftImage[]>([]);
+  const [composerFiles, setComposerFiles] = useState<DraftTextFile[]>([]);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [compactingSession, setCompactingSession] = useState(false);
@@ -570,12 +722,26 @@ export default function App() {
   const [newSlashDismissed, setNewSlashDismissed] = useState(false);
   const [composerSlashIdx, setComposerSlashIdx] = useState(0);
   const [composerSlashDismissed, setComposerSlashDismissed] = useState(false);
+  const [atMenuIdx, setAtMenuIdx] = useState(0);
+  const [atMenuDismissed, setAtMenuDismissed] = useState(false);
+  const [workspaceFileIndex, setWorkspaceFileIndex] = useState<{
+    sessionId: string;
+    nonce: number;
+    loaded: boolean;
+    sandboxPaused: boolean;
+    entries: WorkspaceFileEntry[];
+  } | null>(null);
+  const [workspaceFilesLoading, setWorkspaceFilesLoading] = useState(false);
+  const [diffModalLine, setDiffModalLine] = useState<SelectedCodeLine | null>(null);
+  const [diffModalInstruction, setDiffModalInstruction] = useState("");
+  const [diffModalSending, setDiffModalSending] = useState(false);
 
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const newFileInputRef = useRef<HTMLInputElement | null>(null);
   const newPromptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerFileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const diffModalInputRef = useRef<HTMLInputElement | null>(null);
 
   const openSession = useCallback((sid: string, replace = false) => {
     setShowCreate(false);
@@ -584,6 +750,8 @@ export default function App() {
     setShowModelPopover(false);
     setSessionLoadError(null);
     setComposerImages([]);
+    setComposerFiles([]);
+    setWorkspaceFileIndex(null);
     setSelectedId(sid);
     syncRoutePath(`/sessions/${encodeURIComponent(sid)}`, replace);
   }, []);
@@ -1134,6 +1302,12 @@ export default function App() {
     [activeSkillCatalog, composerText],
   );
 
+  const composerAtMention = useMemo(() => {
+    const entries =
+      selectedId && workspaceFileIndex?.sessionId === selectedId ? workspaceFileIndex.entries : [];
+    return getAtFileMentionContext(composerText, composerCursorPos, entries);
+  }, [composerText, composerCursorPos, selectedId, workspaceFileIndex]);
+
   useEffect(() => {
     setNewSlashIdx(0);
     setNewSlashDismissed(false);
@@ -1143,6 +1317,61 @@ export default function App() {
     setComposerSlashIdx(0);
     setComposerSlashDismissed(false);
   }, [composerText]);
+
+  useEffect(() => {
+    setAtMenuIdx(0);
+    setAtMenuDismissed(false);
+  }, [composerAtMention.active, composerAtMention.query]);
+
+  // Lazily index workspace files only when the user invokes `@` in the composer
+  const workspaceFileIndexRef = useRef(workspaceFileIndex);
+  workspaceFileIndexRef.current = workspaceFileIndex;
+  useEffect(() => {
+    if (!composerAtMention.active || !selectedId) return;
+    const current = workspaceFileIndexRef.current;
+    if (
+      current &&
+      current.sessionId === selectedId &&
+      current.nonce === changesRefreshNonce
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setWorkspaceFilesLoading(true);
+    void fetchWorkspaceFiles(effectiveActor, selectedId, { dir: ".", wake: false })
+      .then((res) => {
+        if (cancelled) return;
+        setWorkspaceFileIndex({
+          sessionId: selectedId,
+          nonce: changesRefreshNonce,
+          loaded: res.loaded,
+          sandboxPaused: !res.loaded,
+          entries: res.entries,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setWorkspaceFileIndex({
+          sessionId: selectedId,
+          nonce: changesRefreshNonce,
+          loaded: false,
+          sandboxPaused: true,
+          entries: [],
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setWorkspaceFilesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [composerAtMention.active, selectedId, effectiveActor, changesRefreshNonce]);
+
+  // Reset Diff/File modal inline instruction state whenever modal opens/switches file
+  useEffect(() => {
+    setDiffModalLine(null);
+    setDiffModalInstruction("");
+  }, [workspaceModal]);
 
   const openSkillsModal = useCallback((skillQuery?: string) => {
     setInitialSkillFocus(skillQuery ?? null);
@@ -1500,27 +1729,97 @@ export default function App() {
   }
 
   async function handleAddNewImages(files: FileList | File[]) {
-    const { accepted, error } = await readImagesFromFiles(files, newImages.length);
+    const { acceptedImages, acceptedFiles, error } = await readAttachmentsFromFiles(
+      files,
+      newImages.length,
+      newFiles.length,
+    );
     if (error) setCreateError(error);
-    else if (accepted.length > 0) setCreateError(null);
-    if (accepted.length > 0) {
-      setNewImages((prev) => [...prev, ...accepted].slice(0, MAX_USER_IMAGES));
+    else if (acceptedImages.length > 0 || acceptedFiles.length > 0) setCreateError(null);
+    if (acceptedImages.length > 0) {
+      setNewImages((prev) => [...prev, ...acceptedImages].slice(0, MAX_USER_IMAGES));
+    }
+    if (acceptedFiles.length > 0) {
+      setNewFiles((prev) => [...prev, ...acceptedFiles].slice(0, MAX_USER_FILES));
     }
   }
 
   async function handleAddComposerImages(files: FileList | File[]) {
-    const { accepted, error } = await readImagesFromFiles(files, composerImages.length);
+    const { acceptedImages, acceptedFiles, error } = await readAttachmentsFromFiles(
+      files,
+      composerImages.length,
+      composerFiles.length,
+    );
     if (error) setGlobalError(error);
-    if (accepted.length > 0) {
-      setComposerImages((prev) => [...prev, ...accepted].slice(0, MAX_USER_IMAGES));
+    if (acceptedImages.length > 0) {
+      setComposerImages((prev) => [...prev, ...acceptedImages].slice(0, MAX_USER_IMAGES));
+    }
+    if (acceptedFiles.length > 0) {
+      setComposerFiles((prev) => [...prev, ...acceptedFiles].slice(0, MAX_USER_FILES));
+    }
+  }
+
+  const handleMentionFileInComposer = useCallback((workspacePath: string) => {
+    setComposerText((prev) => {
+      const next = prev.trim() ? `${prev.trimEnd()} \`${workspacePath}\` ` : `\`${workspacePath}\` `;
+      setComposerCursorPos(next.length);
+      return next;
+    });
+    setShowMobileInspector(false);
+    window.setTimeout(() => composerTextareaRef.current?.focus(), 0);
+  }, []);
+
+  const handleQuickPromptInComposer = useCallback((promptText: string) => {
+    setComposerText(promptText);
+    setComposerCursorPos(promptText.length);
+    setComposerSlashDismissed(true);
+    setShowMobileInspector(false);
+    window.setTimeout(() => composerTextareaRef.current?.focus(), 0);
+  }, []);
+
+  async function handleSendDiffModalInstruction(e?: React.FormEvent) {
+    e?.preventDefault();
+    if (!workspaceModal || !selectedId || diffModalSending) return;
+    const rawNote = diffModalInstruction.trim();
+    if (!rawNote) return;
+    const targetPath =
+      workspaceModal.kind === "diff"
+        ? workspaceModal.data.workspacePath
+        : workspaceModal.data.path;
+    const locationTag = diffModalLine
+      ? `\`${targetPath}:L${diffModalLine.line}\``
+      : `\`${targetPath}\``;
+    const content = `${locationTag} についての修正指示:\n${rawNote}`;
+
+    setDiffModalSending(true);
+    try {
+      const dispatchMode = detail?.session.status === "running" ? "steer" : undefined;
+      const res = await sendMessage(effectiveActor, selectedId, content, undefined, dispatchMode);
+      if (Array.isArray(res.queue) || Array.isArray(res.pendingSteers)) {
+        setDetail((prev) =>
+          prev && prev.session.id === selectedId
+            ? {
+                ...prev,
+                ...(Array.isArray(res.queue) ? { queuedMessages: res.queue } : {}),
+                ...(Array.isArray(res.pendingSteers) ? { pendingSteers: res.pendingSteers } : {}),
+              }
+            : prev,
+        );
+      }
+      setWorkspaceModal(null);
+      setShowMobileInspector(false);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiffModalSending(false);
     }
   }
 
   async function handleCreateSubmit(e?: React.FormEvent) {
     e?.preventDefault();
     if (creating) return;
-    if (!newPrompt.trim() && newImages.length === 0 && !newRepo.trim()) {
-      setCreateError("指示または画像を入力してください。");
+    if (!newPrompt.trim() && newImages.length === 0 && newFiles.length === 0 && !newRepo.trim()) {
+      setCreateError("指示または添付ファイルを入力してください。");
       return;
     }
     setCreateError(null);
@@ -1538,11 +1837,13 @@ export default function App() {
           selectedModelThinkingLevels.length > 0 ? newThinkingLevel : undefined,
         initialPrompt: newPrompt.trim() || undefined,
         images: toImageInputs(newImages),
+        files: toFileInputs(newFiles),
       });
       setShowModelPopover(false);
       setNewRepo("");
       setNewPrompt("");
       setNewImages([]);
+      setNewFiles([]);
       const updated = await fetchSessions(effectiveActor);
       setSessions(updated.sessions);
       if (updated.usageBySession) setUsageBySession(updated.usageBySession);
@@ -1578,15 +1879,26 @@ export default function App() {
 
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
-    if (!selectedId || (!composerText.trim() && composerImages.length === 0) || sending) return;
+    if (
+      !selectedId ||
+      (!composerText.trim() && composerImages.length === 0 && composerFiles.length === 0) ||
+      sending
+    ) {
+      return;
+    }
     const text = composerText.trim();
     const pendingImages = composerImages;
+    const pendingFiles = composerFiles;
 
     // `/btw <question>` shortcut: route directly to parallel Side Chat without touching main conversation
-    const btwMatch = pendingImages.length === 0 ? text.match(/^\/btw(?:\s+([\s\S]*))?$/i) : null;
+    const btwMatch =
+      pendingImages.length === 0 && pendingFiles.length === 0
+        ? text.match(/^\/btw(?:\s+([\s\S]*))?$/i)
+        : null;
     if (btwMatch) {
       const question = (btwMatch[1] ?? "").trim();
       setComposerText("");
+      setComposerCursorPos(0);
       setRightTab("sidechat");
       setShowMobileInspector(true);
       if (!question) return;
@@ -1606,7 +1918,9 @@ export default function App() {
     }
 
     setComposerText("");
+    setComposerCursorPos(0);
     setComposerImages([]);
+    setComposerFiles([]);
     setSending(true);
     try {
       const dispatchMode = detail?.session.status === "running" ? "steer" : undefined;
@@ -1616,6 +1930,7 @@ export default function App() {
         text,
         toImageInputs(pendingImages),
         dispatchMode,
+        toFileInputs(pendingFiles),
       );
       if (Array.isArray(res.queue) || Array.isArray(res.pendingSteers)) {
         setDetail((prev) =>
@@ -1641,6 +1956,7 @@ export default function App() {
     } catch (err) {
       setComposerText(text);
       setComposerImages(pendingImages);
+      setComposerFiles(pendingFiles);
       setGlobalError(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
@@ -2318,7 +2634,7 @@ export default function App() {
                   <input
                     ref={newFileInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    accept={ATTACHMENT_INPUT_ACCEPT}
                     multiple
                     className="hidden"
                     onChange={(e) => {
@@ -2379,12 +2695,12 @@ export default function App() {
                         void handleCreateSubmit();
                       }
                     }}
-                    placeholder="例: /bugfix ログインが落ちる原因を調べて直して（先頭に / でスキル補完・スクショの Ctrl+V / D&D 添付も可）"
+                    placeholder="例: /bugfix ログインが落ちる原因を調べて直して（/ でスキル補完・画像やログファイルの D&D 添付も可）"
                     className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-sm leading-relaxed text-white placeholder:text-slate-500 focus:outline-none"
                   />
 
-                  {newImages.length > 0 && (
-                    <div className="flex flex-wrap gap-2 px-4 pb-3">
+                  {(newImages.length > 0 || newFiles.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-2 px-4 pb-3">
                       {newImages.map((img) => (
                         <div
                           key={img.id}
@@ -2408,26 +2724,55 @@ export default function App() {
                           </button>
                         </div>
                       ))}
+                      {newFiles.map((f) => (
+                        <div
+                          key={f.id}
+                          className="inline-flex max-w-xs items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-200"
+                          title={`${f.name} (${f.lineCount} 行 · ${Math.max(1, Math.round(f.sizeBytes / 1024))} KB)`}
+                        >
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                          <span className="truncate font-mono">{f.name}</span>
+                          <span className="shrink-0 text-[10px] text-slate-500">
+                            {f.lineCount}行
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNewFiles((prev) => prev.filter((item) => item.id !== f.id))
+                            }
+                            aria-label={`${f.name} を削除`}
+                            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-600/30 hover:text-rose-200"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
 
                   {/* Compact inline controls bar */}
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t border-slate-800/80 bg-slate-950/50 px-3 py-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {/* Image attach button */}
+                      {/* Image & text/log attach button */}
                       <button
                         type="button"
                         onClick={() => newFileInputRef.current?.click()}
-                        disabled={newImages.length >= MAX_USER_IMAGES}
-                        title={`画像を添付（最大 ${MAX_USER_IMAGES} 枚・各 5MB まで / Ctrl+V・D&D対応）`}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40 ${
-                          newImages.length > 0
+                        disabled={
+                          newImages.length >= MAX_USER_IMAGES && newFiles.length >= MAX_USER_FILES
+                        }
+                        title={`画像・ログ・テキストファイルを添付（画像最大${MAX_USER_IMAGES}枚・テキスト最大${MAX_USER_FILES}件 / Ctrl+V・D&D対応）`}
+                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40 ${
+                          newImages.length + newFiles.length > 0
                             ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-300"
                             : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
                         }`}
                       >
-                        <ImageIcon className="h-3 w-3" />
-                        <span>{newImages.length > 0 ? `画像 (${newImages.length}/${MAX_USER_IMAGES})` : "画像"}</span>
+                        <Paperclip className="h-3 w-3" />
+                        <span>
+                          {newImages.length + newFiles.length > 0
+                            ? `添付 (${newImages.length + newFiles.length})`
+                            : "添付"}
+                        </span>
                       </button>
 
                       {/* Visibility toggle pill */}
@@ -2652,7 +2997,10 @@ export default function App() {
                       disabled={
                         creating ||
                         usableProviders.length === 0 ||
-                        (!newPrompt.trim() && newImages.length === 0 && !newRepo.trim())
+                        (!newPrompt.trim() &&
+                          newImages.length === 0 &&
+                          newFiles.length === 0 &&
+                          !newRepo.trim())
                       }
                       className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 disabled:opacity-40"
                     >
@@ -3025,6 +3373,11 @@ export default function App() {
                             (img) => img && typeof img.path === "string",
                           )
                         : [];
+                      const userFiles = Array.isArray(evt.payload.files)
+                        ? (evt.payload.files as UserFileRef[]).filter(
+                            (f) => f && typeof f.path === "string",
+                          )
+                        : [];
                       return (
                         <div key={evt.id} className="flex justify-end">
                           <div
@@ -3088,6 +3441,39 @@ export default function App() {
                                     </button>
                                   );
                                 })}
+                              </div>
+                            )}
+                            {userFiles.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {userFiles.map((f, idx) => (
+                                  <button
+                                    key={`${f.path}-${idx}`}
+                                    type="button"
+                                    onClick={() => {
+                                      void readArtifact(effectiveActor, detail.session.id, f.path)
+                                        .then((res) =>
+                                          setArtifactModal({
+                                            kind: "text",
+                                            path: f.path,
+                                            content: res.content,
+                                          }),
+                                        )
+                                        .catch((err) =>
+                                          setGlobalError(
+                                            err instanceof Error ? err.message : String(err),
+                                          ),
+                                        );
+                                    }}
+                                    title={`${f.name} (${f.lineCount} 行 · ${Math.max(1, Math.round((f.sizeBytes || 0) / 1024))} KB) — クリックで内容を確認`}
+                                    className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-indigo-300/35 bg-indigo-950/45 px-2 py-1 text-[11px] text-indigo-100 transition hover:border-white/60 hover:bg-indigo-950/70"
+                                  >
+                                    <FileText className="h-3.5 w-3.5 shrink-0 text-sky-200" />
+                                    <span className="truncate font-mono">{f.name}</span>
+                                    <span className="shrink-0 text-[10px] text-indigo-200/75">
+                                      {f.lineCount}行
+                                    </span>
+                                  </button>
+                                ))}
                               </div>
                             )}
                             {text && <div className="whitespace-pre-wrap">{text}</div>}
@@ -3490,7 +3876,7 @@ export default function App() {
                 <input
                   ref={composerFileInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  accept={ATTACHMENT_INPUT_ACCEPT}
                   multiple
                   className="hidden"
                   onChange={(e) => {
@@ -3584,8 +3970,8 @@ export default function App() {
                     </div>
                   )}
 
-                  {composerImages.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
+                  {(composerImages.length > 0 || composerFiles.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-2">
                       {composerImages.map((img) => (
                         <div
                           key={img.id}
@@ -3609,6 +3995,29 @@ export default function App() {
                           </button>
                         </div>
                       ))}
+                      {composerFiles.map((f) => (
+                        <div
+                          key={f.id}
+                          className="inline-flex max-w-xs items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-200"
+                          title={`${f.name} (${f.lineCount} 行 · ${Math.max(1, Math.round(f.sizeBytes / 1024))} KB)`}
+                        >
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                          <span className="truncate font-mono">{f.name}</span>
+                          <span className="shrink-0 text-[10px] text-slate-500">
+                            {f.lineCount}行
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setComposerFiles((prev) => prev.filter((item) => item.id !== f.id))
+                            }
+                            aria-label={`${f.name} を削除`}
+                            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-600/30 hover:text-rose-200"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
 
@@ -3621,9 +4030,48 @@ export default function App() {
                           activeIndex={composerSlashIdx}
                           onHoverIndex={setComposerSlashIdx}
                           onSelect={(skill) => {
-                            setComposerText(`/${skill.slug} `);
+                            const next = `/${skill.slug} `;
+                            setComposerText(next);
+                            setComposerCursorPos(next.length);
                             setComposerSlashDismissed(true);
                             composerTextareaRef.current?.focus();
+                          }}
+                        />
+                      )}
+                    {!(
+                      composerSlash.active &&
+                      !composerSlashDismissed &&
+                      composerSlash.items.length > 0
+                    ) &&
+                      composerAtMention.active &&
+                      !atMenuDismissed && (
+                        <FileMentionMenu
+                          items={composerAtMention.items}
+                          activeIndex={atMenuIdx}
+                          loading={workspaceFilesLoading}
+                          sandboxPaused={Boolean(
+                            selectedId &&
+                              workspaceFileIndex?.sessionId === selectedId &&
+                              workspaceFileIndex.sandboxPaused,
+                          )}
+                          query={composerAtMention.query}
+                          onHoverIndex={setAtMenuIdx}
+                          onSelect={(entry) => {
+                            const { nextText, nextCursor } = applyAtFileMention(
+                              composerText,
+                              composerAtMention,
+                              entry.path,
+                            );
+                            setComposerText(nextText);
+                            setComposerCursorPos(nextCursor);
+                            setAtMenuDismissed(true);
+                            window.setTimeout(() => {
+                              const el = composerTextareaRef.current;
+                              if (el) {
+                                el.focus();
+                                el.setSelectionRange(nextCursor, nextCursor);
+                              }
+                            }, 0);
                           }}
                         />
                       )}
@@ -3631,7 +4079,16 @@ export default function App() {
                       ref={composerTextareaRef}
                       rows={2}
                       value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
+                      onChange={(e) => {
+                        setComposerText(e.target.value);
+                        setComposerCursorPos(e.target.selectionStart ?? e.target.value.length);
+                      }}
+                      onClick={(e) => {
+                        setComposerCursorPos(e.currentTarget.selectionStart ?? composerText.length);
+                      }}
+                      onKeyUp={(e) => {
+                        setComposerCursorPos(e.currentTarget.selectionStart ?? composerText.length);
+                      }}
                       onPaste={(e) => {
                         const files = extractClipboardImageFiles(e.clipboardData);
                         if (files.length > 0) {
@@ -3642,11 +4099,11 @@ export default function App() {
                         }
                       }}
                       onKeyDown={(e) => {
-                        const menuVisible =
+                        const slashMenuVisible =
                           composerSlash.active &&
                           !composerSlashDismissed &&
                           composerSlash.items.length > 0;
-                        if (menuVisible) {
+                        if (slashMenuVisible) {
                           if (e.key === "ArrowDown") {
                             e.preventDefault();
                             setComposerSlashIdx(
@@ -3673,12 +4130,66 @@ export default function App() {
                             const chosen =
                               composerSlash.items[composerSlashIdx] ?? composerSlash.items[0];
                             if (chosen) {
-                              setComposerText(`/${chosen.slug} `);
+                              const next = `/${chosen.slug} `;
+                              setComposerText(next);
+                              setComposerCursorPos(next.length);
                               setComposerSlashDismissed(true);
                             }
                             return;
                           }
                         }
+
+                        const atMenuVisible =
+                          !slashMenuVisible && composerAtMention.active && !atMenuDismissed;
+                        if (atMenuVisible) {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setAtMenuDismissed(true);
+                            return;
+                          }
+                          if (composerAtMention.items.length > 0) {
+                            if (e.key === "ArrowDown") {
+                              e.preventDefault();
+                              setAtMenuIdx(
+                                (prev) => (prev + 1) % composerAtMention.items.length,
+                              );
+                              return;
+                            }
+                            if (e.key === "ArrowUp") {
+                              e.preventDefault();
+                              setAtMenuIdx(
+                                (prev) =>
+                                  (prev - 1 + composerAtMention.items.length) %
+                                  composerAtMention.items.length,
+                              );
+                              return;
+                            }
+                            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                              e.preventDefault();
+                              const chosen =
+                                composerAtMention.items[atMenuIdx] ?? composerAtMention.items[0];
+                              if (chosen) {
+                                const { nextText, nextCursor } = applyAtFileMention(
+                                  composerText,
+                                  composerAtMention,
+                                  chosen.path,
+                                );
+                                setComposerText(nextText);
+                                setComposerCursorPos(nextCursor);
+                                setAtMenuDismissed(true);
+                                window.setTimeout(() => {
+                                  const el = composerTextareaRef.current;
+                                  if (el) {
+                                    el.focus();
+                                    el.setSelectionRange(nextCursor, nextCursor);
+                                  }
+                                }, 0);
+                              }
+                              return;
+                            }
+                          }
+                        }
+
                         if (e.key === "Enter" && !e.shiftKey) {
                           e.preventDefault();
                           void handleSend();
@@ -3686,8 +4197,8 @@ export default function App() {
                       }}
                       placeholder={
                         detail.session.status === "running"
-                          ? "実行中に軌道修正できます（次のタイミングで割り込み反映 · Enter で送信）..."
-                          : "続けてメッセージを送信 (/ でスキル補完 · Enter で送信 · Shift+Enter で改行)..."
+                          ? "実行中に軌道修正できます（@ でファイル指定 · 次のタイミングで割り込み反映）..."
+                          : "続けてメッセージを送信 (/ でスキル · @ でファイル指定 · ログ/画像の D&D 添付可)..."
                       }
                       className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
@@ -3696,19 +4207,22 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => composerFileInputRef.current?.click()}
-                          disabled={composerImages.length >= MAX_USER_IMAGES}
-                          title={`画像を添付（最大 ${MAX_USER_IMAGES} 枚・各 5MB まで / Ctrl+V・D&D対応）`}
-                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40 ${
-                            composerImages.length > 0
+                          disabled={
+                            composerImages.length >= MAX_USER_IMAGES &&
+                            composerFiles.length >= MAX_USER_FILES
+                          }
+                          title={`画像・ログ・テキストファイルを添付（画像最大${MAX_USER_IMAGES}枚・テキスト最大${MAX_USER_FILES}件 / Ctrl+V・D&D対応）`}
+                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40 ${
+                            composerImages.length + composerFiles.length > 0
                               ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300"
                               : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200"
                           }`}
                         >
-                          <ImageIcon className="h-3.5 w-3.5" />
+                          <Paperclip className="h-3.5 w-3.5" />
                           <span>
-                            {composerImages.length > 0
-                              ? `画像 (${composerImages.length}/${MAX_USER_IMAGES})`
-                              : "画像"}
+                            {composerImages.length + composerFiles.length > 0
+                              ? `添付 (${composerImages.length + composerFiles.length})`
+                              : "添付"}
                           </span>
                         </button>
                         {activeSessionThinkingLevels.length > 0 && (
@@ -3763,7 +4277,12 @@ export default function App() {
                         )}
                         <button
                           type="submit"
-                          disabled={sending || (!composerText.trim() && composerImages.length === 0)}
+                          disabled={
+                            sending ||
+                            (!composerText.trim() &&
+                              composerImages.length === 0 &&
+                              composerFiles.length === 0)
+                          }
                           title={
                             detail.session.status === "running"
                               ? "実行中の処理が区切れたタイミングで割り込んで反映します"
@@ -4005,6 +4524,8 @@ export default function App() {
                       refreshNonce={changesRefreshNonce}
                       onOpenDiff={(data) => setWorkspaceModal({ kind: "diff", data })}
                       onOpenFile={(data) => setWorkspaceModal({ kind: "file", data })}
+                      onMentionFile={handleMentionFileInComposer}
+                      onQuickPrompt={handleQuickPromptInComposer}
                       onError={(msg) => setGlobalError(msg)}
                     />
                   </div>
@@ -4586,15 +5107,85 @@ export default function App() {
                   diff={workspaceModal.data.diff}
                   isBinary={workspaceModal.data.isBinary}
                   truncated={workspaceModal.data.truncated}
+                  selectedLine={diffModalLine?.line ?? null}
+                  onSelectLine={(line) => {
+                    setDiffModalLine(line);
+                    window.setTimeout(() => diffModalInputRef.current?.focus(), 0);
+                  }}
                 />
               ) : (
                 <CodeView
                   content={workspaceModal.data.content}
                   isBinary={workspaceModal.data.isBinary}
                   truncated={workspaceModal.data.truncated}
+                  selectedLine={diffModalLine?.line ?? null}
+                  onSelectLine={(line) => {
+                    setDiffModalLine(line);
+                    window.setTimeout(() => diffModalInputRef.current?.focus(), 0);
+                  }}
                 />
               )}
             </div>
+
+            {/* Inline instruction bar: click any line to pin it, then send directly (or steer while running) */}
+            {detail && (
+              <form
+                onSubmit={handleSendDiffModalInstruction}
+                className="flex shrink-0 flex-wrap items-center gap-2 border-t border-slate-800 bg-slate-900/95 px-4 py-2.5"
+              >
+                <span className="inline-flex max-w-[260px] shrink-0 items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 font-mono text-[11px] text-indigo-200">
+                  <span className="truncate">
+                    {workspaceModal.kind === "diff"
+                      ? workspaceModal.data.workspacePath
+                      : workspaceModal.data.path}
+                    {diffModalLine ? `:L${diffModalLine.line}` : ""}
+                  </span>
+                  {diffModalLine && (
+                    <button
+                      type="button"
+                      onClick={() => setDiffModalLine(null)}
+                      aria-label="行指定を解除"
+                      className="shrink-0 rounded text-indigo-300 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+                <input
+                  ref={diffModalInputRef}
+                  type="text"
+                  value={diffModalInstruction}
+                  onChange={(e) => setDiffModalInstruction(e.target.value)}
+                  placeholder={
+                    diffModalLine
+                      ? `L${diffModalLine.line} への修正指示を入力して Enter で送信...`
+                      : "行をクリックしてピン留め、またはこのファイルへの修正指示を入力..."
+                  }
+                  className="min-w-[180px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={diffModalSending || !diffModalInstruction.trim()}
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium text-white transition disabled:opacity-40 ${
+                    detail.session.status === "running"
+                      ? "bg-sky-600 hover:bg-sky-500"
+                      : "bg-indigo-600 hover:bg-indigo-500"
+                  }`}
+                >
+                  {detail.session.status === "running" ? (
+                    <>
+                      <Zap className="h-3.5 w-3.5" />
+                      <span>{diffModalSending ? "送信中..." : "割り込み送信"}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="h-3.5 w-3.5" />
+                      <span>{diffModalSending ? "送信中..." : "修正を指示"}</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            )}
           </div>
         </div>
       )}

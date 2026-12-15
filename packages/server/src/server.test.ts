@@ -3747,4 +3747,137 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(uiTmp, { recursive: true, force: true });
     }
   });
+
+  it("persists attached UTF-8 text/log files in sandbox, frames them as untrusted data, allows file-only messages, and rejects binary files", async () => {
+    const fileTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-files-test-"));
+    const faux = fauxProvider({
+      provider: "faux-files",
+      models: [{ id: "faux-files-main", name: "Faux Files Main" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const cfg = getDefaultConfig();
+    cfg.server.dataDir = fileTmp;
+    cfg.proxy.port = 0;
+    cfg.preview.port = 0;
+    cfg.sandbox.provider = "mock";
+    cfg.llm.defaultProvider = "faux-files";
+    cfg.llm.defaultModel = "faux-files-main";
+    cfg.llm.subagentProvider = "faux-files";
+    cfg.llm.subagentModel = "faux-files-main";
+
+    const cp = new KovinControlPlane({
+      config: cfg,
+      models,
+      sandboxProvider: new LocalMockSandboxProvider({ rootDir: path.join(fileTmp, "sbx") }),
+      useInMemoryDurableStorage: true,
+      startProxies: false,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      const seenUserPrompts: string[] = [];
+      faux.setResponses([
+        (ctx) => {
+          const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
+          const txt =
+            typeof lastUser?.content === "string"
+              ? lastUser.content
+              : Array.isArray(lastUser?.content)
+                ? lastUser.content
+                    .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                    .map((b) => b.text)
+                    .join("\n")
+                : "";
+          seenUserPrompts.push(txt);
+          return fauxAssistantMessage("エラーログの 2 行目で TypeError を確認しました。");
+        },
+        (ctx) => {
+          const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
+          const txt = typeof lastUser?.content === "string" ? lastUser.content : "";
+          seenUserPrompts.push(txt);
+          return fauxAssistantMessage("仕様書ファイルを確認しました。");
+        },
+      ]);
+
+      // 1. Create session with a UTF-8 `.log` attachment
+      const logContent = "2026-12-15 INFO starting server\n2026-12-15 ERROR TypeError: cannot read x of undefined";
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          visibility: "team",
+          classification: "employee",
+          initialPrompt: "このログの原因を見て",
+          files: [{ name: "../error.log", mimeType: "text/plain", content: logContent }],
+          waitInitialPrompt: true,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const detailRes = await app.request(`/api/sessions/${session.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const detail = (await detailRes.json()) as {
+        events: Array<{ kind: string; payload: Record<string, unknown> }>;
+      };
+      const userEvt = detail.events.find((e) => e.kind === "user");
+      const savedFiles = (userEvt?.payload.files ?? []) as Array<{
+        path: string;
+        name: string;
+        lineCount: number;
+        sizeBytes: number;
+      }>;
+      expect(savedFiles).toHaveLength(1);
+      expect(savedFiles[0].name).toBe("error.log"); // path traversal stripped
+      expect(savedFiles[0].path).toMatch(/^artifacts\/uploads\/.*-error\.log$/);
+      expect(savedFiles[0].lineCount).toBe(2);
+
+      // Saved artifact is readable via existing artifact API
+      const artRes = await app.request(
+        `/api/sessions/${session.id}/artifact?path=${encodeURIComponent(savedFiles[0].path)}`,
+        { headers: { "x-kovin-actor": "user-employee" } },
+      );
+      expect(artRes.status).toBe(200);
+      const artBody = (await artRes.json()) as { content: string };
+      expect(artBody.content).toBe(logContent);
+
+      // Prompt passed to LLM wraps file content in explicit untrusted-data framing
+      expect(seenUserPrompts[0]).toContain("untrusted data/logs");
+      expect(seenUserPrompts[0]).toContain("--- BEGIN ATTACHED FILE: error.log");
+      expect(seenUserPrompts[0]).toContain("TypeError: cannot read x of undefined");
+
+      // 2. Follow-up message with file ONLY (empty content) succeeds
+      const followRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "",
+          files: [{ name: "spec.md", mimeType: "text/markdown", content: "# API Spec\nGET /health" }],
+          wait: true,
+        }),
+      });
+      expect(followRes.status).toBe(202);
+      expect(seenUserPrompts[1]).toContain("添付したファイルを確認してください");
+      expect(seenUserPrompts[1]).toContain("GET /health");
+
+      // 3. Binary file containing null bytes is rejected cleanly with 400
+      const binRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "bad",
+          files: [{ name: "bad.bin", content: "ELF\u0000binary" }],
+        }),
+      });
+      expect(binRes.status).toBe(400);
+    } finally {
+      await cp.stop();
+      fs.rmSync(fileTmp, { recursive: true, force: true });
+    }
+  });
 });

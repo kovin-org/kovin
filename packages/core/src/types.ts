@@ -95,6 +95,7 @@ export interface QueuedMessageRecord {
   sessionId: string;
   content: string;
   images: UserImageRef[];
+  files?: UserFileRef[];
   createdAt: string;
 }
 
@@ -552,6 +553,21 @@ export interface UserImageRef {
   name: string;
   mimeType: string;
   sizeBytes: number;
+}
+
+export interface UserTextFileAttachmentInput {
+  name: string;
+  mimeType?: string;
+  /** UTF-8 text content (validated server-side up to 200 KB) */
+  content: string;
+}
+
+export interface UserFileRef {
+  path: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  lineCount: number;
 }
 
 export interface SandboxDestroyOptions {

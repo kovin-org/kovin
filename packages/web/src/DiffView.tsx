@@ -82,14 +82,24 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
   return rows;
 }
 
+export interface SelectedCodeLine {
+  line: number;
+  side?: "new" | "old";
+  text: string;
+}
+
 export function DiffView({
   diff,
   isBinary,
   truncated,
+  selectedLine,
+  onSelectLine,
 }: {
   diff: string;
   isBinary?: boolean;
   truncated?: boolean;
+  selectedLine?: number | null;
+  onSelectLine?: (line: SelectedCodeLine) => void;
 }) {
   const rows = useMemo(() => parseUnifiedDiff(diff), [diff]);
 
@@ -142,14 +152,23 @@ export function DiffView({
                 );
               }
 
-              const rowBg =
-                row.kind === "add"
+              const targetLine = row.newLine ?? row.oldLine;
+              const targetSide: "new" | "old" = row.newLine !== undefined ? "new" : "old";
+              const isPinned =
+                selectedLine !== null &&
+                selectedLine !== undefined &&
+                targetLine === selectedLine;
+
+              const rowBg = isPinned
+                ? "bg-indigo-600/25 text-white ring-1 ring-inset ring-indigo-400/40"
+                : row.kind === "add"
                   ? "bg-emerald-950/40 text-emerald-100"
                   : row.kind === "del"
                     ? "bg-rose-950/40 text-rose-100"
                     : "text-slate-300";
-              const gutterBg =
-                row.kind === "add"
+              const gutterBg = isPinned
+                ? "bg-indigo-600/35 text-indigo-200"
+                : row.kind === "add"
                   ? "bg-emerald-950/60 text-emerald-400/80"
                   : row.kind === "del"
                     ? "bg-rose-950/60 text-rose-400/80"
@@ -162,7 +181,22 @@ export function DiffView({
                     : "text-slate-600";
 
               return (
-                <tr key={idx} className={rowBg}>
+                <tr
+                  key={idx}
+                  onClick={
+                    onSelectLine && targetLine !== undefined
+                      ? () => onSelectLine({ line: targetLine, side: targetSide, text: row.text })
+                      : undefined
+                  }
+                  title={
+                    onSelectLine && targetLine !== undefined
+                      ? `クリックして L${targetLine} への修正指示を指定`
+                      : undefined
+                  }
+                  className={`${rowBg} ${
+                    onSelectLine && targetLine !== undefined ? "cursor-pointer hover:bg-indigo-500/15" : ""
+                  }`}
+                >
                   <td
                     className={`w-11 shrink-0 border-r border-slate-800/70 px-2 text-right select-none ${gutterBg}`}
                   >
@@ -193,10 +227,14 @@ export function CodeView({
   content,
   isBinary,
   truncated,
+  selectedLine,
+  onSelectLine,
 }: {
   content: string;
   isBinary?: boolean;
   truncated?: boolean;
+  selectedLine?: number | null;
+  onSelectLine?: (line: SelectedCodeLine) => void;
 }) {
   const lines = useMemo(() => (content === "" ? [] : content.split(/\r?\n/)), [content]);
 
@@ -221,14 +259,35 @@ export function CodeView({
         <div className="overflow-x-auto">
           <table className="w-full border-collapse">
             <tbody>
-              {lines.map((line, idx) => (
-                <tr key={idx} className="hover:bg-slate-900/60">
-                  <td className="w-12 shrink-0 border-r border-slate-800/70 px-2.5 text-right text-slate-600 select-none">
-                    {idx + 1}
-                  </td>
-                  <td className="px-3.5 whitespace-pre text-slate-200">{line}</td>
-                </tr>
-              ))}
+              {lines.map((line, idx) => {
+                const lineNum = idx + 1;
+                const isPinned = selectedLine === lineNum;
+                return (
+                  <tr
+                    key={idx}
+                    onClick={
+                      onSelectLine
+                        ? () => onSelectLine({ line: lineNum, side: "new", text: line })
+                        : undefined
+                    }
+                    title={onSelectLine ? `クリックして L${lineNum} への修正指示を指定` : undefined}
+                    className={`${
+                      isPinned
+                        ? "bg-indigo-600/25 text-white ring-1 ring-inset ring-indigo-400/40"
+                        : "hover:bg-slate-900/60"
+                    } ${onSelectLine ? "cursor-pointer" : ""}`}
+                  >
+                    <td
+                      className={`w-12 shrink-0 border-r border-slate-800/70 px-2.5 text-right select-none ${
+                        isPinned ? "bg-indigo-600/35 text-indigo-200" : "text-slate-600"
+                      }`}
+                    >
+                      {lineNum}
+                    </td>
+                    <td className="px-3.5 whitespace-pre text-slate-200">{line}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

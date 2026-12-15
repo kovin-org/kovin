@@ -37,6 +37,7 @@ import {
   type TriggerAdapter,
   type TriggerSessionRequest,
   type UserImageAttachmentInput,
+  type UserTextFileAttachmentInput,
 } from "@kovin/core";
 import {
   KovinHarnessRuntime,
@@ -47,6 +48,7 @@ import {
   resolveModelContextWindow,
   resolveSupportedThinkingLevels,
   validateModelSelection,
+  type SubmitFileInput,
   type SubmitImageInput,
 } from "@kovin/harness";
 import { KovinOutboundProxy, KovinPreviewProxy } from "@kovin/proxy";
@@ -137,6 +139,7 @@ export interface CreateSessionInput {
   thinkingLevel?: ThinkingLevel;
   initialPrompt?: string;
   images?: UserImageAttachmentInput[];
+  files?: UserTextFileAttachmentInput[];
 }
 
 export interface ForkSessionInput {
@@ -204,6 +207,10 @@ function deriveSessionTitle(input: CreateSessionInput): string {
     return firstLine.length > 48 ? `${firstLine.slice(0, 48)}…` : firstLine;
   }
   if (input.images && input.images.length > 0) return "画像付きセッション";
+  if (input.files && input.files.length > 0) {
+    const first = input.files[0].name.trim();
+    return first ? `${first} の確認` : "ファイル付きセッション";
+  }
   if (input.repo?.trim()) return `${input.repo.trim()} セッション`;
   return "新しいセッション";
 }
@@ -1439,6 +1446,63 @@ export class KovinControlPlane {
     return saved;
   }
 
+  private async persistUserFiles(
+    sandboxId: string,
+    rawFiles?: UserTextFileAttachmentInput[],
+  ): Promise<SubmitFileInput[]> {
+    if (!rawFiles || rawFiles.length === 0) return [];
+    const MAX_USER_FILES_PER_MESSAGE = 4;
+    const MAX_USER_TEXT_FILE_BYTES = 200 * 1024;
+    if (rawFiles.length > MAX_USER_FILES_PER_MESSAGE) {
+      throw new BadRequestError(
+        `Too many files attached (max ${MAX_USER_FILES_PER_MESSAGE} per message).`,
+      );
+    }
+    const saved: SubmitFileInput[] = [];
+    for (let i = 0; i < rawFiles.length; i++) {
+      const f = rawFiles[i];
+      const rawName = path.basename(f.name.replace(/\\/g, "/")).trim() || `attachment-${i + 1}.txt`;
+      const safeName =
+        rawName
+          .replace(/[^A-Za-z0-9._-]+/g, "_")
+          .replace(/^\.+/, "")
+          .slice(0, 80) || `attachment-${i + 1}.txt`;
+      if (f.content.includes("\u0000")) {
+        throw new BadRequestError(
+          `Attached file "${rawName}" appears to be binary. Only UTF-8 text/log files are supported.`,
+        );
+      }
+      const buf = Buffer.from(f.content, "utf8");
+      if (buf.length === 0) {
+        throw new BadRequestError(`Attached file "${rawName}" is empty.`);
+      }
+      if (buf.length > MAX_USER_TEXT_FILE_BYTES) {
+        throw new BadRequestError(
+          `Attached file "${rawName}" exceeds the 200 KB limit (${buf.length} bytes).`,
+        );
+      }
+      const id = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+      const relPath = `uploads/${id}-${safeName}`;
+      let savedPath = `artifacts/${relPath}`;
+      if (this.sandboxProvider.writeArtifactBuffer) {
+        const res = await this.sandboxProvider.writeArtifactBuffer(sandboxId, relPath, buf);
+        savedPath = res.path;
+      } else {
+        await this.sandboxProvider.writeArtifact(sandboxId, relPath, f.content);
+      }
+      const lineCount = f.content.split(/\r?\n/).length;
+      saved.push({
+        path: savedPath,
+        name: rawName,
+        mimeType: f.mimeType?.trim() || "text/plain",
+        sizeBytes: buf.length,
+        lineCount,
+        content: f.content,
+      });
+    }
+    return saved;
+  }
+
   async createSession(
     actor: Actor,
     input: CreateSessionInput,
@@ -1512,11 +1576,16 @@ export class KovinControlPlane {
 
     const hasPrompt = Boolean(input.initialPrompt?.trim());
     const hasImages = Boolean(input.images && input.images.length > 0);
-    if (hasPrompt || hasImages) {
-      const savedImages = await this.persistUserImages(sandboxId, input.images);
+    const hasFiles = Boolean(input.files && input.files.length > 0);
+    if (hasPrompt || hasImages || hasFiles) {
+      const [savedImages, savedFiles] = await Promise.all([
+        this.persistUserImages(sandboxId, input.images),
+        this.persistUserFiles(sandboxId, input.files),
+      ]);
       await this.runtime.submitMessage(session.id, input.initialPrompt?.trim() ?? "", {
         wait: options?.waitInitialPrompt ?? false,
         images: savedImages,
+        files: savedFiles,
       });
     }
 
@@ -1983,20 +2052,29 @@ export class KovinControlPlane {
     actor: Actor,
     sessionId: string,
     content: string,
-    options?: { wait?: boolean; images?: UserImageAttachmentInput[]; mode?: MessageDispatchMode },
+    options?: {
+      wait?: boolean;
+      images?: UserImageAttachmentInput[];
+      files?: UserTextFileAttachmentInput[];
+      mode?: MessageDispatchMode;
+    },
   ) {
     const session = this.requireViewAccess(actor, sessionId);
     if (!this.policyEngine.canInteractWithSession(actor, session)) {
       throw new PolicyDeniedError("Actor is not permitted to interact with this session.");
     }
     const sandboxId = await this.ensureSandboxForSession(sessionId);
-    const savedImages = await this.persistUserImages(sandboxId, options?.images);
+    const [savedImages, savedFiles] = await Promise.all([
+      this.persistUserImages(sandboxId, options?.images),
+      this.persistUserFiles(sandboxId, options?.files),
+    ]);
     if (session.status === "closed") {
       this.store.updateSession(sessionId, { status: "idle" });
     }
     return this.runtime.submitMessage(sessionId, content, {
       wait: options?.wait,
       images: savedImages,
+      files: savedFiles,
       mode: options?.mode,
     });
   }

@@ -26,6 +26,12 @@ const userImageAttachmentSchema = z.object({
   dataBase64: z.string().min(1).max(7_500_000),
 });
 
+const userTextFileAttachmentSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  mimeType: z.string().max(120).optional(),
+  content: z.string().min(1).max(200_000),
+});
+
 const thinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 const createSessionBodySchema = z.object({
@@ -40,6 +46,7 @@ const createSessionBodySchema = z.object({
   thinkingLevel: thinkingLevelSchema.optional(),
   initialPrompt: z.string().optional(),
   images: z.array(userImageAttachmentSchema).max(4).optional(),
+  files: z.array(userTextFileAttachmentSchema).max(4).optional(),
   waitInitialPrompt: z.boolean().optional(),
 });
 
@@ -71,12 +78,16 @@ const sendMessageBodySchema = z
   .object({
     content: z.string().default(""),
     images: z.array(userImageAttachmentSchema).max(4).optional(),
+    files: z.array(userTextFileAttachmentSchema).max(4).optional(),
     mode: z.enum(["queue", "steer"]).optional(),
     wait: z.boolean().optional(),
   })
   .refine(
-    (d) => d.content.trim().length > 0 || (d.images !== undefined && d.images.length > 0),
-    { message: "Either non-empty content or at least one image is required." },
+    (d) =>
+      d.content.trim().length > 0 ||
+      (d.images !== undefined && d.images.length > 0) ||
+      (d.files !== undefined && d.files.length > 0),
+    { message: "Either non-empty content or at least one image or text file is required." },
   );
 
 const uiActionBodySchema = z.object({
@@ -671,6 +682,7 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const result = await controlPlane.sendMessage(actor, c.req.param("id"), parsed.content, {
       wait: parsed.wait,
       images: parsed.images,
+      files: parsed.files,
       mode: parsed.mode,
     });
     return c.json(result, 202);
