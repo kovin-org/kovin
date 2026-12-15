@@ -16,6 +16,7 @@ describe("@kovin/skills", () => {
       "playbook-bugfix",
       "playbook-feature",
       "playbook-outer-loop",
+      "playbook-perf",
       "playbook-refactor",
       "playbook-research",
       "playbook-review",
@@ -28,19 +29,27 @@ describe("@kovin/skills", () => {
     ]);
     expect(bundle.skills.map((s) => s.name)).toEqual([
       "skill-architect",
+      "skill-blast-radius",
       "skill-how",
+      "skill-interrogate",
       "skill-learn",
+      "skill-recall",
       "skill-tdd",
       "skill-unslop",
       "skill-verify-ui",
+      "skill-why",
     ]);
     expect(bundle.skills.map((s) => s.slug)).toEqual([
       "architect",
+      "blast-radius",
       "how",
+      "interrogate",
       "learn",
+      "recall",
       "tdd",
       "unslop",
       "verify-ui",
+      "why",
     ]);
     for (const doc of [...bundle.playbooks, ...bundle.principles, ...bundle.skills]) {
       expect(doc.summaryJa).toBeTruthy();
@@ -159,6 +168,14 @@ Run smoke tests first.`,
     const parsed2 = parseLeadingSlashSkill(builtin, "/unslop");
     expect(parsed2?.skill.name).toBe("skill-unslop");
     expect(parsed2?.remainingPrompt).toBe("");
+
+    const parsed3 = parseLeadingSlashSkill(builtin, "/blast-radius check API callers");
+    expect(parsed3?.skill.name).toBe("skill-blast-radius");
+    expect(parsed3?.remainingPrompt).toBe("check API callers");
+
+    const parsed4 = parseLeadingSlashSkill(builtin, "/perf speed up session list");
+    expect(parsed4?.skill.name).toBe("playbook-perf");
+    expect(parsed4?.remainingPrompt).toBe("speed up session list");
 
     // Should NOT match filesystem paths or unknown commands
     expect(parseLeadingSlashSkill(builtin, "/workspace/src/index.ts check this")).toBeUndefined();

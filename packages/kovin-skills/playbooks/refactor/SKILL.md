@@ -13,7 +13,7 @@ Use this playbook when improving code structure, readability, or boundaries **wi
 ## Steps
 
 1. **Map Callers & Lock Behavior First**
-   - Trace all callers, exports, types, and edge cases before editing (call `load_skill("how")` for complex subsystems).
+   - Trace all callers, exports, types, and edge cases before editing (call `load_skill("how")` for complex subsystems and `load_skill("why")` before removing surprising legacy workarounds).
    - Run the existing test suite to establish a green baseline.
    - If the target area lacks automated coverage for key behavior, add characterization tests FIRST and confirm they pass before moving code.
 
@@ -26,7 +26,7 @@ Use this playbook when improving code structure, readability, or boundaries **wi
    - Preserve public API contracts and error semantics unless the user explicitly requested a breaking change.
 
 4. **De-Slop & Prove Equivalence**
-   - Call `load_skill("unslop")` to inspect `git diff` and remove leftover wrappers, dead exports, or redundant comments.
+   - Call `load_skill("blast-radius")` to verify no downstream callers or contracts outside the diff were broken, and `load_skill("unslop")` to remove leftover wrappers, dead exports, or redundant comments.
    - Run full build, typecheck, and test commands and report exact results.
 
 5. **Deliver**

@@ -13,8 +13,8 @@ Use this playbook when implementing a new feature or behavioral enhancement.
 ## Steps
 
 1. **Understand & Scope**
-   - Read repository conventions (`AGENTS.md`, README, architecture docs, adjacent modules). Use `load_skill("how")` for unfamiliar subsystems.
-   - If requirements are ambiguous or have irreversible architectural impact, ask concise clarifying questions or surface trade-offs before editing.
+   - Read repository conventions (`AGENTS.md`, README, architecture docs, adjacent modules). Use `load_skill("how")` for unfamiliar subsystems or `load_skill("recall")` if continuing prior work.
+   - If requirements are ambiguous or have irreversible architectural impact, call `load_skill("interrogate")` to surface edge cases and lock decisions before editing.
    - Delegate broad read-only codebase exploration to a `researcher` subagent when scanning many files.
 
 2. **Minimal Design**
@@ -31,6 +31,6 @@ Use this playbook when implementing a new feature or behavioral enhancement.
    - If the change touches web UI or HTTP endpoints, call `load_skill("verify-ui")` to run real browser verification, check zero console errors, and capture screenshots/previews.
 
 5. **De-Slop, Review & Deliver**
-   - Call `load_skill("unslop")` to strip redundant comments, dead code, and unnecessary churn from your diff.
+   - Call `load_skill("blast-radius")` when editing shared types, APIs, schemas, or core modules, and `load_skill("unslop")` to strip redundant comments, dead code, and unnecessary churn from your diff.
    - Delegate a self-review pass to a `reviewer` subagent (or call `load_skill("review")`) checking correctness, edge cases, and security boundaries.
    - Push the working branch via the sandbox proxy and open a clear Pull Request summarizing the change, verification evidence, and any follow-up risks.

@@ -12,7 +12,7 @@ Think through boundaries and trade-offs **before** writing code on non-trivial c
 
 ## Procedure
 
-1. **Inspect Existing Patterns**: Read adjacent modules, schemas, types, and security/policy boundaries so the design extends existing conventions rather than inventing parallel ones.
+1. **Inspect Existing Patterns & Model Data First**: Read adjacent modules, schemas, types, and security/policy boundaries so the design extends existing conventions; define explicit data shapes, ownership, and state transitions before designing functions or wrappers.
 2. **State Constraints & Non-Goals**: Explicitly list invariants (security boundaries, backwards compatibility, performance, migration safety) and what is deliberately out of scope.
 3. **Compare 2–3 Concrete Options**:
    - Outline the simplest viable option vs more structured alternatives.

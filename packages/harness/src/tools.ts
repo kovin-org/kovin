@@ -250,7 +250,7 @@ const searchPastSessionsParams = obj({
 const loadSkillParams = obj({
   name: str({
     description:
-      "Skill or playbook name or slash slug from the catalog (e.g. 'playbook-bugfix', 'bugfix', 'skill-unslop', 'unslop', 'how', 'architect', 'learn', 'tdd', 'verify-ui')",
+      "Skill or playbook name or slash slug from the catalog (e.g. 'bugfix', 'feature', 'perf', 'how', 'why', 'architect', 'interrogate', 'blast-radius', 'recall', 'learn', 'tdd', 'unslop', 'verify-ui')",
   }),
   reference: opt(
     str({

@@ -14,7 +14,7 @@ Use this playbook when diagnosing and fixing a bug, regression, or unexpected ru
 
 1. **Reproduce First**
    - Never guess a fix without reproducing the failure or isolating concrete evidence (stack trace, failing assertion, deterministic repro command).
-   - Inspect logs, git blame/history, and related modules (call `load_skill("how")` if tracing a deep execution path).
+   - Inspect logs, git blame/history, and related modules (call `load_skill("how")` to trace execution paths or `load_skill("why")` to understand historical invariants).
 
 2. **Write a Failing Test**
    - Call `load_skill("tdd")` and encode the reproduction as a minimal automated test that fails before your change.
@@ -30,5 +30,5 @@ Use this playbook when diagnosing and fixing a bug, regression, or unexpected ru
    - For UI bugs, call `load_skill("verify-ui")` to confirm the fix visually and verify zero console errors.
 
 5. **De-Slop & Deliver**
-   - Call `load_skill("unslop")` to ensure the diff is minimal and clean.
+   - Call `load_skill("blast-radius")` if the fix touches shared contracts/invariants, and `load_skill("unslop")` to ensure the diff is minimal and clean.
    - Commit on a working branch (`fix/<short-slug>`), push via the proxy, and open a Pull Request explaining root cause, fix, and test evidence.

@@ -1097,6 +1097,11 @@ describe("SlackSocketTriggerAdapter", () => {
     const json = JSON.stringify(posted[0].blocks ?? []);
     expect(json).toContain("/feature");
     expect(json).toContain("/bugfix");
+    expect(json).toContain("/perf");
+    expect(json).toContain("/why");
+    expect(json).toContain("/blast-radius");
+    expect(json).toContain("/interrogate");
+    expect(json).toContain("/recall");
     expect(json).toContain("/learn");
     expect(json).toContain("/unslop");
     expect(json).toContain("手順・知見のスキル化");
