@@ -99,10 +99,16 @@ const uiActionBodySchema = z.object({
 });
 
 const createScheduleBodySchema = z.object({
-  name: z.string().min(1).max(160),
-  cronExpr: z.string().min(1).max(120),
+  name: z.string().max(160).optional(),
+  scheduleKind: z.enum(["cron", "once"]).optional(),
+  cronExpr: z.string().max(120).optional(),
+  runAt: z.string().max(80).optional(),
+  delayMinutes: z.number().min(1).max(60 * 24 * 365).optional(),
   timezone: z.string().min(1).max(80).default("Asia/Tokyo"),
   enabled: z.boolean().default(true),
+  targetMode: z.enum(["new_session", "optchat"]).default("new_session"),
+  notifySlackDm: z.boolean().optional(),
+  silentWhenNoAction: z.boolean().optional(),
   repo: z.string().max(200).optional(),
   baseBranch: z.string().min(1).max(120).optional(),
   visibility: z.enum(["personal", "team"]).default("team"),
@@ -115,10 +121,16 @@ const createScheduleBodySchema = z.object({
 });
 
 const updateScheduleBodySchema = z.object({
-  name: z.string().min(1).max(160).optional(),
-  cronExpr: z.string().min(1).max(120).optional(),
+  name: z.string().max(160).optional(),
+  scheduleKind: z.enum(["cron", "once"]).optional(),
+  cronExpr: z.string().max(120).optional(),
+  runAt: z.string().max(80).optional(),
+  delayMinutes: z.number().min(1).max(60 * 24 * 365).optional(),
   timezone: z.string().min(1).max(80).optional(),
   enabled: z.boolean().optional(),
+  targetMode: z.enum(["new_session", "optchat"]).optional(),
+  notifySlackDm: z.boolean().optional(),
+  silentWhenNoAction: z.boolean().optional(),
   repo: z.string().max(200).optional(),
   baseBranch: z.string().min(1).max(120).optional(),
   visibility: z.enum(["personal", "team"]).optional(),
@@ -571,7 +583,12 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
 
   app.get("/api/schedules", (c) => {
     const actor = c.get("actor");
-    return c.json({ jobs: controlPlane.listScheduledJobs(actor) });
+    const rawTargetMode = c.req.query("targetMode");
+    const targetMode =
+      rawTargetMode === "optchat" || rawTargetMode === "new_session"
+        ? rawTargetMode
+        : undefined;
+    return c.json({ jobs: controlPlane.listScheduledJobs(actor, { targetMode }) });
   });
 
   app.post("/api/schedules", async (c) => {
@@ -714,6 +731,11 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const limit = Number(c.req.query("limit") ?? "15") || 15;
     const hits = controlPlane.searchOptChatMemory(actor, c.req.param("id"), q, limit);
     return c.json({ query: q.trim(), hits });
+  });
+
+  app.post("/api/sessions/:id/mark-read", (c) => {
+    const actor = c.get("actor");
+    return c.json(controlPlane.markSessionRead(actor, c.req.param("id")));
   });
 
   app.post("/api/sessions/:id/messages", async (c) => {

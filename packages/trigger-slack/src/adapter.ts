@@ -524,6 +524,15 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
   private readonly seenMessageKeys = new Set<string>();
   private readonly lastTriggerMessageTs = new Map<string, { channel: string; ts: string }>();
   private readonly pendingRoutineEvents = new Map<string, SessionEventRecord[]>();
+  private readonly proactiveDmRuns = new Map<
+    string,
+    {
+      jobName: string;
+      silentWhenNoAction: boolean;
+      channel: string;
+      events: SessionEventRecord[];
+    }
+  >();
   private readonly sessionEventChains = new Map<string, Promise<void>>();
   private readonly postedUiMessages = new Map<
     string,
@@ -766,6 +775,81 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     const jobName = String(metadata.jobName ?? "ルーティン");
     const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(sessionId)}`;
     return `🔁 *${jobName}*  (<${sessionUrl}|Web UI>)`;
+  }
+
+  private buildProactiveHeader(sessionId: string, jobName: string): string {
+    const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(sessionId)}`;
+    return `🔔 *${jobName}*  (<${sessionUrl}|Web UI>)`;
+  }
+
+  /**
+   * Begin buffering events for a proactive OptChat Duet routine so non-silent briefings and
+   * approval cards push cleanly into the user's bound Slack DM (top-level), while silent
+   * `[NO_NOTIFY]` heartbeats send zero Slack messages.
+   */
+  beginProactiveDmSession(
+    sessionId: string,
+    opts: { jobName: string; silentWhenNoAction?: boolean },
+  ): boolean {
+    const binding = this.options.store.getTriggerBindingBySession("slack", sessionId);
+    if (!binding || !binding.metadata.isOptChatDm) return false;
+    const channel = String(binding.metadata.channelId ?? "");
+    if (!channel) return false;
+    this.proactiveDmRuns.set(sessionId, {
+      jobName: opts.jobName,
+      silentWhenNoAction: Boolean(opts.silentWhenNoAction),
+      channel,
+      events: [],
+    });
+    return true;
+  }
+
+  /**
+   * Flush or discard buffered events for a proactive OptChat Duet turn into Slack DM.
+   */
+  async finishProactiveDmSession(
+    sessionId: string,
+    outcome: { suppressed: boolean },
+  ): Promise<void> {
+    // Wait for any in-flight event processing in this session's chain to finish buffering
+    const pendingChain = this.sessionEventChains.get(sessionId);
+    if (pendingChain) {
+      await pendingChain.catch(() => {});
+    }
+
+    const run = this.proactiveDmRuns.get(sessionId);
+    this.proactiveDmRuns.delete(sessionId);
+    if (!run || outcome.suppressed) return;
+
+    const finalAssistants: string[] = [];
+    const otherEvents: SessionEventRecord[] = [];
+    for (const evt of run.events) {
+      if (evt.kind === "assistant") {
+        const toolCalls = Array.isArray(evt.payload.toolCalls) ? evt.payload.toolCalls : [];
+        const stopReason = typeof evt.payload.stopReason === "string" ? evt.payload.stopReason : "";
+        if (toolCalls.length > 0 || stopReason === "toolUse") continue;
+        const readable = extractReadableAssistantText(String(evt.payload.text ?? ""));
+        if (readable) finalAssistants.push(markdownToSlackMrkdwn(readable));
+      } else {
+        otherEvents.push(evt);
+      }
+    }
+
+    if (finalAssistants.length === 0 && otherEvents.length === 0) return;
+
+    const header = this.buildProactiveHeader(sessionId, run.jobName);
+    if (finalAssistants.length > 0) {
+      const combined = `${header}\n\n${finalAssistants.join("\n\n")}`;
+      for (const chunk of splitSlackText(combined)) {
+        await this.api.postMessage({ channel: run.channel, text: chunk });
+      }
+    } else {
+      await this.api.postMessage({ channel: run.channel, text: header });
+    }
+
+    for (const evt of otherEvents) {
+      await this.deliverBoundEvent(sessionId, run.channel, undefined, evt);
+    }
   }
 
   private async extractSlackImageAttachments(
@@ -1107,14 +1191,14 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
           await this.api.postMessage({
             channel: channelId,
             threadTs: replyThreadTs || undefined,
-            text: `∞ マイセッション (OptChat) に接続しました · Web UI: ${sessionUrl}`,
+            text: `マイセッションに接続しました · Web UI: ${sessionUrl}`,
             blocks: [
               {
                 type: "context",
                 elements: [
                   {
                     type: "mrkdwn",
-                    text: `∞ *マイセッション (OptChat)* に接続しました（Web UI と同じ記憶ツリーを共有） · <${sessionUrl}|Web UI で開く>`,
+                    text: `∞ *マイセッション* に接続しました（Web UI と同じ会話記憶を共有します） · <${sessionUrl}|Web UI で開く>`,
                   },
                 ],
               },
@@ -1379,6 +1463,27 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     const isOptChatDm = Boolean(binding.metadata.isOptChatDm);
     const isPendingRoutineRoot = !threadTs && binding.metadata.source === "routine";
     if (!channel || (!threadTs && !isPendingRoutineRoot && !isOptChatDm)) return;
+
+    // Buffer proactive Duet turns cleanly until completion so `[NO_NOTIFY]` sends zero Slack messages
+    const proactiveRun = isOptChatDm ? this.proactiveDmRuns.get(sessionId) : undefined;
+    if (proactiveRun) {
+      if (event.kind === "ui_action") {
+        await this.deliverBoundEvent(sessionId, channel, undefined, event);
+        return;
+      }
+      if (
+        event.kind === "assistant" ||
+        event.kind === "ui" ||
+        event.kind === "pr" ||
+        event.kind === "preview" ||
+        event.kind === "artifact" ||
+        event.kind === "policy_audit" ||
+        event.kind === "error"
+      ) {
+        proactiveRun.events.push(event);
+      }
+      return;
+    }
 
     // For persistent OptChat DM bindings, only mirror turns that originated from Slack DM
     // (always allow ui_action updates so previously posted Slack button cards mark resolved).

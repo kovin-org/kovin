@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  Bell,
   BookOpen,
   Bot,
   Brain,
@@ -66,6 +67,7 @@ import {
   fetchSessions,
   fetchWorkspaceFiles,
   forkSession,
+  markSessionRead,
   openOptChatSession,
   readArtifact,
   readWorkspaceFile,
@@ -86,6 +88,7 @@ import {
 } from "./FileMentionMenu.tsx";
 import { GenerativeUiCard } from "./GenerativeUi.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { MySessionRoutinesPanel } from "./MySessionRoutinesPanel.tsx";
 import { OptChatMemoryPanel } from "./OptChatMemoryPanel.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { RoutinesView } from "./RoutinesView.tsx";
@@ -106,6 +109,7 @@ import type {
   GitHubRepoOption,
   KovinMeta,
   McpServerStatus,
+  OptChatInboxStatus,
   OptChatMemorySnapshot,
   QueuedMessageRecord,
   ScheduledJobRecord,
@@ -127,7 +131,7 @@ import type {
   WorkspaceFileEntry,
 } from "./types.ts";
 
-type RightTab = "overview" | "memory" | "changes" | "sidechat";
+type RightTab = "overview" | "memory" | "routines" | "changes" | "sidechat";
 
 const EFFORT_LABELS: Record<ThinkingLevel, string> = {
   off: "オフ",
@@ -661,6 +665,10 @@ export default function App() {
   const [forking, setForking] = useState<boolean>(false);
   const [rightTab, setRightTab] = useState<RightTab>("overview");
   const [openingOptChat, setOpeningOptChat] = useState<boolean>(false);
+  const [optChatInbox, setOptChatInbox] = useState<OptChatInboxStatus>({
+    unreadCount: 0,
+    pendingApprovalCount: 0,
+  });
   const [filterVis, setFilterVis] = useState<"all" | "team" | "personal">("all");
   const [showArchived, setShowArchived] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -674,6 +682,28 @@ export default function App() {
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const [refreshingMcp, setRefreshingMcp] = useState<boolean>(false);
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledJobRecord[]>([]);
+  const standardScheduledJobs = useMemo(
+    () => scheduledJobs.filter((j) => j.targetMode !== "optchat"),
+    [scheduledJobs],
+  );
+  const mySessionScheduledJobs = useMemo(
+    () => scheduledJobs.filter((j) => j.targetMode === "optchat"),
+    [scheduledJobs],
+  );
+  const handleStandardJobsChanged = useCallback((nextStandard: ScheduledJobRecord[]) => {
+    setScheduledJobs((prev) => [
+      ...prev.filter((j) => j.targetMode === "optchat"),
+      ...nextStandard.filter((j) => j.targetMode !== "optchat"),
+    ]);
+  }, []);
+  const handleMySessionJobsChanged = useCallback((nextMyJobs: ScheduledJobRecord[]) => {
+    setScheduledJobs((prev) => [
+      ...prev.filter((j) => j.targetMode !== "optchat"),
+      ...nextMyJobs.filter((j) => j.targetMode === "optchat"),
+    ]);
+  }, []);
+  const enabledStandardRoutinesCount = standardScheduledJobs.filter((j) => j.enabled).length;
+  const enabledMySessionRoutinesCount = mySessionScheduledJobs.filter((j) => j.enabled).length;
   const [showUsageDashboard, setShowUsageDashboard] = useState<boolean>(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<SessionRecord | null>(null);
   const [managingSession, setManagingSession] = useState<boolean>(false);
@@ -784,8 +814,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (detail && detail.session.sessionMode !== "optchat" && rightTab === "memory") {
+    if (!detail) return;
+    if (
+      detail.session.sessionMode !== "optchat" &&
+      (rightTab === "memory" || rightTab === "routines")
+    ) {
       setRightTab("overview");
+    } else if (detail.session.sessionMode === "optchat" && rightTab === "sidechat") {
+      setRightTab("memory");
     }
   }, [detail, rightTab]);
 
@@ -838,6 +874,11 @@ export default function App() {
       setScheduledJobs(sched.jobs);
       setSessions(s.sessions);
       setUsageBySession(s.usageBySession ?? {});
+      if (s.optChatInbox) {
+        setOptChatInbox(s.optChatInbox);
+      } else if (m.optChatInbox) {
+        setOptChatInbox(m.optChatInbox);
+      }
       setGlobalError(null);
       // Adjust default classification for current persona if current choice isn't held
       setNewClassification((prev) => {
@@ -856,6 +897,24 @@ export default function App() {
 
   const effectiveActor = authStatus?.provider === "oidc" ? "" : actorId;
 
+  // Automatically clear unread indicator when viewing own OptChat session
+  const activeOptChatId =
+    detail?.session.sessionMode === "optchat" && !showCreate && !showRoutines
+      ? detail.session.id
+      : null;
+  const activeOptChatUnread =
+    activeOptChatId && optChatInbox.sessionId === activeOptChatId
+      ? optChatInbox.unreadCount
+      : detail?.session.sessionMode === "optchat"
+        ? detail.session.unreadCount ?? 0
+        : 0;
+  useEffect(() => {
+    if (!activeOptChatId || activeOptChatUnread <= 0) return;
+    void markSessionRead(effectiveActor, activeOptChatId)
+      .then((r) => setOptChatInbox(r.optChatInbox))
+      .catch(() => {});
+  }, [activeOptChatId, activeOptChatUnread, effectiveActor]);
+
   const handleOpenOptChatSession = useCallback(async () => {
     if (openingOptChat) return;
     setOpeningOptChat(true);
@@ -864,10 +923,14 @@ export default function App() {
       const res = await openOptChatSession(effectiveActor);
       openSession(res.session.id);
       setRightTab("memory");
+      void markSessionRead(effectiveActor, res.session.id)
+        .then((r) => setOptChatInbox(r.optChatInbox))
+        .catch(() => {});
       void fetchSessions(effectiveActor)
         .then((r) => {
           setSessions(r.sessions);
           if (r.usageBySession) setUsageBySession(r.usageBySession);
+          if (r.optChatInbox) setOptChatInbox(r.optChatInbox);
         })
         .catch(() => {});
     } catch (err) {
@@ -1145,6 +1208,12 @@ export default function App() {
             .catch(() => {});
           return;
         }
+        if (evt.kind === "schedules_updated") {
+          void fetchScheduledJobs(effectiveActor)
+            .then((res) => setScheduledJobs(res.jobs))
+            .catch(() => {});
+          return;
+        }
         if (
           evt.kind === "assistant" ||
           evt.kind === "thinking" ||
@@ -1166,6 +1235,8 @@ export default function App() {
           evt.kind === "subagent_start" ||
           evt.kind === "subagent_end" ||
           evt.kind === "artifact" ||
+          evt.kind === "ui" ||
+          evt.kind === "ui_action" ||
           evt.kind === "pr" ||
           evt.kind === "preview" ||
           evt.kind === "policy_audit" ||
@@ -1176,6 +1247,7 @@ export default function App() {
             .then((r) => {
               setSessions(r.sessions);
               if (r.usageBySession) setUsageBySession(r.usageBySession);
+              if (r.optChatInbox) setOptChatInbox(r.optChatInbox);
             })
             .catch(() => {});
         }
@@ -1215,6 +1287,7 @@ export default function App() {
       "compaction",
       "compaction_status",
       "optchat_memory",
+      "schedules_updated",
       "error",
     ];
     for (const k of kinds) {
@@ -2174,7 +2247,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => openSkillsModal()}
-            title="pstack Playbooks / Skills / Principles の一覧と SKILL.md 本文を表示"
+            title="使えるスキルの一覧を表示"
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-indigo-500/40 hover:text-white"
           >
             <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
@@ -2382,7 +2455,7 @@ export default function App() {
               type="button"
               disabled={openingOptChat}
               onClick={() => void handleOpenOptChatSession()}
-              title="全会話を O(log N) 二分木記憶で永続保持する自分専用の常駐セッション（Slack DM 連携対応）"
+              title="過去の会話を継続して覚えている自分専用のセッション（Slack DM とも共有）"
               className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition disabled:opacity-60 ${
                 detail?.session.sessionMode === "optchat" && !showCreate && !showRoutines
                   ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
@@ -2401,13 +2474,26 @@ export default function App() {
                   {openingOptChat ? "読み込み中..." : "マイセッション"}
                 </span>
               </span>
-              <span className="flex shrink-0 items-center gap-1.5">
+              <span className="flex shrink-0 items-center gap-1">
                 {myOptChatSession?.status === "running" && (
                   <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
                 )}
-                <span className="shrink-0 whitespace-nowrap rounded-full border border-violet-500/30 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] text-violet-300">
-                  OptChat
-                </span>
+                {optChatInbox.pendingApprovalCount > 0 ? (
+                  <span
+                    title={`承認待ちの提案が ${optChatInbox.pendingApprovalCount} 件あります`}
+                    className="shrink-0 whitespace-nowrap rounded-full border border-amber-400/50 bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200"
+                  >
+                    承認待ち {optChatInbox.pendingApprovalCount}
+                  </span>
+                ) : optChatInbox.unreadCount > 0 ? (
+                  <span
+                    title={`未読のお知らせが ${optChatInbox.unreadCount} 件あります`}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-violet-500 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-white"
+                  >
+                    <Bell className="h-2.5 w-2.5 shrink-0" />
+                    {optChatInbox.unreadCount}
+                  </span>
+                ) : null}
               </span>
             </button>
 
@@ -2425,16 +2511,16 @@ export default function App() {
                   className={`h-4 w-4 shrink-0 ${
                     showRoutines
                       ? "text-indigo-400"
-                      : scheduledJobs.some((j) => j.enabled)
+                      : enabledStandardRoutinesCount > 0
                         ? "text-sky-400"
                         : "text-slate-400"
                   }`}
                 />
                 <span>ルーティン</span>
               </span>
-              {scheduledJobs.length > 0 && (
+              {standardScheduledJobs.length > 0 && (
                 <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                  {scheduledJobs.filter((j) => j.enabled).length}
+                  {enabledStandardRoutinesCount}
                 </span>
               )}
             </button>
@@ -2619,7 +2705,7 @@ export default function App() {
             <RoutinesView
               actorId={effectiveActor}
               meta={meta}
-              initialJobs={scheduledJobs}
+              initialJobs={standardScheduledJobs}
               onSelectSession={(sid) => {
                 void fetchSessions(effectiveActor)
                   .then((r) => {
@@ -2629,7 +2715,7 @@ export default function App() {
                   .catch(() => {});
                 openSession(sid);
               }}
-              onJobsChanged={setScheduledJobs}
+              onJobsChanged={handleStandardJobsChanged}
             />
           ) : !showCreate && sessionLoadError ? (
             <div className="flex flex-1 flex-col items-center justify-center px-6 py-10">
@@ -3146,15 +3232,11 @@ export default function App() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <StatusDot status={detail.session.status} />
-                    <h2 className="truncate text-sm font-semibold text-white">{detail.session.title}</h2>
-                    {detail.session.sessionMode === "optchat" && (
-                      <span
-                        title="毎ターン O(log N) の二分木フロンティア記憶からフレッシュ実行されるシングルセッション"
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200"
-                      >
-                        <InfinityIcon className="h-3 w-3 shrink-0" /> OptChat
-                      </span>
-                    )}
+                    <h2 className="truncate text-sm font-semibold text-white">
+                      {detail.session.sessionMode === "optchat"
+                        ? "マイセッション"
+                        : detail.session.title}
+                    </h2>
                     {detail.session.status === "closed" && (
                       <span className="shrink-0 whitespace-nowrap rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
                         アーカイブ済み
@@ -3166,14 +3248,16 @@ export default function App() {
                     />
                   </div>
                   <div className="mt-0.5 flex min-w-0 items-center gap-2.5 text-[11px] text-slate-400">
-                    <span className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap">
-                      <GitBranch className="h-3 w-3 shrink-0" />
-                      <span className="truncate">
-                        {detail.session.repo
-                          ? `${detail.session.repo} (${detail.session.baseBranch})`
-                          : "リポジトリ指定なし"}
+                    {detail.session.sessionMode !== "optchat" && (
+                      <span className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap">
+                        <GitBranch className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {detail.session.repo
+                            ? `${detail.session.repo} (${detail.session.baseBranch})`
+                            : "リポジトリ指定なし"}
+                        </span>
                       </span>
-                    </span>
+                    )}
                     <span className="truncate font-mono whitespace-nowrap text-slate-500">
                       {detail.session.modelId}
                     </span>
@@ -3191,27 +3275,29 @@ export default function App() {
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    title="このセッションの URL をコピー"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(window.location.href).then(() => {
-                        setCopiedUrl(true);
-                        setTimeout(() => setCopiedUrl(false), 1800);
-                      });
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
-                  >
-                    {copiedUrl ? (
-                      <>
-                        <Check className="h-3 w-3 shrink-0 text-emerald-400" /> コピー済み
-                      </>
-                    ) : (
-                      <>
-                        <Link2 className="h-3 w-3 shrink-0" /> 共有
-                      </>
-                    )}
-                  </button>
+                  {detail.session.sessionMode !== "optchat" && (
+                    <button
+                      type="button"
+                      title="このセッションの URL をコピー"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(window.location.href).then(() => {
+                          setCopiedUrl(true);
+                          setTimeout(() => setCopiedUrl(false), 1800);
+                        });
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
+                    >
+                      {copiedUrl ? (
+                        <>
+                          <Check className="h-3 w-3 shrink-0 text-emerald-400" /> コピー済み
+                        </>
+                      ) : (
+                        <>
+                          <Link2 className="h-3 w-3 shrink-0" /> 共有
+                        </>
+                      )}
+                    </button>
+                  )}
 
                   {/* Responsive Right Inspector Toggle (visible on screens narrower than lg) */}
                   <button
@@ -3253,74 +3339,86 @@ export default function App() {
                           className="fixed inset-0 z-30"
                           onClick={() => setShowSessionMenu(false)}
                         />
-                        <div className="absolute right-0 z-40 mt-1.5 w-52 overflow-hidden rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-xs shadow-2xl">
-                          <button
-                            type="button"
-                            disabled={detail.session.status === "running" || forking}
-                            onClick={() => {
-                              setShowSessionMenu(false);
-                              openForkModal();
-                            }}
-                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
-                          >
-                            <GitFork className="h-3.5 w-3.5 text-emerald-400" />
-                            <span>セッションを分岐 (Fork)</span>
-                          </button>
+                        <div className="absolute right-0 z-40 mt-1.5 w-56 overflow-hidden rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-xs shadow-2xl">
+                          {detail.session.sessionMode !== "optchat" && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={detail.session.status === "running" || forking}
+                                onClick={() => {
+                                  setShowSessionMenu(false);
+                                  openForkModal();
+                                }}
+                                className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                              >
+                                <GitFork className="h-3.5 w-3.5 text-emerald-400" />
+                                <span>セッションを分岐 (Fork)</span>
+                              </button>
 
-                          <button
-                            type="button"
-                            disabled={
-                              detail.session.status === "closed" ||
-                              detail.session.status === "running" ||
-                              compactingSession
-                            }
-                            onClick={() => {
-                              setShowSessionMenu(false);
-                              void handleCompactSession().then((res) => {
-                                if (!res.compacted && res.reason) {
-                                  setGlobalError(res.reason);
+                              <button
+                                type="button"
+                                disabled={
+                                  detail.session.status === "closed" ||
+                                  detail.session.status === "running" ||
+                                  compactingSession
                                 }
-                              });
-                            }}
-                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
-                          >
-                            <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
-                            <span>
-                              {compactingSession ? "要約圧縮中..." : "コンテキストを要約圧縮"}
-                            </span>
-                          </button>
+                                onClick={() => {
+                                  setShowSessionMenu(false);
+                                  void handleCompactSession().then((res) => {
+                                    if (!res.compacted && res.reason) {
+                                      setGlobalError(res.reason);
+                                    }
+                                  });
+                                }}
+                                className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                              >
+                                <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+                                <span>
+                                  {compactingSession ? "要約圧縮中..." : "コンテキストを要約圧縮"}
+                                </span>
+                              </button>
+                            </>
+                          )}
 
                           {meta &&
                             (detail.session.ownerId === meta.actor.id ||
-                              meta.actor.role === "admin") && (
-                              <div className="mt-1 border-t border-slate-800 pt-1">
-                                {detail.session.status === "closed" ? (
-                                  <button
-                                    type="button"
-                                    disabled={managingSession}
-                                    onClick={() => {
-                                      setShowSessionMenu(false);
-                                      void handleUnarchiveSession(detail.session.id);
-                                    }}
-                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-emerald-300 hover:bg-slate-800 disabled:opacity-40"
-                                  >
-                                    <ArchiveRestore className="h-3.5 w-3.5" />
-                                    <span>アーカイブから復元</span>
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={managingSession}
-                                    onClick={() => {
-                                      setShowSessionMenu(false);
-                                      void handleArchiveSession(detail.session.id);
-                                    }}
-                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
-                                  >
-                                    <Archive className="h-3.5 w-3.5 text-slate-400" />
-                                    <span>アーカイブ</span>
-                                  </button>
-                                )}
+                              (detail.session.sessionMode !== "optchat" &&
+                                meta.actor.role === "admin")) && (
+                              <div
+                                className={
+                                  detail.session.sessionMode === "optchat"
+                                    ? ""
+                                    : "mt-1 border-t border-slate-800 pt-1"
+                                }
+                              >
+                                {detail.session.sessionMode !== "optchat" &&
+                                  (detail.session.status === "closed" ? (
+                                    <button
+                                      type="button"
+                                      disabled={managingSession}
+                                      onClick={() => {
+                                        setShowSessionMenu(false);
+                                        void handleUnarchiveSession(detail.session.id);
+                                      }}
+                                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-emerald-300 hover:bg-slate-800 disabled:opacity-40"
+                                    >
+                                      <ArchiveRestore className="h-3.5 w-3.5" />
+                                      <span>アーカイブから復元</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={managingSession}
+                                      onClick={() => {
+                                        setShowSessionMenu(false);
+                                        void handleArchiveSession(detail.session.id);
+                                      }}
+                                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                                    >
+                                      <Archive className="h-3.5 w-3.5 text-slate-400" />
+                                      <span>アーカイブ</span>
+                                    </button>
+                                  ))}
 
                                 <button
                                   type="button"
@@ -3332,7 +3430,11 @@ export default function App() {
                                   className="flex w-full items-center gap-2 px-3 py-2 text-left text-rose-300 hover:bg-rose-950/50 hover:text-rose-200 disabled:opacity-40"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
-                                  <span>完全削除</span>
+                                  <span>
+                                    {detail.session.sessionMode === "optchat"
+                                      ? "記憶を初期化（完全削除）"
+                                      : "完全削除"}
+                                  </span>
                                 </button>
                               </div>
                             )}
@@ -3453,6 +3555,38 @@ export default function App() {
                     const evt = displayItem.event;
                     if (evt.kind === "user") {
                       const text = String(evt.payload.text ?? "");
+                      const isProactive = evt.payload.proactive === true;
+                      const proactiveJobName =
+                        typeof evt.payload.jobName === "string" && evt.payload.jobName.trim()
+                          ? evt.payload.jobName.trim()
+                          : "定期チェック";
+                      if (isProactive) {
+                        return (
+                          <div key={evt.id} className="flex justify-center py-1">
+                            <details className="w-full max-w-xl rounded-xl border border-violet-500/30 bg-violet-950/25 px-3.5 py-2 text-[11px] text-violet-200">
+                              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
+                                <span className="flex min-w-0 items-center gap-2 font-medium">
+                                  <Bell className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+                                  <span className="truncate">定期チェック: {proactiveJobName}</span>
+                                </span>
+                                <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                  {new Date(evt.createdAt).toLocaleString("ja-JP", {
+                                    month: "numeric",
+                                    day: "numeric",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                  })}
+                                </span>
+                              </summary>
+                              {text && (
+                                <p className="mt-2 border-t border-violet-500/20 pt-2 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-300">
+                                  {text}
+                                </p>
+                              )}
+                            </details>
+                          </div>
+                        );
+                      }
                       const activatedSkill =
                         evt.payload.activatedSkill &&
                         typeof evt.payload.activatedSkill === "object"
@@ -3676,18 +3810,19 @@ export default function App() {
                                   <span className="truncate">{child.title}</span>
                                 </button>
                               ))}
-                              {entryId !== undefined && (
-                                <button
-                                  type="button"
-                                  disabled={detail.session.status === "running" || forking}
-                                  onClick={() => openForkModal(entryId, text.slice(0, 140))}
-                                  title="このメッセージ時点から別セッションへ分岐 (Fork)"
-                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 opacity-0 transition group-hover/asst:opacity-100 hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 focus:opacity-100 disabled:opacity-0"
-                                >
-                                  <GitFork className="h-2.5 w-2.5" />
-                                  ここから Fork
-                                </button>
-                              )}
+                              {entryId !== undefined &&
+                                detail.session.sessionMode !== "optchat" && (
+                                  <button
+                                    type="button"
+                                    disabled={detail.session.status === "running" || forking}
+                                    onClick={() => openForkModal(entryId, text.slice(0, 140))}
+                                    title="このメッセージ時点から別セッションへ分岐 (Fork)"
+                                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 opacity-0 transition group-hover/asst:opacity-100 hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 focus:opacity-100 disabled:opacity-0"
+                                  >
+                                    <GitFork className="h-2.5 w-2.5" />
+                                    ここから Fork
+                                  </button>
+                                )}
                             </div>
                           </div>
                           {thinkingText && (
@@ -4362,22 +4497,7 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-2">
-                        {detail.session.sessionMode === "optchat" ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRightTab("memory");
-                              setShowMobileInspector(true);
-                            }}
-                            title="OptChat の O(log N) 二分木記憶ツリーを確認"
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-1 font-mono text-[10px] text-violet-200 transition hover:border-violet-400/50 hover:bg-violet-500/20"
-                          >
-                            <InfinityIcon className="h-3 w-3 shrink-0 text-violet-300" />
-                            <span>
-                              記憶 {detail.optChatMemory?.totalEntries ?? 0}件
-                            </span>
-                          </button>
-                        ) : (
+                        {detail.session.sessionMode !== "optchat" &&
                           (compactingSession ||
                             (detail.usage?.context?.percentUsed ?? 0) >= 60) && (
                             <ContextWindowRing
@@ -4386,8 +4506,7 @@ export default function App() {
                               disabled={detail.session.status === "closed"}
                               onCompact={(instructions) => handleCompactSession(instructions)}
                             />
-                          )
-                        )}
+                          )}
                         <button
                           type="submit"
                           disabled={
@@ -4452,10 +4571,10 @@ export default function App() {
                   {(
                     detail?.session.sessionMode === "optchat"
                       ? ([
-                          ["overview", "詳細", "セッション情報・分岐・コスト"],
-                          ["memory", "記憶", "OptChat O(log N) 二分木記憶ツリー・検索"],
+                          ["memory", "記憶", "過去のやり取りのまとめ・検索"],
+                          ["routines", "定期", "マイセッション向けの定期チェック・ブリーフィング"],
                           ["changes", "変更", "ワークスペース変更・Diff・成果物"],
-                          ["sidechat", "サイド", "メインと並列に質問できるサイドチャット (/btw)"],
+                          ["overview", "詳細", "モデル・コスト・ログ"],
                         ] as const)
                       : ([
                           ["overview", "詳細", "セッション情報・分岐・コスト"],
@@ -4477,7 +4596,7 @@ export default function App() {
                           rightTab === id
                             ? id === "sidechat"
                               ? "border-sky-500 text-sky-200"
-                              : id === "memory"
+                              : id === "memory" || id === "routines"
                                 ? "border-violet-500 text-violet-200"
                                 : "border-indigo-500 text-white"
                             : "border-transparent text-slate-400 hover:text-slate-200"
@@ -4487,6 +4606,10 @@ export default function App() {
                         {id === "memory" && memoryCount > 0 ? (
                           <span className="shrink-0 rounded-full bg-violet-500/20 px-1.5 font-mono text-[10px] text-violet-300">
                             {memoryCount}
+                          </span>
+                        ) : id === "routines" && enabledMySessionRoutinesCount > 0 ? (
+                          <span className="shrink-0 rounded-full bg-violet-500/20 px-1.5 font-mono text-[10px] text-violet-300">
+                            {enabledMySessionRoutinesCount}
                           </span>
                         ) : id === "sidechat" && sideRunning ? (
                           <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
@@ -4538,6 +4661,16 @@ export default function App() {
                       )
                     }
                     onError={(msg) => setGlobalError(msg)}
+                  />
+                ) : rightTab === "routines" && detail.session.sessionMode === "optchat" && meta ? (
+                  <MySessionRoutinesPanel
+                    actorId={effectiveActor}
+                    meta={meta}
+                    jobs={mySessionScheduledJobs}
+                    onJobsChanged={handleMySessionJobsChanged}
+                    onRunTriggered={() => {
+                      void loadDetail(detail.session.id);
+                    }}
                   />
                 ) : rightTab === "sidechat" ? (
                   <SideChatPanel
@@ -4687,20 +4820,22 @@ export default function App() {
                             : ""}
                         </dd>
                       </div>
-                      <div className="flex justify-between gap-2">
-                        <dt className="text-slate-400">公開範囲</dt>
-                        <dd className="inline-flex items-center gap-1 font-medium text-slate-100">
-                          {detail.session.visibility === "personal" ? (
-                            <>
-                              <Lock className="h-3 w-3" /> 個人
-                            </>
-                          ) : (
-                            <>
-                              <Users className="h-3 w-3 text-indigo-400" /> チーム
-                            </>
-                          )}
-                        </dd>
-                      </div>
+                      {detail.session.sessionMode !== "optchat" && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-400">公開範囲</dt>
+                          <dd className="inline-flex items-center gap-1 font-medium text-slate-100">
+                            {detail.session.visibility === "personal" ? (
+                              <>
+                                <Lock className="h-3 w-3" /> 個人
+                              </>
+                            ) : (
+                              <>
+                                <Users className="h-3 w-3 text-indigo-400" /> チーム
+                              </>
+                            )}
+                          </dd>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between gap-2">
                         <dt className="text-slate-400">情報区分</dt>
                         <dd>
@@ -4710,14 +4845,18 @@ export default function App() {
                           />
                         </dd>
                       </div>
-                      <div className="flex justify-between gap-2">
-                        <dt className="text-slate-400">作成者</dt>
-                        <dd className="text-slate-200">{detail.session.ownerName}</dd>
-                      </div>
-                      <div className="flex justify-between gap-2">
-                        <dt className="text-slate-400">開始日時</dt>
-                        <dd className="text-slate-300">{formatTime(detail.session.createdAt)}</dd>
-                      </div>
+                      {detail.session.sessionMode !== "optchat" && (
+                        <>
+                          <div className="flex justify-between gap-2">
+                            <dt className="text-slate-400">作成者</dt>
+                            <dd className="text-slate-200">{detail.session.ownerName}</dd>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <dt className="text-slate-400">開始日時</dt>
+                            <dd className="text-slate-300">{formatTime(detail.session.createdAt)}</dd>
+                          </div>
+                        </>
+                      )}
                       {detail.session.forkedFromSessionId && (
                         <div className="flex items-start justify-between gap-2 border-t border-slate-800/80 pt-2">
                           <dt className="shrink-0 text-slate-400">分岐元</dt>
@@ -4961,7 +5100,7 @@ export default function App() {
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
               <div className="flex items-center gap-2 font-semibold text-white">
                 <Plug className="h-4 w-4 text-emerald-400" />
-                ホスト側 MCP サーバー ({mcpServers.filter((s) => s.status === "connected").length}/{mcpServers.length} 接続中)
+                MCP サーバー ({mcpServers.filter((s) => s.status === "connected").length}/{mcpServers.length} 接続中)
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -4989,7 +5128,7 @@ export default function App() {
 
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-xs">
               <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-400">
-                MCP サーバーはすべてホスト側の Control Plane 上で動作し、API キーや資格情報はサンドボックスに一切入りません。情報区分（<code className="text-slate-300">allowedClassifications</code>）に一致するセッションのみツールを発見・呼び出しでき、全実行が監査ログに記録されます。
+                認証情報は安全に管理され、権限に一致するセッションでのみ外部ツールを利用できます。
               </div>
 
               {mcpServers.length === 0 ? (

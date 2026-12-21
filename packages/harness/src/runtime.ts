@@ -33,6 +33,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import {
   buildFallbackPairSummary,
   formatOptChatFrontierPrompt,
+  isSilentNoNotifyText,
   listCompletedFoldBlocksAt,
   redactProxyTokens,
   type KovinStore,
@@ -57,6 +58,41 @@ export interface SubmitImageInput extends UserImageRef {
 
 export interface SubmitFileInput extends UserFileRef {
   content: string;
+}
+
+export interface ProactiveTurnOptions {
+  jobId: string;
+  jobName: string;
+  silentWhenNoAction?: boolean;
+  onProactiveResult?: (result: {
+    suppressed: boolean;
+    assistantText: string;
+    hasImportantEvent: boolean;
+  }) => Promise<void> | void;
+}
+
+function buildProactivePromptWrapper(prompt: string, proactive: ProactiveTurnOptions): string {
+  if (proactive.silentWhenNoAction) {
+    return [
+      `[Proactive Heartbeat Check — Routine: "${proactive.jobName}"]`,
+      "You are running a scheduled background heartbeat inside the user's personal OptChat session.",
+      "- Inspect your OptChat memory and the requested sources/tools thoroughly.",
+      "- If there is NOTHING genuinely important, urgent, failed, or actionable to report right now, do NOT call `render_ui` and reply with ONLY the exact token `[NO_NOTIFY]` (no explanation, no greeting).",
+      "- If there IS something worth notifying the user about (an issue, PR/CI failure, pending item, or concrete proactive proposal), present a concise Japanese briefing and—when proposing an action—use `render_ui` with clear approval buttons (`awaitResponse: \"true\"`).",
+      "",
+      "---",
+      prompt,
+    ].join("\n");
+  }
+  return [
+    `[Proactive Briefing — Routine: "${proactive.jobName}"]`,
+    "You are running a scheduled proactive briefing inside the user's personal OptChat session.",
+    "- Synthesize the user's OptChat memory (pending notes, recent decisions) together with the requested checks into a clear, concise Japanese briefing.",
+    "- Use `render_ui` when structured summary cards, tables, or approval buttons (`awaitResponse: \"true\"`) make the briefing easier to act on.",
+    "",
+    "---",
+    prompt,
+  ].join("\n");
 }
 
 const MAX_INLINE_ATTACHED_FILE_CHARS = 12_000;
@@ -97,6 +133,8 @@ import {
   SUBAGENT_WRITE_TOOL_NAMES,
   createKovinSandboxExtension,
   loadMergedSkillBundleFromSandbox,
+  type ManageMyRoutinesActionInput,
+  type ManageMyRoutinesActionResult,
 } from "./tools.js";
 import { resolveModelContextWindow } from "./models.js";
 
@@ -173,6 +211,10 @@ export interface KovinHarnessRuntimeOptions {
       limit?: number;
     },
   ): Promise<SessionSearchHit[]> | SessionSearchHit[];
+  manageMyRoutines?(
+    sessionId: string,
+    input: ManageMyRoutinesActionInput,
+  ): Promise<ManageMyRoutinesActionResult>;
   summarizeOptChatPair?(params: {
     sessionId: string;
     level: number;
@@ -193,6 +235,8 @@ interface QueuedTurnItem {
   files: SubmitFileInput[];
   fileRefs: UserFileRef[];
   source?: OptChatEntrySource;
+  proactive?: ProactiveTurnOptions;
+  onTurnSettled?: (result: { ok: boolean; error?: string }) => Promise<void> | void;
   createdAt: string;
   resolve?: () => void;
   reject?: (err: unknown) => void;
@@ -227,6 +271,7 @@ interface ManagedHarness {
     files?: UserFileRef[];
     steered?: boolean;
     steerId?: string;
+    proactiveJobName?: string;
     activatedSkill?: {
       name: string;
       slug: string;
@@ -245,6 +290,11 @@ interface ManagedHarness {
   optChatTurnBuffer?: {
     source: OptChatEntrySource;
     userTexts: string[];
+  };
+  activeProactive?: {
+    options: ProactiveTurnOptions;
+    createdEventIds: string[];
+    hasImportantEvent: boolean;
   };
   sideChat?: SideChatRuntimeState;
   lastDeltaText: string;
@@ -333,6 +383,17 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
   }
   if (name === "optchat_search" && typeof record.query === "string") {
     return `"${clip(record.query, 80)}"`;
+  }
+  if (name === "manage_my_routines" && typeof record.action === "string") {
+    const label =
+      typeof record.name === "string" && record.name.trim()
+        ? record.name.trim()
+        : typeof record.prompt === "string" && record.prompt.trim()
+          ? clip(record.prompt, 48)
+          : typeof record.jobId === "string" && record.jobId.trim()
+            ? record.jobId.trim()
+            : "";
+    return label ? `${record.action}: ${label}` : record.action;
   }
   if (name.startsWith("mcp__")) {
     for (const key of ["query", "libraryName", "libraryId", "topic", "url", "path", "id", "title", "name"]) {
@@ -465,10 +526,14 @@ export class KovinHarnessRuntime {
           sizeBytes: info.sizeBytes,
           contentPreview: info.contentPreview,
         });
+        const cur = this.managed.get(sessionId);
+        if (cur?.activeProactive) cur.activeProactive.hasImportantEvent = true;
         this.emitAndPersist(sessionId, "artifact", { artifact });
       },
       onRenderUi: (info) => {
         const uiId = `ui_${crypto.randomBytes(6).toString("hex")}`;
+        const cur = this.managed.get(sessionId);
+        if (cur?.activeProactive) cur.activeProactive.hasImportantEvent = true;
         this.emitAndPersist(sessionId, "ui", {
           uiId,
           title: info.title,
@@ -480,6 +545,8 @@ export class KovinHarnessRuntime {
         return { uiId };
       },
       onExposePreview: async (port, label) => {
+        const cur = this.managed.get(sessionId);
+        if (cur?.activeProactive) cur.activeProactive.hasImportantEvent = true;
         const result = await this.options.exposePreview(sessionId, port, label);
         return result;
       },
@@ -513,6 +580,13 @@ export class KovinHarnessRuntime {
               this.options.store.zoomOptChatMemory(sessionId, startSeq, endSeq),
             onOptChatSearch: ({ query, limit }) =>
               this.options.store.searchOptChatEntries(sessionId, query, limit),
+            ...(this.options.manageMyRoutines
+              ? {
+                  onManageMyRoutines: (input) =>
+                    this.options.manageMyRoutines!(sessionId, input),
+                  isProactiveTurn: () => Boolean(this.managed.get(sessionId)?.activeProactive),
+                }
+              : {}),
           }
         : {}),
       onSpawnSubagent: async ({ role, prompt, readOnly }) => {
@@ -622,12 +696,15 @@ export class KovinHarnessRuntime {
               !state.startedToolCalls.has(slot.callId)
             ) {
               state.startedToolCalls.add(slot.callId);
-              this.emitAndPersist(sessionId, "tool_start", {
+              const evt = this.emitAndPersist(sessionId, "tool_start", {
                 callId: slot.callId,
                 name: slot.name,
                 status: slot.status,
                 summary: state.toolSummaryByCallId.get(slot.callId),
               });
+              if (state.activeProactive?.options.silentWhenNoAction) {
+                state.activeProactive.createdEventIds.push(evt.id);
+              }
             }
           }
         }
@@ -649,7 +726,10 @@ export class KovinHarnessRuntime {
           }
 
           const partialText = redactProxyTokens(extractTextFromContent(live.generation.message.content));
-          if (partialText && partialText !== state.lastDeltaText) {
+          const suppressSilentDelta =
+            Boolean(state.activeProactive?.options.silentWhenNoAction) &&
+            (isSilentNoNotifyText(partialText) || /^\[?NO_?N?O?T?I?F?Y?\]?$/i.test(partialText.trim()));
+          if (partialText && !suppressSilentDelta && partialText !== state.lastDeltaText) {
             state.lastDeltaText = partialText;
             // Stream ephemeral delta without bloating SQLite event log
             this.options.onEvent?.({
@@ -958,14 +1038,20 @@ export class KovinHarnessRuntime {
           this.emitQueueSnapshot(sessionId, state);
         }
       }
-      this.emitAndPersist(sessionId, "user", {
+      const evt = this.emitAndPersist(sessionId, "user", {
         entryId: Number(entry.id),
         text,
         ...(images.length > 0 ? { images } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(pending?.steered ? { steered: true } : {}),
+        ...(pending?.proactiveJobName
+          ? { proactive: true, jobName: pending.proactiveJobName }
+          : {}),
         ...(pending?.activatedSkill ? { activatedSkill: pending.activatedSkill } : {}),
       });
+      if (state.activeProactive?.options.silentWhenNoAction) {
+        state.activeProactive.createdEventIds.push(evt.id);
+      }
       return;
     }
 
@@ -997,8 +1083,13 @@ export class KovinHarnessRuntime {
           state.toolSummaryByCallId.set(tc.id, redactProxyTokens(summary));
         }
       }
-      if (text) {
-        this.emitAndPersist(sessionId, "assistant", {
+      const isSilentSentinel =
+        Boolean(state.activeProactive?.options.silentWhenNoAction) &&
+        toolCalls.length === 0 &&
+        Boolean(text) &&
+        isSilentNoNotifyText(text);
+      if (text && !isSilentSentinel) {
+        const evt = this.emitAndPersist(sessionId, "assistant", {
           entryId: Number(entry.id),
           text: redactProxyTokens(text),
           ...(thinking ? { thinking } : {}),
@@ -1006,13 +1097,19 @@ export class KovinHarnessRuntime {
           stopReason: msg?.stopReason,
           usage: msg?.usage,
         });
-      } else if (thinking) {
+        if (state.activeProactive?.options.silentWhenNoAction) {
+          state.activeProactive.createdEventIds.push(evt.id);
+        }
+      } else if (thinking && !isSilentSentinel) {
         // Persist intermediate reasoning on pure tool-call turns so users can inspect thinking steps
-        this.emitAndPersist(sessionId, "thinking", {
+        const evt = this.emitAndPersist(sessionId, "thinking", {
           entryId: Number(entry.id),
           thinking,
           toolCalls,
         });
+        if (state.activeProactive?.options.silentWhenNoAction) {
+          state.activeProactive.createdEventIds.push(evt.id);
+        }
       }
       return;
     }
@@ -1025,7 +1122,7 @@ export class KovinHarnessRuntime {
       if (callId) {
         state.toolSummaryByCallId.delete(callId);
       }
-      this.emitAndPersist(sessionId, "tool_end", {
+      const evt = this.emitAndPersist(sessionId, "tool_end", {
         entryId: Number(entry.id),
         callId,
         name: msg?.toolName,
@@ -1033,6 +1130,9 @@ export class KovinHarnessRuntime {
         isError: Boolean(msg?.isError),
         output: text.slice(0, 4000),
       });
+      if (state.activeProactive?.options.silentWhenNoAction) {
+        state.activeProactive.createdEventIds.push(evt.id);
+      }
     }
   }
 
@@ -1544,6 +1644,8 @@ export class KovinHarnessRuntime {
     options?: {
       emitRunningStatus?: boolean;
       source?: OptChatEntrySource;
+      proactive?: ProactiveTurnOptions;
+      onTurnSettled?: (result: { ok: boolean; error?: string }) => Promise<void> | void;
       onSettled?: () => void;
       onFailed?: (err: unknown) => void;
     },
@@ -1554,6 +1656,15 @@ export class KovinHarnessRuntime {
     managed.lastDeltaText = "";
     managed.lastDeltaThinking = "";
 
+    const proactive = options?.proactive;
+    managed.activeProactive = proactive
+      ? {
+          options: proactive,
+          createdEventIds: [],
+          hasImportantEvent: false,
+        }
+      : undefined;
+
     if (options?.emitRunningStatus !== false) {
       this.options.store.updateSession(sessionId, { status: "running" });
       this.emitAndPersist(sessionId, "status", { status: "running" });
@@ -1562,17 +1673,24 @@ export class KovinHarnessRuntime {
     const { trimmedContent, imageRefs, fileRefs, activatedSkill, submissionContent } =
       await this.prepareSubmissionInput(sessionId, content, images, files);
 
+    const effectiveSubmissionContent =
+      proactive && typeof submissionContent === "string"
+        ? buildProactivePromptWrapper(submissionContent, proactive)
+        : submissionContent;
+
     const currentSession = this.options.store.getSession(sessionId);
     if (currentSession?.sessionMode === "optchat") {
       await this.rotateOptChatTurnConversation(managed, currentSession);
-      const turnSource = options?.source ?? "web";
-      const fallbackLabel =
-        trimmedContent ||
-        (fileRefs.length > 0
-          ? `[添付ファイル: ${fileRefs.map((f) => f.name).join(", ")}]`
-          : imageRefs.length > 0
-            ? `[添付画像: ${imageRefs.map((i) => i.name).join(", ")}]`
-            : "");
+      const turnSource: OptChatEntrySource =
+        options?.source ?? (proactive ? "proactive" : "web");
+      const fallbackLabel = proactive
+        ? `[能動チェック: ${proactive.jobName}]`
+        : trimmedContent ||
+          (fileRefs.length > 0
+            ? `[添付ファイル: ${fileRefs.map((f) => f.name).join(", ")}]`
+            : imageRefs.length > 0
+              ? `[添付画像: ${imageRefs.map((i) => i.name).join(", ")}]`
+              : "");
       managed.optChatTurnBuffer = {
         source: turnSource,
         userTexts: fallbackLabel ? [fallbackLabel] : [],
@@ -1585,6 +1703,7 @@ export class KovinHarnessRuntime {
       displayText: trimmedContent,
       images: imageRefs,
       ...(fileRefs.length > 0 ? { files: fileRefs } : {}),
+      ...(proactive ? { proactiveJobName: proactive.jobName } : {}),
       ...(activatedSkill ? { activatedSkill } : {}),
     });
 
@@ -1593,7 +1712,7 @@ export class KovinHarnessRuntime {
       submission = await managed.rootConversation.submit(
         {
           type: "input",
-          content: submissionContent,
+          content: effectiveSubmissionContent,
           whenBusy: "followUp",
         },
         BACKGROUND_CONTEXT,
@@ -1601,6 +1720,7 @@ export class KovinHarnessRuntime {
     } catch (err) {
       managed.activeTurn = false;
       managed.optChatTurnBuffer = undefined;
+      managed.activeProactive = undefined;
       options?.onFailed?.(err);
       throw err;
     }
@@ -1611,12 +1731,22 @@ export class KovinHarnessRuntime {
         if (!this.options.store.getSession(sessionId)) {
           managed.activeTurn = false;
           managed.optChatTurnBuffer = undefined;
+          managed.activeProactive = undefined;
           options?.onSettled?.();
           return;
         }
         if (managed.aborted) {
           managed.activeTurn = false;
           managed.optChatTurnBuffer = undefined;
+          const abortedProactive = managed.activeProactive;
+          managed.activeProactive = undefined;
+          if (abortedProactive) {
+            await abortedProactive.options.onProactiveResult?.({
+              suppressed: true,
+              assistantText: "",
+              hasImportantEvent: false,
+            });
+          }
           options?.onSettled?.();
           return;
         }
@@ -1627,36 +1757,92 @@ export class KovinHarnessRuntime {
         if (!this.options.store.getSession(sessionId) || managed.aborted) {
           managed.activeTurn = false;
           managed.optChatTurnBuffer = undefined;
+          managed.activeProactive = undefined;
           options?.onSettled?.();
           return;
         }
 
-        // Persist OptChat turn into append-only binary-tree memory before draining queued follow-ups
+        // Evaluate proactive silent suppression (`[NO_NOTIFY]`) & persist OptChat memory before draining queue
         const optChatBuf = managed.optChatTurnBuffer;
         managed.optChatTurnBuffer = undefined;
+        const proactiveState = managed.activeProactive;
+        managed.activeProactive = undefined;
+
+        let turnAssistantText = "";
         if (
-          optChatBuf &&
           settled.status === "done" &&
-          this.options.store.getSession(sessionId)?.sessionMode === "optchat"
+          (proactiveState ||
+            (optChatBuf && this.options.store.getSession(sessionId)?.sessionMode === "optchat"))
         ) {
-          let assistantText = "";
           try {
             const ctx = await managed.rootConversation.context(BACKGROUND_CONTEXT);
-            assistantText = ctx.messages
+            turnAssistantText = ctx.messages
               .filter((m) => m.role === "assistant")
               .map((m) => redactProxyTokens(extractTextFromContent(m.content).trim()))
               .filter(Boolean)
               .join("\n\n");
           } catch {
-            assistantText = "";
+            turnAssistantText = "";
           }
-          const userText = optChatBuf.userTexts.filter(Boolean).join("\n\n").trim();
-          await this.recordOptChatTurnAndFold(
-            sessionId,
-            userText,
-            assistantText,
-            optChatBuf.source,
-          );
+        }
+
+        const suppressed =
+          Boolean(proactiveState?.options.silentWhenNoAction) &&
+          !proactiveState?.hasImportantEvent &&
+          (!turnAssistantText || isSilentNoNotifyText(turnAssistantText));
+
+        if (proactiveState && suppressed) {
+          // Cleanly scrub silent heartbeat noise from session timeline without touching memory or unread count
+          for (const evtId of proactiveState.createdEventIds) {
+            this.options.store.deleteEventById(evtId);
+          }
+          await proactiveState.options.onProactiveResult?.({
+            suppressed: true,
+            assistantText: turnAssistantText,
+            hasImportantEvent: false,
+          });
+        } else {
+          if (
+            optChatBuf &&
+            settled.status === "done" &&
+            this.options.store.getSession(sessionId)?.sessionMode === "optchat"
+          ) {
+            const userText = optChatBuf.userTexts.filter(Boolean).join("\n\n").trim();
+            await this.recordOptChatTurnAndFold(
+              sessionId,
+              userText,
+              turnAssistantText,
+              optChatBuf.source,
+            );
+          }
+          if (proactiveState && settled.status === "done") {
+            this.options.store.incrementSessionUnread(sessionId, 1);
+            await proactiveState.options.onProactiveResult?.({
+              suppressed: false,
+              assistantText: turnAssistantText,
+              hasImportantEvent: proactiveState.hasImportantEvent,
+            });
+          } else if (proactiveState) {
+            await proactiveState.options.onProactiveResult?.({
+              suppressed: true,
+              assistantText: "",
+              hasImportantEvent: false,
+            });
+          }
+        }
+
+        if (options?.onTurnSettled) {
+          try {
+            await options.onTurnSettled({
+              ok: settled.status === "done",
+              error:
+                settled.status === "done"
+                  ? undefined
+                  : `Turn ended with status: ${settled.status}`,
+            });
+          } catch {
+            // ignore observer callback errors
+          }
         }
 
         options?.onSettled?.();
@@ -1669,6 +1855,8 @@ export class KovinHarnessRuntime {
             await this.executeTurn(managed, next.content, next.images, next.files, {
               emitRunningStatus: false,
               source: next.source,
+              proactive: next.proactive,
+              onTurnSettled: next.onTurnSettled,
               onSettled: next.resolve,
               onFailed: next.reject,
             });
@@ -1694,8 +1882,31 @@ export class KovinHarnessRuntime {
           settlement: settled.status,
         });
       })
-      .catch((err) => {
+      .catch(async (err) => {
         managed.optChatTurnBuffer = undefined;
+        const failedProactive = managed.activeProactive;
+        managed.activeProactive = undefined;
+        if (failedProactive) {
+          try {
+            await failedProactive.options.onProactiveResult?.({
+              suppressed: true,
+              assistantText: "",
+              hasImportantEvent: false,
+            });
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+        if (options?.onTurnSettled) {
+          try {
+            await options.onTurnSettled({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          } catch {
+            // ignore observer callback errors
+          }
+        }
         options?.onFailed?.(err);
         managed.activeTurn = false;
         if (!this.options.store.getSession(sessionId)) return;
@@ -1733,6 +1944,8 @@ export class KovinHarnessRuntime {
       files?: SubmitFileInput[];
       mode?: MessageDispatchMode;
       source?: OptChatEntrySource;
+      proactive?: ProactiveTurnOptions;
+      onTurnSettled?: (result: { ok: boolean; error?: string }) => Promise<void> | void;
     },
   ): Promise<{
     submissionId: string;
@@ -1869,6 +2082,8 @@ export class KovinHarnessRuntime {
         files,
         fileRefs,
         source: options?.source,
+        proactive: options?.proactive,
+        onTurnSettled: options?.onTurnSettled,
         createdAt: new Date().toISOString(),
         resolve: resolveWaiter,
         reject: rejectWaiter,
@@ -1901,6 +2116,8 @@ export class KovinHarnessRuntime {
       {
         emitRunningStatus: true,
         source: options?.source,
+        proactive: options?.proactive,
+        onTurnSettled: options?.onTurnSettled,
       },
     );
 

@@ -12,6 +12,10 @@
     "./ui-catalog": {
       "types": "./dist/ui-catalog.d.ts",
       "default": "./dist/ui-catalog.js"
+    },
+    "./cron": {
+      "types": "./dist/cron.d.ts",
+      "default": "./dist/cron.js"
     }
   },
   "scripts": {

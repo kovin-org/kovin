@@ -9,6 +9,16 @@ import type {
 /** Number of most-recent raw turns kept verbatim in the per-turn frontier view. */
 export const DEFAULT_OPTCHAT_RECENT_WINDOW = 6;
 
+/**
+ * Detect whether a proactive heartbeat reply explicitly signals "nothing to notify" (`[NO_NOTIFY]`).
+ * Matches bare `NO_NOTIFY` / `[NO_NOTIFY]` with optional surrounding whitespace or code ticks.
+ */
+export function isSilentNoNotifyText(text: string): boolean {
+  const cleaned = text.replace(/`/g, "").trim();
+  if (!cleaned) return false;
+  return /^\[?\s*NO_NOTIFY\s*\]?\.?$/i.test(cleaned);
+}
+
 const MAX_LEAF_SUMMARY_CHARS = 180;
 const MAX_NODE_SUMMARY_CHARS = 260;
 
@@ -315,7 +325,12 @@ export function formatOptChatFrontierPrompt(snapshot: OptChatMemorySnapshot): st
     lines.push("", "### Recent Turns (Verbatim)");
     for (const entry of snapshot.recentEntries) {
       const roleTag = entry.role === "user" ? "User" : "Assistant";
-      const srcTag = entry.source === "slack_dm" ? " (Slack DM)" : "";
+      const srcTag =
+        entry.source === "slack_dm"
+          ? " (Slack DM)"
+          : entry.source === "proactive"
+            ? " (Proactive)"
+            : "";
       const ts = entry.createdAt ? ` [${entry.createdAt.slice(0, 16).replace("T", " ")}]` : "";
       const clipped =
         entry.content.length > 2400

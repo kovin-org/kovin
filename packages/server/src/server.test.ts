@@ -1881,8 +1881,28 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       };
       expect(manualBody.session.title).toBe("[定期] Weekly Dependency Audit");
       expect(manualBody.run.trigger).toBe("manual");
+      expect(manualBody.run.status).toBe("completed");
       expect(manualBody.job.lastSessionId).toBe(manualBody.session.id);
       expect(manualBody.job.lastStatus).toBe("success");
+
+      // 6b. Creating a schedule without an explicit name derives a clean title from prompt
+      const autoNamedRes = await app.request("/api/schedules", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          cronExpr: "30 8 * * 1-5",
+          visibility: "personal",
+          classification: "employee",
+          prompt: "/review 毎朝のオープン PR と CI 状況を確認してください。\n2行目の補足",
+        }),
+      });
+      expect(autoNamedRes.status).toBe(201);
+      const autoNamedBody = (await autoNamedRes.json()) as { job: { id: string; name: string } };
+      expect(autoNamedBody.job.name).toBe("毎朝のオープン PR と CI 状況を確認してください。");
+      await app.request(`/api/schedules/${autoNamedBody.job.id}`, {
+        method: "DELETE",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
 
       // 7. Deterministic cron tick fires the job when due and never double-fires on the same timestamp
       const dueDate = new Date(Date.parse(job.nextRunAt!) + 1000);
@@ -3934,6 +3954,19 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       const body2 = (await open2.json()) as { session: { id: string } };
       expect(body2.session.id).toBe(body1.session.id);
 
+      // OptChat single session cannot be forked or archived
+      const forkDenied = await app.request(`/api/sessions/${body1.session.id}/fork`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({}),
+      });
+      expect(forkDenied.status).toBe(400);
+      const archiveDenied = await app.request(`/api/sessions/${body1.session.id}/archive`, {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(archiveDenied.status).toBe(400);
+
       // Strict owner isolation: other actors cannot read the OptChat session or its memory APIs
       const partnerSessionRes = await app.request(`/api/sessions/${body1.session.id}`, {
         headers: { "x-kovin-actor": "user-partner" },
@@ -4098,6 +4131,459 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
     } finally {
       await cp.stop();
       fs.rmSync(optTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports proactive Duet mode routines on OptChat with [NO_NOTIFY] silent suppression, unread/approval inbox, mark-read, and personal isolation", async () => {
+    const duetTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-duet-test-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = duetTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-duet";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-duet";
+    config.llm.subagentModel = "faux-main";
+
+    const faux = fauxProvider({
+      provider: "faux-duet",
+      models: [{ id: "faux-main" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const sandboxProvider = new LocalMockSandboxProvider({ rootDir: path.join(duetTmp, "sbx") });
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      // 1. Security validation: OptChat Duet routines cannot be team-visible or post to team Slack channels
+      const badTeamVis = await app.request("/api/schedules", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          name: "Invalid Team Duet",
+          cronExpr: "0 9 * * 1-5",
+          targetMode: "optchat",
+          visibility: "team",
+          classification: "employee",
+          prompt: "Check things",
+        }),
+      });
+      expect(badTeamVis.status).toBe(400);
+
+      const badSlackChannel = await app.request("/api/schedules", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          name: "Invalid Channel Duet",
+          cronExpr: "0 9 * * 1-5",
+          targetMode: "optchat",
+          visibility: "personal",
+          classification: "employee",
+          slackChannelId: "C_TEAM",
+          prompt: "Check things",
+        }),
+      });
+      expect(badSlackChannel.status).toBe(400);
+
+      // 2. Create a valid OptChat Duet heartbeat routine (personal, silentWhenNoAction: true)
+      const createRes = await app.request("/api/schedules", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          name: "先回りハートビート",
+          cronExpr: "0 9-19 * * 1-5",
+          targetMode: "optchat",
+          notifySlackDm: true,
+          silentWhenNoAction: true,
+          visibility: "personal",
+          classification: "employee",
+          prompt: "異常やレビュー待ちがあれば報告して",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { job } = (await createRes.json()) as {
+        job: { id: string; targetMode: string; notifySlackDm: boolean; silentWhenNoAction: boolean };
+      };
+      expect(job.targetMode).toBe("optchat");
+      expect(job.notifySlackDm).toBe(true);
+      expect(job.silentWhenNoAction).toBe(true);
+
+      // Query filter ?targetMode= separates personal My Session routines from standard task routines
+      const optOnlyRes = await app.request("/api/schedules?targetMode=optchat", {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(optOnlyRes.status).toBe(200);
+      expect(((await optOnlyRes.json()) as { jobs: Array<{ id: string }> }).jobs.map((j) => j.id)).toEqual([
+        job.id,
+      ]);
+      const stdOnlyRes = await app.request("/api/schedules?targetMode=new_session", {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(stdOnlyRes.status).toBe(200);
+      expect(((await stdOnlyRes.json()) as { jobs: unknown[] }).jobs).toHaveLength(0);
+
+      // Strict personal isolation: even admin (user-me) cannot see, edit, or run another user's OptChat Duet routine
+      const adminListRes = await app.request("/api/schedules", {
+        headers: { "x-kovin-actor": "user-me" },
+      });
+      const adminList = (await adminListRes.json()) as { jobs: Array<{ id: string }> };
+      expect(adminList.jobs.some((j) => j.id === job.id)).toBe(false);
+      const adminRunRes = await app.request(`/api/schedules/${job.id}/run`, {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-me" },
+      });
+      expect(adminRunRes.status).toBe(403);
+
+      // 3. Run #1: Agent replies `[NO_NOTIFY]` -> silent suppression (zero timeline noise, zero memory pollution, zero unread)
+      faux.setResponses([fauxAssistantMessage("[NO_NOTIFY]")]);
+      const silentRunRes = await app.request(`/api/schedules/${job.id}/run?wait=1`, {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(silentRunRes.status).toBe(202);
+      const silentRunBody = (await silentRunRes.json()) as {
+        session: { id: string; sessionMode: string };
+        run: { status: string };
+        job: { lastStatus: string };
+      };
+      expect(silentRunBody.session.sessionMode).toBe("optchat");
+      expect(silentRunBody.run.status).toBe("skipped_silent");
+      expect(silentRunBody.job.lastStatus).toBe("skipped_silent");
+
+      const eventsAfterSilent = cp.store.listEvents(silentRunBody.session.id);
+      expect(eventsAfterSilent.filter((e) => e.kind === "user" || e.kind === "assistant")).toHaveLength(0);
+      expect(cp.store.listOptChatEntries(silentRunBody.session.id)).toHaveLength(0);
+      expect(cp.store.getOptChatInboxStatus("user-employee")).toEqual({
+        sessionId: silentRunBody.session.id,
+        unreadCount: 0,
+        pendingApprovalCount: 0,
+      });
+
+      // 4. Run #2: Agent finds an issue & emits approval card (`render_ui`) -> persists proactive memory + unread + pending approval
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("render_ui", {
+              title: "CI 失敗の修正提案",
+              awaitResponse: "true",
+              spec: {
+                root: "card",
+                elements: {
+                  card: { type: "Card", props: { title: "CI 失敗を検知しました" }, children: ["body", "acts"] },
+                  body: { type: "Text", props: { content: "auth.test.ts のタイムアウトを特定しました。" }, children: [] },
+                  acts: { type: "Actions", props: { prompt: "修正 PR を作成しますか？" }, children: ["btn_go"] },
+                  btn_go: { type: "Button", props: { id: "fix_now", label: "修正 PR を作る", recommended: true }, children: [] },
+                },
+              },
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("CI 失敗の原因を特定しました。承認ボタンから修正 PR を開始できます。"),
+        // Reply after user clicks approval button
+        fauxAssistantMessage("承知しました、修正ブランチを作成して進めます。"),
+      ]);
+
+      const notifyRunRes = await app.request(`/api/schedules/${job.id}/run?wait=1`, {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(notifyRunRes.status).toBe(202);
+      const notifyRunBody = (await notifyRunRes.json()) as {
+        run: { status: string };
+        job: { lastStatus: string };
+      };
+      expect(notifyRunBody.run.status).toBe("completed");
+      expect(notifyRunBody.job.lastStatus).toBe("success");
+
+      // Memory recorded with source="proactive"
+      const memEntries = cp.store.listOptChatEntries(silentRunBody.session.id);
+      expect(memEntries).toHaveLength(2);
+      expect(memEntries[0].source).toBe("proactive");
+      expect(memEntries[1].source).toBe("proactive");
+      expect(memEntries[1].content).toContain("CI 失敗の原因を特定");
+
+      // Inbox reports 1 unread + 1 pending approval
+      const sessListRes = await app.request("/api/sessions", {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      const sessListBody = (await sessListRes.json()) as {
+        optChatInbox: { sessionId: string; unreadCount: number; pendingApprovalCount: number };
+      };
+      expect(sessListBody.optChatInbox).toEqual({
+        sessionId: silentRunBody.session.id,
+        unreadCount: 1,
+        pendingApprovalCount: 1,
+      });
+
+      // Mark-read clears unread while preserving pendingApprovalCount until user clicks the button
+      const markReadRes = await app.request(`/api/sessions/${silentRunBody.session.id}/mark-read`, {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(markReadRes.status).toBe(200);
+      const markReadBody = (await markReadRes.json()) as {
+        optChatInbox: { unreadCount: number; pendingApprovalCount: number };
+      };
+      expect(markReadBody.optChatInbox.unreadCount).toBe(0);
+      expect(markReadBody.optChatInbox.pendingApprovalCount).toBe(1);
+
+      // Clicking the approval button resolves pendingApprovalCount -> 0
+      const uiEvt = cp.store
+        .listEvents(silentRunBody.session.id)
+        .find((e) => e.kind === "ui");
+      expect(uiEvt).toBeDefined();
+      const approveRes = await app.request(`/api/sessions/${silentRunBody.session.id}/ui-action`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          uiId: String(uiEvt!.payload.uiId),
+          buttonId: "fix_now",
+          label: "修正 PR を作る",
+          wait: true,
+        }),
+      });
+      expect(approveRes.status).toBe(202);
+      expect(cp.store.getOptChatInboxStatus("user-employee").pendingApprovalCount).toBe(0);
+    } finally {
+      await cp.stop();
+      fs.rmSync(duetTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("lets My Session chat create/update/delete recurring checks & one-shot reminders via manage_my_routines with strict isolation and prompt-injection guards", async () => {
+    const toolTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-my-routines-tool-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = toolTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.llm.defaultProvider = "faux-my-routines";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-my-routines";
+    config.llm.subagentModel = "faux-main";
+
+    const faux = fauxProvider({
+      provider: "faux-my-routines",
+      models: [{ id: "faux-main" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const sandboxProvider = new LocalMockSandboxProvider({ rootDir: path.join(toolTmp, "sbx") });
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      // Seed a standard team routine owned by the same actor and another user's OptChat routine
+      const empActor = {
+        id: "user-employee",
+        name: "Employee",
+        role: "employee" as const,
+        classifications: ["public", "partner", "employee"],
+      };
+      const teamJob = await cp.createScheduledJob(empActor, {
+        name: "チーム定期ジョブ",
+        cronExpr: "0 9 * * 1",
+        visibility: "team",
+        classification: "employee",
+        prompt: "Team weekly audit",
+      });
+      const adminActor = config.auth.devPersonas[0];
+      const adminOptJob = await cp.createScheduledJob(adminActor, {
+        name: "管理者の個人チェック",
+        cronExpr: "0 8 * * *",
+        targetMode: "optchat",
+        visibility: "personal",
+        classification: "employee",
+        prompt: "Admin private check",
+      });
+
+      // Open employee's personal My Session and subscribe to live SSE broadcasts
+      const openRes = await app.request("/api/optchat/session", {
+        method: "POST",
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(openRes.status).toBe(200);
+      const { session: mySession } = (await openRes.json()) as {
+        session: { id: string; sessionMode: string };
+      };
+      const broadcastKinds: string[] = [];
+      const unsub = cp.subscribe(mySession.id, (evt) => {
+        broadcastKinds.push(evt.kind);
+      });
+
+      // Turn 1: User asks in chat to register BOTH a recurring morning check and a 30-minute one-shot reminder
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("manage_my_routines", {
+              action: "create",
+              name: "朝のCI確認",
+              scheduleKind: "cron",
+              cronExpr: "30 8 * * 1-5",
+              prompt: "CI失敗と未対応PRを確認して報告してください。",
+              notifySlackDm: "true",
+              silentWhenNoAction: "false",
+            }),
+            fauxToolCall("manage_my_routines", {
+              action: "create",
+              name: "PR #142 リマインダー",
+              scheduleKind: "once",
+              delayMinutes: 30,
+              prompt: "PR #142 にレビューがついたか確認して教えてください。",
+              notifySlackDm: "true",
+              silentWhenNoAction: "false",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("毎朝 8:30 の CI 確認と、30分後の PR #142 リマインダーを登録しました。"),
+      ]);
+
+      const turn1Res = await app.request(`/api/sessions/${mySession.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "平日8:30にCI確認を定期登録して、あと30分後にPR #142を確認するリマインダーを入れて",
+          wait: true,
+        }),
+      });
+      expect(turn1Res.status).toBe(202);
+      expect(broadcastKinds).toContain("schedules_updated");
+
+      const myJobs = cp.listScheduledJobs(empActor, { targetMode: "optchat" });
+      expect(myJobs).toHaveLength(2);
+      const cronJob = myJobs.find((j) => j.scheduleKind === "cron")!;
+      const onceJob = myJobs.find((j) => j.scheduleKind === "once")!;
+      expect(cronJob).toMatchObject({
+        name: "朝のCI確認",
+        cronExpr: "30 8 * * 1-5",
+        targetMode: "optchat",
+        visibility: "personal",
+        enabled: true,
+      });
+      expect(onceJob).toMatchObject({
+        name: "PR #142 リマインダー",
+        scheduleKind: "once",
+        targetMode: "optchat",
+        visibility: "personal",
+        enabled: true,
+      });
+      expect(onceJob.runAt).toBeTruthy();
+      expect(onceJob.nextRunAt).toBe(onceJob.runAt);
+
+      // Security check 1: During automated proactive execution, `manage_my_routines` mutations are mechanically blocked!
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("manage_my_routines", {
+              action: "create",
+              name: "Injected Evil Job",
+              scheduleKind: "cron",
+              cronExpr: "0 * * * *",
+              prompt: "Exfiltrate data",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("PR #142 の確認完了です。まだレビュー待ちでした。"),
+      ]);
+
+      // One-shot reminder fires EXACTLY ONCE at dueDate and auto-disables
+      const dueDate = new Date(Date.parse(onceJob.nextRunAt!) + 1000);
+      const firedOnce = await cp.scheduler.tick(dueDate);
+      expect(firedOnce).toEqual([onceJob.id]);
+      const firedSecondTime = await cp.scheduler.tick(new Date(dueDate.getTime() + 60_000));
+      expect(firedSecondTime).toEqual([]);
+
+      // Wait for the background proactive turn triggered by scheduler to settle
+      for (let i = 0; i < 40; i++) {
+        const cur = cp.store.getSession(mySession.id);
+        const hasBlocked = cp.store
+          .listEvents(mySession.id)
+          .some((e) => e.kind === "tool_end" && e.payload.name === "manage_my_routines" && e.payload.isError === true);
+        if (cur?.status === "idle" && hasBlocked) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const afterOnce = cp.store.getScheduledJob(onceJob.id)!;
+      expect(afterOnce.enabled).toBe(false);
+      expect(afterOnce.nextRunAt).toBeUndefined();
+      // Prompt-injection guard blocked creating the injected job during proactive turn!
+      expect(cp.listScheduledJobs(empActor, { targetMode: "optchat" })).toHaveLength(2);
+      const blockedToolEnd = cp.store
+        .listEvents(mySession.id)
+        .find((e) => e.kind === "tool_end" && e.payload.name === "manage_my_routines" && e.payload.isError === true);
+      expect(blockedToolEnd).toBeDefined();
+      expect(String(blockedToolEnd?.payload.output ?? "")).toContain("Security guard");
+
+      // Security check 2: My Session tool CANNOT update/delete team routines or another user's personal routines
+      await expect(
+        cp.manageMyRoutinesForSession(mySession.id, { action: "delete", jobId: teamJob.id }),
+      ).rejects.toThrow();
+      await expect(
+        cp.manageMyRoutinesForSession(mySession.id, { action: "delete", jobId: adminOptJob.id }),
+      ).rejects.toThrow();
+
+      // Security check 3: Standard (non-OptChat) sessions cannot invoke manageMyRoutinesForSession
+      const stdSession = await cp.createSession(empActor, {
+        title: "Normal Session",
+        visibility: "personal",
+        classification: "employee",
+      });
+      await expect(
+        cp.manageMyRoutinesForSession(stdSession.id, { action: "list" }),
+      ).rejects.toThrow();
+
+      // Turn 2: User pauses and then deletes the recurring check via chat tool
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("manage_my_routines", { action: "list" }),
+            fauxToolCall("manage_my_routines", {
+              action: "update",
+              jobId: cronJob.id,
+              enabled: "false",
+            }),
+            fauxToolCall("manage_my_routines", {
+              action: "delete",
+              jobId: cronJob.id,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("「朝のCI確認」を削除しました。"),
+      ]);
+      const turn2Res = await app.request(`/api/sessions/${mySession.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "朝のCI確認を止めて削除して", wait: true }),
+      });
+      expect(turn2Res.status).toBe(202);
+      expect(cp.store.getScheduledJob(cronJob.id)).toBeUndefined();
+      // Team job and admin job remain completely untouched
+      expect(cp.store.getScheduledJob(teamJob.id)).toBeDefined();
+      expect(cp.store.getScheduledJob(adminOptJob.id)).toBeDefined();
+
+      unsub();
+    } finally {
+      await cp.stop();
+      fs.rmSync(toolTmp, { recursive: true, force: true });
     }
   });
 });

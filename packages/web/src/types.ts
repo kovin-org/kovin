@@ -124,7 +124,13 @@ export interface SlackChannelsResponse {
 
 export type SessionMode = "standard" | "optchat";
 
-export type OptChatEntrySource = "web" | "slack_dm";
+export type OptChatEntrySource = "web" | "slack_dm" | "proactive";
+
+export interface OptChatInboxStatus {
+  sessionId?: string;
+  unreadCount: number;
+  pendingApprovalCount: number;
+}
 
 export interface OptChatEntryRecord {
   sessionId: string;
@@ -180,6 +186,7 @@ export interface KovinMeta {
   slackConnected?: boolean;
   slackDmSingleSession?: boolean;
   optChatSessionId?: string;
+  optChatInbox?: OptChatInboxStatus;
   writeScope?: "all" | "session-repo" | "classification";
   classifications: ClassificationInfo[];
   allowedRepos: string[];
@@ -219,6 +226,7 @@ export interface SessionRecord {
   sandboxStatus: "creating" | "running" | "paused" | "stopped" | "error";
   sandboxImage: "base" | "browser";
   status: "idle" | "running" | "paused" | "failed" | "closed";
+  unreadCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -250,6 +258,7 @@ export interface SessionEventRecord {
     | "compaction"
     | "compaction_status"
     | "optchat_memory"
+    | "schedules_updated"
     | "policy_audit"
     | "error";
   payload: Record<string, unknown>;
@@ -335,12 +344,16 @@ export interface SessionSearchHit {
   snippet: string;
 }
 
+export type ScheduledJobTargetMode = "new_session" | "optchat";
+
+export type ScheduledJobScheduleKind = "cron" | "once";
+
 export interface ScheduledJobRunRecord {
   id: string;
   jobId: string;
   sessionId?: string;
   trigger: "schedule" | "manual";
-  status: "started" | "failed";
+  status: "started" | "completed" | "skipped_silent" | "failed";
   error?: string;
   createdAt: string;
 }
@@ -348,9 +361,14 @@ export interface ScheduledJobRunRecord {
 export interface ScheduledJobRecord {
   id: string;
   name: string;
+  scheduleKind?: ScheduledJobScheduleKind;
   cronExpr: string;
+  runAt?: string;
   timezone: string;
   enabled: boolean;
+  targetMode: ScheduledJobTargetMode;
+  notifySlackDm: boolean;
+  silentWhenNoAction: boolean;
   repo?: string;
   baseBranch: string;
   visibility: "personal" | "team";
@@ -366,7 +384,7 @@ export interface ScheduledJobRecord {
   ownerClassifications: string[];
   lastRunAt?: string;
   lastSessionId?: string;
-  lastStatus?: "success" | "failed";
+  lastStatus?: "success" | "failed" | "skipped_silent";
   lastError?: string;
   nextRunAt?: string;
   createdAt: string;

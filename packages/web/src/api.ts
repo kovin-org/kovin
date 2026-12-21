@@ -5,12 +5,15 @@ import type {
   KovinMeta,
   McpServerStatus,
   MessageDispatchMode,
+  OptChatInboxStatus,
   OptChatMemorySnapshot,
   OptChatSearchHit,
   OptChatZoomResult,
   QueuedMessageRecord,
   ScheduledJobRecord,
   ScheduledJobRunRecord,
+  ScheduledJobScheduleKind,
+  ScheduledJobTargetMode,
   SessionDetail,
   SessionRecord,
   SessionSearchHit,
@@ -86,12 +89,26 @@ export function fetchMeta(actorId: string): Promise<KovinMeta> {
   return request<KovinMeta>("/api/meta", actorId);
 }
 
-export function fetchSessions(
+export function fetchSessions(actorId: string): Promise<{
+  sessions: SessionRecord[];
+  usageBySession?: Record<string, SessionUsageCompact>;
+  optChatInbox?: OptChatInboxStatus;
+}> {
+  return request<{
+    sessions: SessionRecord[];
+    usageBySession?: Record<string, SessionUsageCompact>;
+    optChatInbox?: OptChatInboxStatus;
+  }>("/api/sessions", actorId);
+}
+
+export function markSessionRead(
   actorId: string,
-): Promise<{ sessions: SessionRecord[]; usageBySession?: Record<string, SessionUsageCompact> }> {
-  return request<{ sessions: SessionRecord[]; usageBySession?: Record<string, SessionUsageCompact> }>(
-    "/api/sessions",
+  sessionId: string,
+): Promise<{ ok: true; optChatInbox: OptChatInboxStatus }> {
+  return request<{ ok: true; optChatInbox: OptChatInboxStatus }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/mark-read`,
     actorId,
+    { method: "POST" },
   );
 }
 
@@ -442,17 +459,27 @@ export function fetchSlackChannels(
 
 export function fetchScheduledJobs(
   actorId: string,
+  options?: { targetMode?: ScheduledJobTargetMode },
 ): Promise<{ jobs: ScheduledJobRecord[] }> {
-  return request<{ jobs: ScheduledJobRecord[] }>("/api/schedules", actorId);
+  const qs = options?.targetMode
+    ? `?targetMode=${encodeURIComponent(options.targetMode)}`
+    : "";
+  return request<{ jobs: ScheduledJobRecord[] }>(`/api/schedules${qs}`, actorId);
 }
 
 export function createScheduledJob(
   actorId: string,
   body: {
-    name: string;
-    cronExpr: string;
+    name?: string;
+    scheduleKind?: ScheduledJobScheduleKind;
+    cronExpr?: string;
+    runAt?: string;
+    delayMinutes?: number;
     timezone?: string;
     enabled?: boolean;
+    targetMode?: ScheduledJobTargetMode;
+    notifySlackDm?: boolean;
+    silentWhenNoAction?: boolean;
     repo?: string;
     baseBranch?: string;
     visibility: "personal" | "team";
@@ -475,9 +502,15 @@ export function updateScheduledJob(
   jobId: string,
   patch: Partial<{
     name: string;
+    scheduleKind: ScheduledJobScheduleKind;
     cronExpr: string;
+    runAt: string;
+    delayMinutes: number;
     timezone: string;
     enabled: boolean;
+    targetMode: ScheduledJobTargetMode;
+    notifySlackDm: boolean;
+    silentWhenNoAction: boolean;
     repo: string;
     baseBranch: string;
     visibility: "personal" | "team";

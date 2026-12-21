@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronRight,
-  GitMerge,
   MessageSquare,
   RefreshCw,
   Search,
@@ -36,8 +35,9 @@ interface ZoomFrame {
   result: OptChatZoomResult;
 }
 
-function formatRangeTag(startSeq: number, endSeq: number): string {
-  return startSeq === endSeq ? `#${startSeq}` : `#${startSeq}-${endSeq}`;
+function formatRangeLabel(startSeq: number, endSeq: number): string {
+  const count = Math.max(1, endSeq - startSeq + 1);
+  return count === 1 ? "元のやり取り" : `${count}件のまとめ`;
 }
 
 function formatShortTime(iso: string): string {
@@ -54,6 +54,24 @@ function formatShortTime(iso: string): string {
   } catch {
     return iso.slice(0, 16).replace("T", " ");
   }
+}
+
+function SourceBadge({ source }: { source: "web" | "slack_dm" | "proactive" }) {
+  if (source === "slack_dm") {
+    return (
+      <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] text-emerald-300">
+        Slack DM
+      </span>
+    );
+  }
+  if (source === "proactive") {
+    return (
+      <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-300">
+        定期チェック
+      </span>
+    );
+  }
+  return null;
 }
 
 export function OptChatMemoryPanel({
@@ -101,7 +119,7 @@ export function OptChatMemoryPanel({
       try {
         const result = await zoomOptChatMemory(actorId, sessionId, startSeq, endSeq);
         const frame: ZoomFrame = {
-          label: formatRangeTag(result.startSeq, result.endSeq),
+          label: formatRangeLabel(result.startSeq, result.endSeq),
           startSeq: result.startSeq,
           endSeq: result.endSeq,
           result,
@@ -138,101 +156,81 @@ export function OptChatMemoryPanel({
 
   const currentZoom = zoomStack.length > 0 ? zoomStack[zoomStack.length - 1] : null;
   const totalEntries = memory?.totalEntries ?? 0;
-  const totalNodes = memory?.totalNodes ?? 0;
-  const frontierCount = memory?.frontier.length ?? 0;
-  const recentWindow = memory?.recentWindow ?? 6;
 
   return (
-    <div className="space-y-3.5 text-xs">
-      {/* Header Summary Card */}
-      <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-3">
+    <div className="space-y-3 text-xs">
+      {/* Compact Header & Search */}
+      <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5 font-semibold text-indigo-200">
-            <GitMerge className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-            <span className="truncate">OptChat 二分木記憶</span>
+          <div className="min-w-0">
+            <span className="text-[11px] font-semibold text-slate-200">
+              記憶 ({totalEntries}件)
+            </span>
+            {slackDmEnabled && (
+              <span className="ml-2 text-[10px] text-slate-500">Slack DM と共有</span>
+            )}
           </div>
           <button
             type="button"
             onClick={() => void handleRefresh()}
             disabled={loading}
-            title="記憶ツリーを最新化"
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-0.5 text-[11px] text-slate-300 transition hover:border-indigo-500/50 hover:text-white disabled:opacity-50"
+            title="記憶を最新化"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-white disabled:opacity-50"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
             更新
           </button>
         </div>
 
-        <div className="mt-2 grid grid-cols-3 gap-1.5 text-center">
-          <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 px-2 py-1.5">
-            <div className="font-mono text-sm font-semibold text-white">{totalEntries}</div>
-            <div className="text-[10px] text-slate-400">総記憶</div>
-          </div>
-          <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 px-2 py-1.5">
-            <div className="font-mono text-sm font-semibold text-indigo-300">{frontierCount}</div>
-            <div className="text-[10px] text-slate-400">フロンティア</div>
-          </div>
-          <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 px-2 py-1.5">
-            <div className="font-mono text-sm font-semibold text-sky-300">{totalNodes}</div>
-            <div className="text-[10px] text-slate-400">要約ノード</div>
-          </div>
-        </div>
-
-        <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
-          全会話を追記ログ＋二分木要約で永続保持し、毎ターン <code className="font-mono text-indigo-300">O(log N)</code> の軽量コンテキストで実行します。
-          {slackDmEnabled ? " Web UI と Slack DM で同じ記憶を共有します。" : ""}
-        </p>
-      </div>
-
-      {/* Search Box */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void handleSearch(searchQuery);
-        }}
-        className="relative flex items-center"
-      >
-        <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => {
-            const val = e.target.value;
-            setSearchQuery(val);
-            if (!val.trim()) setSearchHits(null);
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSearch(searchQuery);
           }}
-          placeholder="全記憶からキーワード検索..."
-          className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pr-14 pl-8 text-xs text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-        />
-        <div className="absolute right-1.5 flex items-center gap-1">
-          {searchQuery && (
+          className="relative flex items-center"
+        >
+          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => {
+              const val = e.target.value;
+              setSearchQuery(val);
+              if (!val.trim()) setSearchHits(null);
+            }}
+            placeholder="過去のやり取りを検索..."
+            className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pr-14 pl-8 text-xs text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+          />
+          <div className="absolute right-1.5 flex items-center gap-1">
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="検索クリア"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSearchHits(null);
+                }}
+                className="rounded p-0.5 text-slate-500 hover:text-slate-200"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
             <button
-              type="button"
-              aria-label="検索クリア"
-              onClick={() => {
-                setSearchQuery("");
-                setSearchHits(null);
-              }}
-              className="rounded p-0.5 text-slate-500 hover:text-slate-200"
+              type="submit"
+              disabled={searching || !searchQuery.trim()}
+              className="shrink-0 whitespace-nowrap rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-indigo-600 hover:text-white disabled:opacity-40"
             >
-              <X className="h-3 w-3" />
+              {searching ? "…" : "検索"}
             </button>
-          )}
-          <button
-            type="submit"
-            disabled={searching || !searchQuery.trim()}
-            className="shrink-0 whitespace-nowrap rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-indigo-600 hover:text-white disabled:opacity-40"
-          >
-            {searching ? "…" : "検索"}
-          </button>
-        </div>
-      </form>
+          </div>
+        </form>
+      </div>
 
       {/* Search Results */}
       {searchHits !== null && (
         <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
           <div className="flex items-center justify-between text-[11px] text-slate-400">
-            <span>検索結果 ({searchHits.length} 件)</span>
+            <span>検索結果 ({searchHits.length}件)</span>
             <button
               type="button"
               onClick={() => {
@@ -246,7 +244,7 @@ export function OptChatMemoryPanel({
           </div>
           {searchHits.length === 0 ? (
             <div className="py-3 text-center text-[11px] text-slate-500">
-              一致する記憶はありませんでした。
+              一致するやり取りは見つかりませんでした。
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -259,17 +257,16 @@ export function OptChatMemoryPanel({
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5">
-                      <span className="shrink-0 rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-300">
-                        #{hit.seq}
+                      <span
+                        className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          hit.role === "user"
+                            ? "bg-sky-500/15 text-sky-300"
+                            : "bg-violet-500/15 text-violet-300"
+                        }`}
+                      >
+                        {hit.role === "user" ? "自分" : "kovin"}
                       </span>
-                      <span className="shrink-0 text-[10px] text-slate-400">
-                        {hit.role === "user" ? "ユーザー" : "AI"}
-                      </span>
-                      {hit.source === "slack_dm" && (
-                        <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] text-emerald-300">
-                          Slack DM
-                        </span>
-                      )}
+                      <SourceBadge source={hit.source} />
                     </div>
                     <span className="shrink-0 text-[10px] text-slate-500">
                       {formatShortTime(hit.createdAt)}
@@ -285,17 +282,16 @@ export function OptChatMemoryPanel({
         </div>
       )}
 
-      {/* Interactive Zoom Drill-Down View */}
+      {/* Drill-Down Detail View */}
       {currentZoom ? (
         <div className="space-y-2.5 rounded-xl border border-indigo-500/35 bg-slate-950/80 p-3">
-          {/* Breadcrumbs */}
           <div className="flex flex-wrap items-center gap-1 text-[11px]">
             <button
               type="button"
               onClick={() => setZoomStack([])}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-slate-800 px-1.5 py-0.5 text-slate-200 hover:bg-slate-700"
             >
-              <ArrowLeft className="h-3 w-3" /> ルート
+              <ArrowLeft className="h-3 w-3" /> 一覧
             </button>
             {zoomStack.map((frame, idx) => {
               const isLast = idx === zoomStack.length - 1;
@@ -306,7 +302,7 @@ export function OptChatMemoryPanel({
                     type="button"
                     disabled={isLast}
                     onClick={() => setZoomStack((prev) => prev.slice(0, idx + 1))}
-                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                    className={`rounded px-1.5 py-0.5 text-[10px] ${
                       isLast
                         ? "bg-indigo-500/20 font-semibold text-indigo-200"
                         : "bg-slate-900 text-slate-400 hover:text-white"
@@ -320,8 +316,7 @@ export function OptChatMemoryPanel({
           </div>
 
           {currentZoom.result.summary && (
-            <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2 text-[11px] text-slate-300">
-              <div className="mb-0.5 text-[10px] font-medium text-indigo-300">要約</div>
+            <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-2 text-[11px] leading-relaxed text-slate-300">
               {currentZoom.result.summary}
             </div>
           )}
@@ -331,7 +326,7 @@ export function OptChatMemoryPanel({
           ) : currentZoom.result.kind === "nodes" ? (
             <div className="space-y-1.5">
               <div className="text-[10px] font-medium text-slate-400">
-                子ノード（クリックでさらに展開）
+                詳細を見る（クリックで展開）
               </div>
               {currentZoom.result.children.map((child) => (
                 <button
@@ -341,15 +336,17 @@ export function OptChatMemoryPanel({
                   className="group block w-full rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 text-left transition hover:border-indigo-500/50 hover:bg-slate-900"
                 >
                   <div className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 whitespace-nowrap rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                      {formatRangeLabel(child.startSeq, child.endSeq)}
+                    </span>
                     <div className="flex items-center gap-1.5">
-                      <span className="shrink-0 whitespace-nowrap rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-300">
-                        {formatRangeTag(child.startSeq, child.endSeq)}
-                      </span>
-                      <span className="shrink-0 whitespace-nowrap rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                        Lv.{child.level}
-                      </span>
+                      {child.createdAt && (
+                        <span className="text-[10px] text-slate-500">
+                          {formatShortTime(child.createdAt)}
+                        </span>
+                      )}
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:text-indigo-300" />
                     </div>
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:text-indigo-300" />
                   </div>
                   <p className="mt-1.5 text-[11px] leading-snug text-slate-200">{child.summary}</p>
                 </button>
@@ -357,7 +354,6 @@ export function OptChatMemoryPanel({
             </div>
           ) : (
             <div className="space-y-2">
-              <div className="text-[10px] font-medium text-emerald-300">原文メッセージ（完全保存）</div>
               {currentZoom.result.entries.length === 0 ? (
                 <div className="py-3 text-center text-[11px] text-slate-500">
                   該当するメッセージが見つかりませんでした。
@@ -370,9 +366,6 @@ export function OptChatMemoryPanel({
                   >
                     <div className="mb-1.5 flex items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
-                          #{entry.seq}
-                        </span>
                         <span
                           className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${
                             entry.role === "user"
@@ -380,13 +373,9 @@ export function OptChatMemoryPanel({
                               : "bg-violet-500/15 text-violet-300"
                           }`}
                         >
-                          {entry.role === "user" ? "ユーザー" : "AI"}
+                          {entry.role === "user" ? "自分" : "kovin"}
                         </span>
-                        {entry.source === "slack_dm" && (
-                          <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                            Slack DM
-                          </span>
-                        )}
+                        <SourceBadge source={entry.source} />
                       </div>
                       <span className="shrink-0 text-[10px] text-slate-500">
                         {formatShortTime(entry.createdAt)}
@@ -401,27 +390,22 @@ export function OptChatMemoryPanel({
             </div>
           )}
         </div>
+      ) : totalEntries === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/40 px-3 py-6 text-center text-[11px] leading-relaxed text-slate-500">
+          まだ記憶はありません。
+          <br />
+          会話を続けるとここに自動で蓄積・検索できるようになります。
+        </div>
       ) : (
         <>
-          {/* Compressed Frontier Blocks */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+          {/* Older Summarized History */}
+          {memory && memory.frontier.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                 <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                圧縮フロンティア（クリックで展開）
-              </span>
-              <span className="font-mono text-[10px] text-slate-500">
-                {frontierCount} ブロック
-              </span>
-            </div>
-
-            {!memory || memory.frontier.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/40 px-3 py-4 text-center text-[11px] text-slate-500">
-                {totalEntries === 0
-                  ? "まだ記憶が記録されていません。会話を始めると自動で二分木が構築されます。"
-                  : `まだ直近 ${recentWindow} 件以内のため、全件が原文のままコンテキストに展開されます。`}
+                <span>過去のまとめ</span>
               </div>
-            ) : (
+
               <div className="space-y-1.5">
                 {memory.frontier.map((item) => (
                   <button
@@ -432,15 +416,17 @@ export function OptChatMemoryPanel({
                     className="group block w-full rounded-xl border border-slate-800/90 bg-slate-950/70 p-2.5 text-left transition hover:border-indigo-500/50 hover:bg-slate-900/90"
                   >
                     <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 whitespace-nowrap rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                        {formatRangeLabel(item.startSeq, item.endSeq)}
+                      </span>
                       <div className="flex items-center gap-1.5">
-                        <span className="shrink-0 whitespace-nowrap rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-300">
-                          {formatRangeTag(item.startSeq, item.endSeq)}
-                        </span>
-                        <span className="shrink-0 whitespace-nowrap rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                          {item.level === 0 ? "原文" : `Lv.${item.level} (${1 << item.level}件)`}
-                        </span>
+                        {item.createdAt && (
+                          <span className="text-[10px] text-slate-500">
+                            {formatShortTime(item.createdAt)}
+                          </span>
+                        )}
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:text-indigo-300" />
                       </div>
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:text-indigo-300" />
                     </div>
                     <p className="mt-1.5 line-clamp-2 text-[11px] leading-snug text-slate-300">
                       {item.summary}
@@ -448,20 +434,15 @@ export function OptChatMemoryPanel({
                   </button>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
-          {/* Recent Verbatim Window */}
+          {/* Recent Messages */}
           {memory && memory.recentEntries.length > 0 && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                  <MessageSquare className="h-3.5 w-3.5 text-sky-400" />
-                  直近の記憶（原文保持）
-                </span>
-                <span className="font-mono text-[10px] text-slate-500">
-                  最新 {memory.recentEntries.length} 件
-                </span>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                <MessageSquare className="h-3.5 w-3.5 text-sky-400" />
+                <span>最近のやり取り</span>
               </div>
 
               <div className="space-y-1.5">
@@ -474,9 +455,6 @@ export function OptChatMemoryPanel({
                   >
                     <div className="flex items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                          #{entry.seq}
-                        </span>
                         <span
                           className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${
                             entry.role === "user"
@@ -484,13 +462,9 @@ export function OptChatMemoryPanel({
                               : "bg-violet-500/15 text-violet-300"
                           }`}
                         >
-                          {entry.role === "user" ? "ユーザー" : "AI"}
+                          {entry.role === "user" ? "自分" : "kovin"}
                         </span>
-                        {entry.source === "slack_dm" && (
-                          <span className="shrink-0 whitespace-nowrap rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] text-emerald-300">
-                            Slack DM
-                          </span>
-                        )}
+                        <SourceBadge source={entry.source} />
                       </div>
                       <span className="shrink-0 text-[10px] text-slate-500">
                         {formatShortTime(entry.createdAt)}

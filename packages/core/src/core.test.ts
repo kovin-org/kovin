@@ -8,19 +8,26 @@ import {
   EnvPatCredentialProvider,
   KovinStore,
   PolicyEngine,
+  buildCronFromScheduleDraft,
   buildFallbackPairSummary,
   buildFullUiCatalogPrompt,
   buildKovinUiPromptSection,
+  computeNextCronRun,
   computeOptChatFrontierRanges,
+  formatCronHumanJa,
+  formatJobScheduleLabelJa,
   formatOptChatFrontierPrompt,
   hashProxyToken,
+  isSilentNoNotifyText,
   kovinUiCatalog,
   listCompletedFoldBlocksAt,
   loadConfig,
   matchDomainPattern,
   matchRepoPattern,
   normalizeAndValidateKovinUiSpec,
+  parseCronToScheduleDraft,
   redactProxyTokens,
+  validateOnceRunAt,
 } from "./index.js";
 import type { Actor } from "./types.js";
 
@@ -997,5 +1004,143 @@ describe("@json-render/core UI catalog & validation", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("detects [NO_NOTIFY] sentinels and tracks OptChat unread counts, pending UI approvals, and Duet routine metadata", () => {
+    expect(isSilentNoNotifyText("[NO_NOTIFY]")).toBe(true);
+    expect(isSilentNoNotifyText("  no_notify \n")).toBe(true);
+    expect(isSilentNoNotifyText("`[NO_NOTIFY]`")).toBe(true);
+    expect(isSilentNoNotifyText("CI が失敗しています [NO_NOTIFY]")).toBe(false);
+    expect(isSilentNoNotifyText("")).toBe(false);
+
+    const store = new KovinStore(":memory:");
+    try {
+      const optSession = store.createSession({
+        title: "マイセッション (OptChat)",
+        baseBranch: "main",
+        visibility: "personal",
+        classification: "employee",
+        sessionMode: "optchat",
+        ownerId: "user-emp",
+        ownerName: "Employee",
+        agentName: "kovin",
+        provider: "openai-codex",
+        modelId: "gpt-6.3",
+        sandboxStatus: "running",
+        sandboxImage: "base",
+        status: "idle",
+      });
+
+      expect(store.getOptChatInboxStatus("user-emp")).toEqual({
+        sessionId: optSession.id,
+        unreadCount: 0,
+        pendingApprovalCount: 0,
+      });
+
+      expect(store.incrementSessionUnread(optSession.id, 1)).toBe(1);
+      store.appendEvent(optSession.id, "ui", {
+        uiId: "ui_approve_1",
+        title: "修正案の承認",
+        awaitResponse: true,
+        hasInteractiveButtons: true,
+        spec: { root: "c", elements: { c: { type: "Card", props: {}, children: [] } } },
+      });
+      expect(store.getOptChatInboxStatus("user-emp")).toEqual({
+        sessionId: optSession.id,
+        unreadCount: 1,
+        pendingApprovalCount: 1,
+      });
+
+      store.clearSessionUnread(optSession.id);
+      store.appendEvent(optSession.id, "ui_action", {
+        uiId: "ui_approve_1",
+        buttonId: "ok",
+        label: "進める",
+      });
+      expect(store.getOptChatInboxStatus("user-emp")).toEqual({
+        sessionId: optSession.id,
+        unreadCount: 0,
+        pendingApprovalCount: 0,
+      });
+
+      const duetJob = store.createScheduledJob({
+        name: "朝のブリーフィング",
+        cronExpr: "30 8 * * 1-5",
+        timezone: "Asia/Tokyo",
+        enabled: true,
+        targetMode: "optchat",
+        notifySlackDm: true,
+        silentWhenNoAction: true,
+        baseBranch: "main",
+        visibility: "personal",
+        classification: "employee",
+        prompt: "チェックして",
+        ownerId: "user-emp",
+        ownerName: "Employee",
+        ownerRole: "employee",
+        ownerClassifications: ["partner", "employee"],
+      });
+      expect(duetJob.targetMode).toBe("optchat");
+      expect(duetJob.notifySlackDm).toBe(true);
+      expect(duetJob.silentWhenNoAction).toBe(true);
+
+      const run = store.recordScheduledJobRun({
+        jobId: duetJob.id,
+        sessionId: optSession.id,
+        trigger: "schedule",
+        status: "started",
+      });
+      store.updateScheduledJobRun(run.id, { status: "skipped_silent" });
+      expect(store.listScheduledJobRuns(duetJob.id, 5)[0].status).toBe("skipped_silent");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("round-trips schedule builder drafts and formats cron expressions in natural Japanese", () => {
+    const cases: Array<{ cron: string; kind: string; ja: string }> = [
+      { cron: "30 8 * * 1-5", kind: "weekdays", ja: "平日 08:30" },
+      { cron: "0 18 * * *", kind: "daily", ja: "毎日 18:00" },
+      { cron: "15 10 * * 2,4", kind: "weekly", ja: "毎週 火・木 10:15" },
+      { cron: "0 9 * * 1", kind: "weekly", ja: "毎週月曜 09:00" },
+      { cron: "0 9 1 * *", kind: "monthly", ja: "毎月1日 09:00" },
+      { cron: "0 9-19 * * 1-5", kind: "interval", ja: "平日 毎時 (9〜19時)" },
+      { cron: "0 9-19/2 * * 1-5", kind: "interval", ja: "平日 2時間ごと (9〜19時)" },
+      { cron: "*/30 9-19 * * 1-5", kind: "interval", ja: "平日 30分ごと (9〜19時)" },
+      { cron: "0 */6 * * *", kind: "interval", ja: "6時間ごと" },
+    ];
+    for (const tc of cases) {
+      const draft = parseCronToScheduleDraft(tc.cron);
+      expect(draft.kind).toBe(tc.kind);
+      expect(buildCronFromScheduleDraft(draft)).toBe(tc.cron);
+      expect(formatCronHumanJa(tc.cron)).toBe(tc.ja);
+    }
+
+    // Complex cron safely falls back to custom mode
+    const complex = parseCronToScheduleDraft("5 4 1 1,7 *");
+    expect(complex.kind).toBe("custom");
+    expect(buildCronFromScheduleDraft(complex)).toBe("5 4 1 1,7 *");
+    expect(formatCronHumanJa("5 4 1 1,7 *")).toBe("5 4 1 1,7 *");
+
+    // Timezone-aware next run works identically from @kovin/core
+    const next = computeNextCronRun("30 8 * * 1-5", "Asia/Tokyo", new Date("2026-04-06T00:00:00Z"));
+    expect(next).toBe("2026-04-06T23:30:00.000Z");
+
+    // One-shot reminder validation & Japanese label formatting
+    const baseNow = new Date("2026-12-21T00:00:00Z");
+    const validFuture = validateOnceRunAt("2026-12-22T09:00:00+09:00", { now: baseNow });
+    expect(validFuture).toBe("2026-12-22T00:00:00.000Z");
+    expect(() => validateOnceRunAt("2026-12-20T00:00:00Z", { now: baseNow })).toThrow();
+    expect(
+      validateOnceRunAt("2026-12-20T00:00:00Z", { now: baseNow, allowPast: true }),
+    ).toBe("2026-12-20T00:00:00.000Z");
+    expect(
+      formatJobScheduleLabelJa({
+        scheduleKind: "once",
+        cronExpr: "",
+        runAt: validFuture,
+        timezone: "Asia/Tokyo",
+      }),
+    ).toContain("1回のみ");
   });
 });

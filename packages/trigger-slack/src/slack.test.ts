@@ -1199,7 +1199,7 @@ describe("SlackSocketTriggerAdapter", () => {
     // Connection notice posted at top-level DM (no forced threadTs)
     expect(posted).toHaveLength(1);
     expect(posted[0].threadTs).toBeUndefined();
-    expect(posted[0].text).toContain("OptChat");
+    expect(posted[0].text).toContain("マイセッション");
 
     // Simulate assistant reply + idle settlement for the Slack DM turn
     await adapter.onSessionEvent(optSession.id, {
@@ -1261,6 +1261,153 @@ describe("SlackSocketTriggerAdapter", () => {
       threadTs: undefined,
       text: "こちらがリリース手順です。",
     });
+
+    await adapter.stop();
+    store.close();
+  });
+
+  it("buffers proactive Duet Slack DM delivery so [NO_NOTIFY] sends zero messages while actionable briefings push top-level with header and UI card", async () => {
+    const store = new KovinStore(":memory:");
+    const posted: Array<{ channel: string; threadTs?: string; text: string; blocks?: unknown[] }> = [];
+
+    const optSession = store.createSession({
+      title: "マイセッション (OptChat)",
+      baseBranch: "main",
+      visibility: "personal",
+      classification: "employee",
+      sessionMode: "optchat",
+      ownerId: "user-me",
+      ownerName: "Me",
+      agentName: "kovin",
+      provider: "openai-codex",
+      modelId: "gpt-6.3",
+      sandboxStatus: "running",
+      sandboxImage: "base",
+      status: "idle",
+    });
+
+    // Existing persistent Slack DM binding for this user's OptChat session
+    store.upsertTriggerBinding({
+      adapter: "slack",
+      externalKey: "dm:D_ME",
+      sessionId: optSession.id,
+      metadata: { channelId: "D_ME", threadTs: "", isOptChatDm: true },
+    });
+
+    const fakeApi: SlackApiClient = {
+      authTest: async () => ({ botUserId: "U_BOT" }),
+      getChannelInfo: async (id) => ({ id, isIm: true }),
+      listChannelMemberIds: async () => [],
+      getUserInfo: async (id) => ({ id, name: "me", realName: "Me", email: "me@kovin.jp" }),
+      postMessage: async (p) => {
+        posted.push({ channel: p.channel, threadTs: p.threadTs, text: p.text, blocks: p.blocks });
+        return { ts: `msg_${posted.length}` };
+      },
+      addReaction: async () => {},
+      removeReaction: async () => {},
+    };
+
+    const adapter = new SlackSocketTriggerAdapter({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      store,
+      classifierConfig,
+      webUiBaseUrl: "http://127.0.0.1:4310",
+      dmSingleSession: true,
+      resolveActorForSlack: () => ({
+        id: "user-me",
+        name: "Me",
+        role: "employee",
+        classifications: ["partner", "employee"],
+      }),
+      apiClient: fakeApi,
+      socketRunner: {
+        start: async () => {},
+        stop: async () => {},
+      },
+    });
+    await adapter.start({
+      createSession: async () => optSession,
+      sendMessage: async () => {},
+    });
+
+    // 1. Silent proactive check: buffered events are discarded and ZERO Slack messages are posted
+    expect(
+      adapter.beginProactiveDmSession(optSession.id, {
+        jobName: "先回りハートビート",
+        silentWhenNoAction: true,
+      }),
+    ).toBe(true);
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_p1",
+      sessionId: optSession.id,
+      seq: 1,
+      kind: "assistant",
+      payload: { text: "[NO_NOTIFY]" },
+      createdAt: new Date().toISOString(),
+    });
+    await adapter.finishProactiveDmSession(optSession.id, { suppressed: true });
+    expect(posted).toHaveLength(0);
+
+    // 2. Actionable proactive briefing: skips intermediate tool narration and pushes header + final text + UI card top-level
+    expect(
+      adapter.beginProactiveDmSession(optSession.id, {
+        jobName: "朝のブリーフィング (Duet)",
+        silentWhenNoAction: false,
+      }),
+    ).toBe(true);
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_p2",
+      sessionId: optSession.id,
+      seq: 2,
+      kind: "assistant",
+      payload: {
+        text: "確認中です…",
+        toolCalls: [{ id: "tc1", name: "bash" }],
+        stopReason: "toolUse",
+      },
+      createdAt: new Date().toISOString(),
+    });
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_p3",
+      sessionId: optSession.id,
+      seq: 3,
+      kind: "assistant",
+      payload: { text: "本日の優先事項は 2 件です。" },
+      createdAt: new Date().toISOString(),
+    });
+    await adapter.onSessionEvent(optSession.id, {
+      id: "evt_p4",
+      sessionId: optSession.id,
+      seq: 4,
+      kind: "ui",
+      payload: {
+        uiId: "ui_morning_1",
+        title: "今朝のサマリー",
+        awaitResponse: true,
+        hasInteractiveButtons: true,
+        spec: {
+          root: "c",
+          elements: {
+            c: { type: "Card", props: { title: "今朝のサマリー" }, children: ["a"] },
+            a: { type: "Actions", props: {}, children: ["b1"] },
+            b1: { type: "Button", props: { id: "start", label: "先回り着手する", recommended: true }, children: [] },
+          },
+        },
+      },
+      createdAt: new Date().toISOString(),
+    });
+    await adapter.finishProactiveDmSession(optSession.id, { suppressed: false });
+
+    expect(posted).toHaveLength(2);
+    expect(posted[0].channel).toBe("D_ME");
+    expect(posted[0].threadTs).toBeUndefined();
+    expect(posted[0].text).toContain("朝のブリーフィング (Duet)");
+    expect(posted[0].text).toContain("本日の優先事項は 2 件です。");
+    expect(posted[0].text).not.toContain("確認中です");
+    expect(posted[1].channel).toBe("D_ME");
+    expect(posted[1].threadTs).toBeUndefined();
+    expect(JSON.stringify(posted[1].blocks ?? [])).toContain("先回り着手する");
 
     await adapter.stop();
     store.close();

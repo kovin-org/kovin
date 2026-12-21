@@ -13,6 +13,8 @@ import {
   loadConfig,
   matchRepoPattern,
   signToken,
+  validateOnceRunAt,
+  validateTimezone,
   verifySignedToken,
   type Actor,
   type AuthProvider,
@@ -24,12 +26,15 @@ import {
   type McpServerStatus,
   type MessageDispatchMode,
   type OptChatEntrySource,
+  type OptChatInboxStatus,
   type OptChatMemorySnapshot,
   type OptChatSearchHit,
   type OptChatZoomResult,
   type SandboxProvider,
   type ScheduledJobRecord,
   type ScheduledJobRunRecord,
+  type ScheduledJobScheduleKind,
+  type ScheduledJobTargetMode,
   type SessionEventRecord,
   type SessionHistorySummary,
   type SessionRecord,
@@ -52,6 +57,9 @@ import {
   resolveModelContextWindow,
   resolveSupportedThinkingLevels,
   validateModelSelection,
+  type ManageMyRoutinesActionInput,
+  type ManageMyRoutinesActionResult,
+  type ProactiveTurnOptions,
   type SubmitFileInput,
   type SubmitImageInput,
 } from "@kovin/harness";
@@ -112,10 +120,16 @@ export class BadRequestError extends Error {
 }
 
 export interface CreateScheduledJobInput {
-  name: string;
-  cronExpr: string;
+  name?: string;
+  scheduleKind?: ScheduledJobScheduleKind;
+  cronExpr?: string;
+  runAt?: string;
+  delayMinutes?: number;
   timezone?: string;
   enabled?: boolean;
+  targetMode?: ScheduledJobTargetMode;
+  notifySlackDm?: boolean;
+  silentWhenNoAction?: boolean;
   repo?: string;
   baseBranch?: string;
   visibility: SessionVisibility;
@@ -201,6 +215,24 @@ const ALLOWED_USER_IMAGE_MIME_TO_EXT: Record<string, string> = {
   "image/webp": ".webp",
   "image/gif": ".gif",
 };
+
+function deriveScheduledJobName(prompt: string, repo?: string): string {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine) {
+    const cleaned = firstLine
+      .replace(/^\/[A-Za-z0-9_-]+\s*/, "")
+      .replace(/^[#>*\-\d.\s]+/, "")
+      .replace(/[`*_]/g, "")
+      .trim();
+    const candidate = cleaned || firstLine;
+    return candidate.length > 36 ? `${candidate.slice(0, 36)}…` : candidate;
+  }
+  if (repo?.trim()) return `${repo.trim()} の定期実行`;
+  return "定期ルーティン";
+}
 
 function deriveSessionTitle(input: CreateSessionInput): string {
   const explicit = input.title?.trim();
@@ -508,6 +540,7 @@ export class KovinControlPlane {
       readSessionTranscript: (sessionId, params) =>
         this.readSessionTranscriptForSession(sessionId, params),
       searchPastSessions: (sessionId, params) => this.searchPastSessionsForSession(sessionId, params),
+      manageMyRoutines: (sessionId, input) => this.manageMyRoutinesForSession(sessionId, input),
       summarizeOptChatPair: async ({ level, startSeq, endSeq, leftSummary, rightSummary }) => {
         const providerId = this.config.llm.subagentProvider || this.config.llm.defaultProvider;
         const modelId = this.config.llm.subagentModel || this.config.llm.defaultModel;
@@ -1117,6 +1150,7 @@ export class KovinControlPlane {
       slackConnected: this.slackConnected,
       slackDmSingleSession: this.config.slack.dmSingleSession,
       optChatSessionId: this.store.findOptChatSessionForOwner(actor.id)?.id,
+      optChatInbox: this.store.getOptChatInboxStatus(actor.id),
       writeScope: this.config.policy.writeScope,
       classifications: this.policyEngine.listClassifications(),
       allowedRepos: this.policyEngine.getAllowedRepos(),
@@ -1390,7 +1424,19 @@ export class KovinControlPlane {
   listVisibleSessionsWithUsage(actor: Actor) {
     const sessions = this.listVisibleSessions(actor);
     const usageBySession = this.store.getUsageBySessionIds(sessions.map((s) => s.id));
-    return { sessions, usageBySession };
+    const optChatInbox = this.store.getOptChatInboxStatus(actor.id);
+    return { sessions, usageBySession, optChatInbox };
+  }
+
+  markSessionRead(actor: Actor, sessionId: string): { ok: true; optChatInbox: OptChatInboxStatus } {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (session.ownerId === actor.id) {
+      this.store.clearSessionUnread(sessionId);
+    }
+    return {
+      ok: true,
+      optChatInbox: this.store.getOptChatInboxStatus(actor.id),
+    };
   }
 
   getUsageAnalytics(actor: Actor, days = 14) {
@@ -1723,7 +1769,7 @@ export class KovinControlPlane {
     );
 
     const session = this.store.createSession({
-      title: "マイセッション (OptChat)",
+      title: "マイセッション",
       repo: undefined,
       baseBranch: "main",
       visibility: "personal",
@@ -1923,6 +1969,9 @@ export class KovinControlPlane {
     options?: { waitInitialPrompt?: boolean },
   ): Promise<SessionRecord> {
     const parent = this.requireViewAccess(actor, parentSessionId);
+    if (parent.sessionMode === "optchat") {
+      throw new BadRequestError("マイセッション (OptChat) は分岐 (Fork) できません。");
+    }
     const nextVisibility: SessionVisibility = input.visibility ?? parent.visibility;
     // Security invariant: never downgrade information classification when branching a conversation
     const classification = parent.classification;
@@ -2242,6 +2291,8 @@ export class KovinControlPlane {
       files?: UserTextFileAttachmentInput[];
       mode?: MessageDispatchMode;
       source?: OptChatEntrySource;
+      proactive?: ProactiveTurnOptions;
+      onTurnSettled?: (result: { ok: boolean; error?: string }) => Promise<void> | void;
     },
   ) {
     const session = this.requireViewAccess(actor, sessionId);
@@ -2262,6 +2313,8 @@ export class KovinControlPlane {
       files: savedFiles,
       mode: options?.mode,
       source: options?.source,
+      proactive: options?.proactive,
+      onTurnSettled: options?.onTurnSettled,
     });
   }
 
@@ -2417,6 +2470,9 @@ export class KovinControlPlane {
 
   async archiveSession(actor: Actor, sessionId: string): Promise<SessionRecord> {
     const session = this.requireManageAccess(actor, sessionId);
+    if (session.sessionMode === "optchat") {
+      throw new BadRequestError("マイセッション (OptChat) はアーカイブできません。");
+    }
     await this.runtime.closeSession(sessionId);
     this.previewProxy.unregisterSession(sessionId);
     this.outboundProxy.unregisterSessionById(sessionId);
@@ -2963,6 +3019,8 @@ export class KovinControlPlane {
   }
 
   private canViewScheduledJob(actor: Actor, job: ScheduledJobRecord): boolean {
+    // OptChat Duet routines are strictly personal to their owner (never shared with other users or admins)
+    if (job.targetMode === "optchat") return job.ownerId === actor.id;
     if (actor.role === "admin" || job.ownerId === actor.id) return true;
     if (job.visibility === "personal") return false;
     return this.policyEngine.actorHasClassification(actor, job.classification);
@@ -2971,6 +3029,11 @@ export class KovinControlPlane {
   private requireManageScheduledJob(actor: Actor, jobId: string): ScheduledJobRecord {
     const job = this.store.getScheduledJob(jobId);
     if (!job) throw new NotFoundError(`Scheduled job ${jobId} not found`);
+    if (job.targetMode === "optchat" && job.ownerId !== actor.id) {
+      throw new PolicyDeniedError(
+        `Access denied: only the owner can modify or delete personal routine "${job.name}".`,
+      );
+    }
     if (!this.canViewScheduledJob(actor, job) || (job.ownerId !== actor.id && actor.role !== "admin")) {
       throw new PolicyDeniedError(
         `Access denied: only the job owner or an admin can modify or delete scheduled job "${job.name}".`,
@@ -2979,10 +3042,18 @@ export class KovinControlPlane {
     return job;
   }
 
-  listScheduledJobs(actor: Actor): ScheduledJobWithRuns[] {
+  listScheduledJobs(
+    actor: Actor,
+    options?: { targetMode?: ScheduledJobTargetMode },
+  ): ScheduledJobWithRuns[] {
     return this.store
       .listScheduledJobs()
-      .filter((job) => this.canViewScheduledJob(actor, job))
+      .filter((job) => {
+        if (options?.targetMode && job.targetMode !== options.targetMode) {
+          return false;
+        }
+        return this.canViewScheduledJob(actor, job);
+      })
       .map((job) => ({
         ...job,
         recentRuns: this.store.listScheduledJobRuns(job.id, 5),
@@ -3026,14 +3097,38 @@ export class KovinControlPlane {
     actor: Actor,
     input: CreateScheduledJobInput,
   ): Promise<ScheduledJobWithRuns> {
-    const name = input.name.trim();
     const prompt = input.prompt.trim();
-    if (!name) throw new BadRequestError("Job name is required.");
     if (!prompt) throw new BadRequestError("Job prompt is required.");
 
-    const cleanRepo = input.repo?.trim() || undefined;
+    const targetMode: ScheduledJobTargetMode =
+      input.targetMode === "optchat" ? "optchat" : "new_session";
+    const effectiveVisibility: SessionVisibility =
+      targetMode === "optchat" ? "personal" : input.visibility;
+    if (targetMode === "optchat" && input.visibility === "team") {
+      throw new BadRequestError(
+        "マイセッション向けルーティンは個人専用のみ作成できます。チーム共有には設定できません。",
+      );
+    }
+    if (targetMode === "optchat" && input.slackChannelId?.trim()) {
+      throw new BadRequestError(
+        "マイセッション向けルーティンは個人記憶を保護するためチーム Slack チャンネルへ投稿できません。Slack DM 通知を使用してください。",
+      );
+    }
+
+    const cleanRepo = targetMode === "optchat" ? undefined : input.repo?.trim() || undefined;
+    const name = input.name?.trim() || deriveScheduledJobName(prompt, cleanRepo);
+    if (targetMode === "optchat") {
+      const existingMyCount = this.store
+        .listScheduledJobs()
+        .filter((j) => j.targetMode === "optchat" && j.ownerId === actor.id).length;
+      if (existingMyCount >= 30) {
+        throw new BadRequestError(
+          "マイセッションの定期チェック・リマインダーは最大 30 件まで登録できます。不要なものを削除してから追加してください。",
+        );
+      }
+    }
     const decision = this.policyEngine.canCreateSession(actor, {
-      visibility: input.visibility,
+      visibility: effectiveVisibility,
       classification: input.classification,
       repo: cleanRepo,
     });
@@ -3048,16 +3143,51 @@ export class KovinControlPlane {
       throw new PolicyDeniedError(decision.reason ?? "Scheduled job creation denied by policy.");
     }
 
-    const slackTarget = await this.validateSlackTargetForJob(
-      actor,
-      input.slackChannelId,
-      input.slackChannelName,
-      input.classification,
-    );
+    const slackTarget =
+      targetMode === "optchat"
+        ? { channelId: undefined, channelName: undefined }
+        : await this.validateSlackTargetForJob(
+            actor,
+            input.slackChannelId,
+            input.slackChannelName,
+            input.classification,
+          );
 
-    let validated: { cronExpr: string; timezone: string; nextRunAt: string };
+    const scheduleKind: ScheduledJobScheduleKind =
+      input.scheduleKind === "once" ||
+      (!input.scheduleKind &&
+        !input.cronExpr?.trim() &&
+        (input.delayMinutes !== undefined || Boolean(input.runAt?.trim())))
+        ? "once"
+        : "cron";
+
+    let resolvedCronExpr = "";
+    let resolvedRunAt: string | undefined;
+    let resolvedTimezone: string;
+    let resolvedNextRunAt: string;
     try {
-      validated = validateCronSchedule(input.cronExpr, input.timezone ?? "Asia/Tokyo");
+      if (scheduleKind === "once") {
+        resolvedTimezone = validateTimezone(input.timezone ?? "Asia/Tokyo");
+        if (input.delayMinutes !== undefined) {
+          if (!Number.isFinite(input.delayMinutes) || input.delayMinutes < 1) {
+            throw new Error("delayMinutes は 1 以上の数値を指定してください。");
+          }
+          resolvedRunAt = new Date(
+            Date.now() + Math.round(input.delayMinutes * 60_000),
+          ).toISOString();
+        } else {
+          resolvedRunAt = validateOnceRunAt(input.runAt ?? "");
+        }
+        resolvedNextRunAt = resolvedRunAt;
+      } else {
+        const validated = validateCronSchedule(
+          input.cronExpr ?? "",
+          input.timezone ?? "Asia/Tokyo",
+        );
+        resolvedCronExpr = validated.cronExpr;
+        resolvedTimezone = validated.timezone;
+        resolvedNextRunAt = validated.nextRunAt;
+      }
     } catch (err) {
       throw new BadRequestError(err instanceof Error ? err.message : String(err));
     }
@@ -3076,14 +3206,23 @@ export class KovinControlPlane {
     }
 
     const enabled = input.enabled ?? true;
+    const notifySlackDm =
+      targetMode === "optchat" ? (input.notifySlackDm ?? true) : false;
+    const silentWhenNoAction =
+      targetMode === "optchat" ? Boolean(input.silentWhenNoAction) : false;
     const job = this.store.createScheduledJob({
       name,
-      cronExpr: validated.cronExpr,
-      timezone: validated.timezone,
+      scheduleKind,
+      cronExpr: resolvedCronExpr,
+      runAt: resolvedRunAt,
+      timezone: resolvedTimezone,
       enabled,
+      targetMode,
+      notifySlackDm,
+      silentWhenNoAction,
       repo: cleanRepo,
       baseBranch: input.baseBranch?.trim() || "main",
-      visibility: input.visibility,
+      visibility: effectiveVisibility,
       classification: input.classification,
       provider: jobProvider,
       modelId: jobModelId,
@@ -3094,13 +3233,13 @@ export class KovinControlPlane {
       ownerName: actor.name,
       ownerRole: actor.role,
       ownerClassifications: [...actor.classifications],
-      nextRunAt: enabled ? validated.nextRunAt : undefined,
+      nextRunAt: enabled ? resolvedNextRunAt : undefined,
     });
 
     this.store.recordAuditLog({
       actorId: actor.id,
       action: "schedule.create",
-      target: `${job.name} [${job.cronExpr} ${job.timezone}]`,
+      target: `${job.name} [${job.scheduleKind === "once" ? `once:${job.runAt}` : job.cronExpr} ${job.timezone}] (${job.targetMode})`,
       allowed: true,
     });
 
@@ -3112,9 +3251,15 @@ export class KovinControlPlane {
     jobId: string,
     patch: Partial<{
       name: string;
+      scheduleKind: ScheduledJobScheduleKind;
       cronExpr: string;
+      runAt: string;
+      delayMinutes: number;
       timezone: string;
       enabled: boolean;
+      targetMode: ScheduledJobTargetMode;
+      notifySlackDm: boolean;
+      silentWhenNoAction: boolean;
       repo: string;
       baseBranch: string;
       visibility: SessionVisibility;
@@ -3128,15 +3273,39 @@ export class KovinControlPlane {
   ): Promise<ScheduledJobWithRuns> {
     const existing = this.requireManageScheduledJob(actor, jobId);
 
-    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
     const nextPrompt = patch.prompt !== undefined ? patch.prompt.trim() : existing.prompt;
-    if (!nextName) throw new BadRequestError("Job name cannot be empty.");
     if (!nextPrompt) throw new BadRequestError("Job prompt cannot be empty.");
 
+    const nextTargetMode: ScheduledJobTargetMode = patch.targetMode ?? existing.targetMode;
+    if (nextTargetMode === "optchat" && patch.visibility === "team") {
+      throw new BadRequestError(
+        "マイセッション向けルーティンは個人専用のみ設定できます。",
+      );
+    }
+    const nextVisibility: SessionVisibility =
+      nextTargetMode === "optchat" ? "personal" : patch.visibility ?? existing.visibility;
     const nextRepo =
-      patch.repo !== undefined ? patch.repo.trim() || undefined : existing.repo;
-    const nextVisibility = patch.visibility ?? existing.visibility;
+      nextTargetMode === "optchat"
+        ? undefined
+        : patch.repo !== undefined
+          ? patch.repo.trim() || undefined
+          : existing.repo;
+    const nextName =
+      patch.name !== undefined
+        ? patch.name.trim() || deriveScheduledJobName(nextPrompt, nextRepo)
+        : existing.name;
     const nextClassification = patch.classification ?? existing.classification;
+    const rawSlackChannelId =
+      nextTargetMode === "optchat"
+        ? patch.slackChannelId?.trim() || undefined
+        : patch.slackChannelId !== undefined
+          ? patch.slackChannelId
+          : existing.slackChannelId;
+    if (nextTargetMode === "optchat" && rawSlackChannelId) {
+      throw new BadRequestError(
+        "マイセッション向けルーティンは個人記憶を保護するためチーム Slack チャンネルへ投稿できません。",
+      );
+    }
 
     const decision = this.policyEngine.canCreateSession(actor, {
       visibility: nextVisibility,
@@ -3162,48 +3331,96 @@ export class KovinControlPlane {
       }
     }
 
-    const rawSlackChannelId =
-      patch.slackChannelId !== undefined ? patch.slackChannelId : existing.slackChannelId;
     const rawSlackChannelName =
       patch.slackChannelName !== undefined
         ? patch.slackChannelName
         : patch.slackChannelId !== undefined && patch.slackChannelId.trim() !== existing.slackChannelId
           ? undefined
           : existing.slackChannelName;
-    const slackTarget = await this.validateSlackTargetForJob(
-      actor,
-      rawSlackChannelId,
-      rawSlackChannelName,
-      nextClassification,
-    );
+    const slackTarget =
+      nextTargetMode === "optchat"
+        ? { channelId: undefined, channelName: undefined }
+        : await this.validateSlackTargetForJob(
+            actor,
+            rawSlackChannelId,
+            rawSlackChannelName,
+            nextClassification,
+          );
 
-    const nextCronExpr = patch.cronExpr !== undefined ? patch.cronExpr.trim() : existing.cronExpr;
-    const nextTimezone = patch.timezone !== undefined ? patch.timezone.trim() : existing.timezone;
+    const nextScheduleKind: ScheduledJobScheduleKind =
+      patch.scheduleKind ??
+      (patch.delayMinutes !== undefined || patch.runAt !== undefined
+        ? "once"
+        : patch.cronExpr !== undefined && patch.cronExpr.trim().length > 0
+          ? "cron"
+          : existing.scheduleKind);
+    const nextTimezoneRaw = patch.timezone !== undefined ? patch.timezone.trim() : existing.timezone;
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
 
-    let validated: { cronExpr: string; timezone: string; nextRunAt: string };
+    let nextCronExpr = "";
+    let nextRunAtVal: string | null = null;
+    let nextRunAtIso: string | null = null;
+    let resolvedTimezone: string;
     try {
-      validated = validateCronSchedule(nextCronExpr, nextTimezone);
+      if (nextScheduleKind === "once") {
+        resolvedTimezone = validateTimezone(nextTimezoneRaw);
+        const timingEdited =
+          patch.delayMinutes !== undefined ||
+          patch.runAt !== undefined ||
+          nextScheduleKind !== existing.scheduleKind ||
+          (nextEnabled && !existing.enabled);
+        if (patch.delayMinutes !== undefined) {
+          if (!Number.isFinite(patch.delayMinutes) || patch.delayMinutes < 1) {
+            throw new Error("delayMinutes は 1 以上の数値を指定してください。");
+          }
+          nextRunAtVal = new Date(
+            Date.now() + Math.round(patch.delayMinutes * 60_000),
+          ).toISOString();
+        } else {
+          const candidate = patch.runAt !== undefined ? patch.runAt : existing.runAt ?? "";
+          nextRunAtVal = validateOnceRunAt(candidate, { allowPast: !timingEdited });
+        }
+        nextRunAtIso = nextEnabled ? nextRunAtVal : null;
+      } else {
+        const candidateCron =
+          patch.cronExpr !== undefined ? patch.cronExpr.trim() : existing.cronExpr;
+        const validated = validateCronSchedule(candidateCron, nextTimezoneRaw);
+        nextCronExpr = validated.cronExpr;
+        resolvedTimezone = validated.timezone;
+        const scheduleChanged =
+          validated.cronExpr !== existing.cronExpr ||
+          validated.timezone !== existing.timezone ||
+          nextScheduleKind !== existing.scheduleKind ||
+          nextEnabled !== existing.enabled;
+        nextRunAtIso = nextEnabled
+          ? scheduleChanged || !existing.nextRunAt
+            ? computeNextCronRun(validated.cronExpr, validated.timezone, new Date())
+            : existing.nextRunAt
+          : null;
+      }
     } catch (err) {
       throw new BadRequestError(err instanceof Error ? err.message : String(err));
     }
 
-    const scheduleChanged =
-      validated.cronExpr !== existing.cronExpr ||
-      validated.timezone !== existing.timezone ||
-      nextEnabled !== existing.enabled;
-
-    const nextRunAt = nextEnabled
-      ? scheduleChanged || !existing.nextRunAt
-        ? computeNextCronRun(validated.cronExpr, validated.timezone, new Date())
-        : existing.nextRunAt
-      : null;
+    const nextNotifySlackDm =
+      nextTargetMode === "optchat"
+        ? (patch.notifySlackDm ?? existing.notifySlackDm)
+        : false;
+    const nextSilentWhenNoAction =
+      nextTargetMode === "optchat"
+        ? (patch.silentWhenNoAction ?? existing.silentWhenNoAction)
+        : false;
 
     const updated = this.store.updateScheduledJob(jobId, {
       name: nextName,
-      cronExpr: validated.cronExpr,
-      timezone: validated.timezone,
+      scheduleKind: nextScheduleKind,
+      cronExpr: nextCronExpr,
+      runAt: nextRunAtVal,
+      timezone: resolvedTimezone,
       enabled: nextEnabled,
+      targetMode: nextTargetMode,
+      notifySlackDm: nextNotifySlackDm,
+      silentWhenNoAction: nextSilentWhenNoAction,
       repo: nextRepo ?? "",
       baseBranch: patch.baseBranch !== undefined ? patch.baseBranch.trim() || "main" : existing.baseBranch,
       visibility: nextVisibility,
@@ -3213,13 +3430,13 @@ export class KovinControlPlane {
       slackChannelId: slackTarget.channelId ?? null,
       slackChannelName: slackTarget.channelName ?? null,
       prompt: nextPrompt,
-      nextRunAt,
+      nextRunAt: nextRunAtIso,
     })!;
 
     this.store.recordAuditLog({
       actorId: actor.id,
       action: "schedule.update",
-      target: `${updated.name} [${updated.cronExpr} ${updated.timezone}] (${updated.enabled ? "enabled" : "paused"})`,
+      target: `${updated.name} [${updated.scheduleKind === "once" ? `once:${updated.runAt}` : updated.cronExpr} ${updated.timezone}] (${updated.enabled ? "enabled" : "paused"})`,
       allowed: true,
     });
 
@@ -3227,6 +3444,111 @@ export class KovinControlPlane {
       ...updated,
       recentRuns: this.store.listScheduledJobRuns(updated.id, 5),
     };
+  }
+
+  /**
+   * Host-side tool handler for `manage_my_routines` inside a user's personal My Session (OptChat).
+   * Enforces strict owner-only personal isolation: can NEVER view or touch team routines or other users' jobs.
+   */
+  async manageMyRoutinesForSession(
+    sessionId: string,
+    input: ManageMyRoutinesActionInput,
+  ): Promise<ManageMyRoutinesActionResult> {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.sessionMode !== "optchat" || session.visibility !== "personal") {
+      throw new PolicyDeniedError(
+        "manage_my_routines は個人専用のマイセッション内でのみ使用できます。",
+      );
+    }
+
+    // Never grant admin elevation from an agent tool call; restrict strictly to the session owner & classification
+    const ownerActor: Actor = {
+      id: session.ownerId,
+      name: session.ownerName,
+      role: "employee",
+      classifications: [session.classification],
+    };
+
+    const emitSchedulesUpdated = (action: string, jobId?: string) => {
+      this.broadcast(sessionId, {
+        id: `sched_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+        sessionId,
+        seq: -1,
+        kind: "schedules_updated",
+        payload: { action, ...(jobId ? { jobId } : {}) },
+        createdAt: new Date().toISOString(),
+      });
+    };
+
+    if (input.action === "list") {
+      const jobs = this.listScheduledJobs(ownerActor, { targetMode: "optchat" });
+      return { action: "list", jobs };
+    }
+
+    if (input.action === "create") {
+      const prompt = input.prompt?.trim();
+      if (!prompt) {
+        throw new BadRequestError("登録する指示内容（prompt）を指定してください。");
+      }
+      const scheduleKind: ScheduledJobScheduleKind =
+        input.scheduleKind ??
+        (input.delayMinutes !== undefined || Boolean(input.runAt?.trim()) ? "once" : "cron");
+      const job = await this.createScheduledJob(ownerActor, {
+        name: input.name,
+        scheduleKind,
+        cronExpr: scheduleKind === "cron" ? input.cronExpr : undefined,
+        runAt: scheduleKind === "once" ? input.runAt : undefined,
+        delayMinutes: scheduleKind === "once" ? input.delayMinutes : undefined,
+        timezone: input.timezone ?? "Asia/Tokyo",
+        enabled: true,
+        targetMode: "optchat",
+        notifySlackDm: input.notifySlackDm ?? true,
+        silentWhenNoAction: input.silentWhenNoAction ?? false,
+        visibility: "personal",
+        classification: session.classification,
+        prompt,
+      });
+      emitSchedulesUpdated("create", job.id);
+      return { action: "create", job };
+    }
+
+    const jobId = input.jobId?.trim();
+    if (!jobId) {
+      throw new BadRequestError(
+        `action='${input.action}' には対象の jobId が必要です。先に action='list' で ID を確認してください。`,
+      );
+    }
+    const existing = this.store.getScheduledJob(jobId);
+    if (!existing || existing.targetMode !== "optchat" || existing.ownerId !== session.ownerId) {
+      throw new PolicyDeniedError(
+        `指定された定期チェック (${jobId}) は見つからないか、マイセッションから操作できません。`,
+      );
+    }
+
+    if (input.action === "update") {
+      const job = await this.updateScheduledJob(ownerActor, jobId, {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        ...(input.scheduleKind !== undefined ? { scheduleKind: input.scheduleKind } : {}),
+        ...(input.cronExpr !== undefined ? { cronExpr: input.cronExpr } : {}),
+        ...(input.runAt !== undefined ? { runAt: input.runAt } : {}),
+        ...(input.delayMinutes !== undefined ? { delayMinutes: input.delayMinutes } : {}),
+        ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
+        ...(input.notifySlackDm !== undefined ? { notifySlackDm: input.notifySlackDm } : {}),
+        ...(input.silentWhenNoAction !== undefined
+          ? { silentWhenNoAction: input.silentWhenNoAction }
+          : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        targetMode: "optchat",
+        visibility: "personal",
+      });
+      emitSchedulesUpdated("update", job.id);
+      return { action: "update", job };
+    }
+
+    const res = this.deleteScheduledJob(ownerActor, jobId);
+    emitSchedulesUpdated("delete", jobId);
+    return { action: "delete", deleted: res.deleted, deletedJobName: existing.name };
   }
 
   deleteScheduledJob(actor: Actor, jobId: string): { deleted: boolean } {
@@ -3275,8 +3597,95 @@ export class KovinControlPlane {
       classifications: job.ownerClassifications,
     };
     const nowIso = new Date().toISOString();
+    let recordedRunId: string | undefined;
+    let failureHandled = false;
 
     try {
+      // OptChat Duet mode: inject proactively into owner's persistent personal OptChat session
+      if (job.targetMode === "optchat") {
+        const session = await this.getOrCreateOptChatSession(runActor, {
+          classification: job.classification,
+          provider: job.provider,
+          modelId: job.modelId,
+        });
+
+        const run = this.store.recordScheduledJobRun({
+          jobId: job.id,
+          sessionId: session.id,
+          trigger,
+          status: "started",
+        });
+        recordedRunId = run.id;
+
+        const slackDmActive = Boolean(
+          job.notifySlackDm &&
+            this.slackAdapter?.beginProactiveDmSession(session.id, {
+              jobName: job.name,
+              silentWhenNoAction: job.silentWhenNoAction,
+            }),
+        );
+
+        let finalOutcome: "started" | "completed" | "skipped_silent" = "started";
+        try {
+          await this.sendMessage(runActor, session.id, job.prompt, {
+            wait: options?.wait ?? false,
+            source: "proactive",
+            proactive: {
+              jobId: job.id,
+              jobName: job.name,
+              silentWhenNoAction: job.silentWhenNoAction,
+              onProactiveResult: async ({ suppressed }) => {
+                if (slackDmActive) {
+                  await this.slackAdapter?.finishProactiveDmSession(session.id, { suppressed });
+                }
+                finalOutcome = suppressed ? "skipped_silent" : "completed";
+                this.store.updateScheduledJobRun(run.id, { status: finalOutcome });
+                this.store.updateScheduledJob(job.id, {
+                  lastRunAt: nowIso,
+                  lastSessionId: session.id,
+                  lastStatus: suppressed ? "skipped_silent" : "success",
+                  lastError: null,
+                });
+                this.store.recordAuditLog({
+                  sessionId: session.id,
+                  actorId: runActor.id,
+                  action: suppressed ? "schedule.proactive_silent" : "schedule.proactive_notify",
+                  target: `${job.name} (${trigger})`,
+                  allowed: true,
+                  reason: suppressed
+                    ? "Suppressed via [NO_NOTIFY] (no actionable items)"
+                    : `Delivered to OptChat session${slackDmActive ? " + Slack DM" : ""}`,
+                });
+              },
+            },
+          });
+        } catch (sendErr) {
+          if (slackDmActive) {
+            await this.slackAdapter?.finishProactiveDmSession(session.id, { suppressed: true });
+          }
+          throw sendErr;
+        }
+
+        if (finalOutcome === "started") {
+          this.store.updateScheduledJob(job.id, {
+            lastRunAt: nowIso,
+            lastSessionId: session.id,
+            lastStatus: "success",
+            lastError: null,
+          });
+        }
+
+        const refreshedJob = this.store.getScheduledJob(job.id)!;
+        const refreshedRuns = this.store.listScheduledJobRuns(job.id, 5);
+        const refreshedRun = refreshedRuns.find((r) => r.id === run.id) ?? run;
+        const refreshedSession = this.store.getSession(session.id) ?? session;
+        return {
+          job: { ...refreshedJob, recentRuns: refreshedRuns },
+          session: refreshedSession,
+          run: refreshedRun,
+        };
+      }
+
       // Create the session first without submitting the prompt so any Slack thread binding
       // is established BEFORE the first assistant/PR/artifact event fires.
       const session = await this.createSession(runActor, {
@@ -3330,23 +3739,61 @@ export class KovinControlPlane {
         }
       }
 
-      await this.sendMessage(runActor, session.id, job.prompt, {
-        wait: options?.wait ?? false,
-      });
-
       const run = this.store.recordScheduledJobRun({
         jobId: job.id,
         sessionId: session.id,
         trigger,
         status: "started",
       });
+      recordedRunId = run.id;
 
-      const updated = this.store.updateScheduledJob(job.id, {
+      this.store.updateScheduledJob(job.id, {
         lastRunAt: nowIso,
         lastSessionId: session.id,
         lastStatus: "success",
         lastError: null,
-      })!;
+      });
+
+      let settledFromCallback = false;
+      try {
+        await this.sendMessage(runActor, session.id, job.prompt, {
+          wait: options?.wait ?? false,
+          onTurnSettled: ({ ok, error }) => {
+            settledFromCallback = true;
+            this.store.updateScheduledJobRun(run.id, {
+              status: ok ? "completed" : "failed",
+              error: ok ? null : error ?? "Execution failed",
+            });
+            this.store.updateScheduledJob(job.id, {
+              lastRunAt: nowIso,
+              lastSessionId: session.id,
+              lastStatus: ok ? "success" : "failed",
+              lastError: ok ? null : error ?? "Execution failed",
+            });
+          },
+        });
+      } catch (sendErr) {
+        if (!settledFromCallback) {
+          const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+          this.store.updateScheduledJobRun(run.id, { status: "failed", error: msg });
+          this.store.updateScheduledJob(job.id, {
+            lastRunAt: nowIso,
+            lastSessionId: session.id,
+            lastStatus: "failed",
+            lastError: msg,
+          });
+        }
+        this.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: runActor.id,
+          action: "schedule.run",
+          target: `${job.name} (${trigger})`,
+          allowed: false,
+          reason: sendErr instanceof Error ? sendErr.message : String(sendErr),
+        });
+        failureHandled = true;
+        throw sendErr;
+      }
 
       this.store.recordAuditLog({
         sessionId: session.id,
@@ -3356,31 +3803,44 @@ export class KovinControlPlane {
         allowed: true,
       });
 
+      const refreshedJob = this.store.getScheduledJob(job.id)!;
+      const refreshedRuns = this.store.listScheduledJobRuns(job.id, 5);
+      const refreshedRun = refreshedRuns.find((r) => r.id === run.id) ?? run;
+      const refreshedSession = this.store.getSession(session.id) ?? session;
       return {
-        job: { ...updated, recentRuns: this.store.listScheduledJobRuns(job.id, 5) },
-        session,
-        run,
+        job: { ...refreshedJob, recentRuns: refreshedRuns },
+        session: refreshedSession,
+        run: refreshedRun,
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.store.recordScheduledJobRun({
-        jobId: job.id,
-        trigger,
-        status: "failed",
-        error: message,
-      });
-      this.store.updateScheduledJob(job.id, {
-        lastRunAt: nowIso,
-        lastStatus: "failed",
-        lastError: message,
-      });
-      this.store.recordAuditLog({
-        actorId: runActor.id,
-        action: "schedule.run",
-        target: `${job.name} (${trigger})`,
-        allowed: false,
-        reason: message,
-      });
+      if (!failureHandled) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (recordedRunId) {
+          this.store.updateScheduledJobRun(recordedRunId, {
+            status: "failed",
+            error: message,
+          });
+        } else {
+          this.store.recordScheduledJobRun({
+            jobId: job.id,
+            trigger,
+            status: "failed",
+            error: message,
+          });
+        }
+        this.store.updateScheduledJob(job.id, {
+          lastRunAt: nowIso,
+          lastStatus: "failed",
+          lastError: message,
+        });
+        this.store.recordAuditLog({
+          actorId: runActor.id,
+          action: "schedule.run",
+          target: `${job.name} (${trigger})`,
+          allowed: false,
+          reason: message,
+        });
+      }
       throw err;
     }
   }

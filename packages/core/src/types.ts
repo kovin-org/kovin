@@ -65,6 +65,8 @@ export interface SessionRecord {
   sandboxStatus: SandboxStatus;
   sandboxImage: "base" | "browser";
   status: SessionStatus;
+  /** Number of unread proactive briefings/proposals delivered into this session (used by OptChat Duet mode). */
+  unreadCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -92,6 +94,7 @@ export type SessionEventKind =
   | "compaction"
   | "compaction_status"
   | "optchat_memory"
+  | "schedules_updated"
   | "policy_audit"
   | "error";
 
@@ -151,7 +154,13 @@ export interface SideChatSnapshot {
   messages: SideChatMessageRecord[];
 }
 
-export type OptChatEntrySource = "web" | "slack_dm";
+export type OptChatEntrySource = "web" | "slack_dm" | "proactive";
+
+export interface OptChatInboxStatus {
+  sessionId?: string;
+  unreadCount: number;
+  pendingApprovalCount: number;
+}
 
 export interface OptChatEntryRecord {
   sessionId: string;
@@ -209,12 +218,26 @@ export interface OptChatSearchHit {
   createdAt: string;
 }
 
+export type ScheduledJobTargetMode = "new_session" | "optchat";
+
+export type ScheduledJobScheduleKind = "cron" | "once";
+
 export interface ScheduledJobRecord {
   id: string;
   name: string;
+  /** "cron" (recurring 5-field cron) or "once" (one-shot reminder that auto-disables after firing). */
+  scheduleKind: ScheduledJobScheduleKind;
   cronExpr: string;
+  /** Target UTC ISO timestamp when scheduleKind === "once". */
+  runAt?: string;
   timezone: string;
   enabled: boolean;
+  /** "new_session" creates an isolated task session per run; "optchat" injects proactively into owner's personal OptChat session (Duet mode). */
+  targetMode: ScheduledJobTargetMode;
+  /** When targetMode === "optchat", push non-silent results directly to the owner's bound Slack DM. */
+  notifySlackDm: boolean;
+  /** When true, suppress notification/unread/memory persistence if the agent replies with `[NO_NOTIFY]` and emits no UI/PR/artifact. */
+  silentWhenNoAction: boolean;
   repo?: string;
   baseBranch: string;
   visibility: SessionVisibility;
@@ -230,7 +253,7 @@ export interface ScheduledJobRecord {
   ownerClassifications: ClassificationId[];
   lastRunAt?: string;
   lastSessionId?: string;
-  lastStatus?: "success" | "failed";
+  lastStatus?: "success" | "failed" | "skipped_silent";
   lastError?: string;
   nextRunAt?: string;
   createdAt: string;
@@ -242,7 +265,7 @@ export interface ScheduledJobRunRecord {
   jobId: string;
   sessionId?: string;
   trigger: "schedule" | "manual";
-  status: "started" | "failed";
+  status: "started" | "completed" | "skipped_silent" | "failed";
   error?: string;
   createdAt: string;
 }

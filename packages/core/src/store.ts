@@ -18,6 +18,7 @@ import type {
   ModelUsageBreakdown,
   OptChatEntryRecord,
   OptChatEntrySource,
+  OptChatInboxStatus,
   OptChatMemorySnapshot,
   OptChatNodeRecord,
   OptChatSearchHit,
@@ -27,6 +28,7 @@ import type {
   SandboxStatus,
   ScheduledJobRecord,
   ScheduledJobRunRecord,
+  ScheduledJobTargetMode,
   SessionEventKind,
   SessionEventRecord,
   SessionContextUsage,
@@ -250,9 +252,14 @@ export class KovinStore {
       CREATE TABLE IF NOT EXISTS scheduled_jobs (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
-        cron_expr TEXT NOT NULL,
+        schedule_kind TEXT NOT NULL DEFAULT 'cron',
+        cron_expr TEXT NOT NULL DEFAULT '',
+        run_at TEXT,
         timezone TEXT NOT NULL DEFAULT 'Asia/Tokyo',
         enabled INTEGER NOT NULL DEFAULT 1,
+        target_mode TEXT NOT NULL DEFAULT 'new_session',
+        notify_slack_dm INTEGER NOT NULL DEFAULT 0,
+        silent_when_no_action INTEGER NOT NULL DEFAULT 0,
         repo TEXT NOT NULL DEFAULT '',
         base_branch TEXT NOT NULL DEFAULT 'main',
         visibility TEXT NOT NULL DEFAULT 'team',
@@ -346,6 +353,9 @@ export class KovinStore {
     if (!sessionCols.some((col) => col.name === "side_chat_forked_at_entry_id")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN side_chat_forked_at_entry_id INTEGER;");
     }
+    if (!sessionCols.some((col) => col.name === "unread_count")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0;");
+    }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_sessions_forked_from ON sessions(forked_from_session_id);",
     );
@@ -372,6 +382,29 @@ export class KovinStore {
     }
     if (!jobCols.some((col) => col.name === "slack_channel_name")) {
       this.db.exec("ALTER TABLE scheduled_jobs ADD COLUMN slack_channel_name TEXT;");
+    }
+    if (!jobCols.some((col) => col.name === "target_mode")) {
+      this.db.exec(
+        "ALTER TABLE scheduled_jobs ADD COLUMN target_mode TEXT NOT NULL DEFAULT 'new_session';",
+      );
+    }
+    if (!jobCols.some((col) => col.name === "notify_slack_dm")) {
+      this.db.exec(
+        "ALTER TABLE scheduled_jobs ADD COLUMN notify_slack_dm INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+    if (!jobCols.some((col) => col.name === "silent_when_no_action")) {
+      this.db.exec(
+        "ALTER TABLE scheduled_jobs ADD COLUMN silent_when_no_action INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+    if (!jobCols.some((col) => col.name === "schedule_kind")) {
+      this.db.exec(
+        "ALTER TABLE scheduled_jobs ADD COLUMN schedule_kind TEXT NOT NULL DEFAULT 'cron';",
+      );
+    }
+    if (!jobCols.some((col) => col.name === "run_at")) {
+      this.db.exec("ALTER TABLE scheduled_jobs ADD COLUMN run_at TEXT;");
     }
   }
 
@@ -417,6 +450,7 @@ export class KovinStore {
       sandboxStatus: row.sandbox_status as SandboxStatus,
       sandboxImage: row.sandbox_image as "base" | "browser",
       status: row.status as SessionStatus,
+      unreadCount: Number(row.unread_count ?? 0),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -485,7 +519,12 @@ export class KovinStore {
     const cleanSummary = redactProxyTokens(
       input.summary?.trim() || buildFallbackLeafSummary(input.role, cleanContent),
     );
-    const source: OptChatEntrySource = input.source === "slack_dm" ? "slack_dm" : "web";
+    const source: OptChatEntrySource =
+      input.source === "slack_dm"
+        ? "slack_dm"
+        : input.source === "proactive"
+          ? "proactive"
+          : "web";
     const row = this.db
       .prepare("SELECT COALESCE(MAX(seq), -1) AS maxSeq FROM optchat_entries WHERE session_id = ?")
       .get(sessionId) as { maxSeq: number } | undefined;
@@ -517,7 +556,12 @@ export class KovinStore {
       seq: Number(row.seq),
       role: row.role === "assistant" ? "assistant" : "user",
       content: String(row.content),
-      source: row.source === "slack_dm" ? "slack_dm" : "web",
+      source:
+        row.source === "slack_dm"
+          ? "slack_dm"
+          : row.source === "proactive"
+            ? "proactive"
+            : "web",
       summary: String(row.summary),
       createdAt: String(row.created_at),
     }));
@@ -533,7 +577,12 @@ export class KovinStore {
       seq: Number(row.seq),
       role: row.role === "assistant" ? "assistant" : "user",
       content: String(row.content),
-      source: row.source === "slack_dm" ? "slack_dm" : "web",
+      source:
+        row.source === "slack_dm"
+          ? "slack_dm"
+          : row.source === "proactive"
+            ? "proactive"
+            : "web",
       summary: String(row.summary),
       createdAt: String(row.created_at),
     };
@@ -669,6 +718,64 @@ export class KovinStore {
   deleteSession(id: string): boolean {
     const res = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  incrementSessionUnread(sessionId: string, delta = 1): number {
+    this.db
+      .prepare("UPDATE sessions SET unread_count = COALESCE(unread_count, 0) + ? WHERE id = ?")
+      .run(Math.max(1, Math.floor(delta)), sessionId);
+    const row = this.db
+      .prepare("SELECT unread_count FROM sessions WHERE id = ?")
+      .get(sessionId) as { unread_count?: number } | undefined;
+    return Number(row?.unread_count ?? 0);
+  }
+
+  clearSessionUnread(sessionId: string): void {
+    this.db.prepare("UPDATE sessions SET unread_count = 0 WHERE id = ?").run(sessionId);
+  }
+
+  deleteEventById(eventId: string): boolean {
+    const res = this.db.prepare("DELETE FROM session_events WHERE id = ?").run(eventId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  countPendingUiApprovals(sessionId: string): number {
+    const rows = this.db
+      .prepare(
+        "SELECT kind, payload FROM session_events WHERE session_id = ? AND kind IN ('ui', 'ui_action') ORDER BY seq ASC",
+      )
+      .all(sessionId) as Array<{ kind: string; payload: string }>;
+    const pendingUiIds = new Set<string>();
+    const answeredUiIds = new Set<string>();
+    for (const r of rows) {
+      const p = this.parseEventPayload(r.payload);
+      const uiId = typeof p.uiId === "string" ? p.uiId : "";
+      if (!uiId) continue;
+      if (r.kind === "ui") {
+        if (p.awaitResponse === true || p.hasInteractiveButtons === true) {
+          pendingUiIds.add(uiId);
+        }
+      } else if (r.kind === "ui_action") {
+        answeredUiIds.add(uiId);
+      }
+    }
+    let count = 0;
+    for (const id of pendingUiIds) {
+      if (!answeredUiIds.has(id)) count += 1;
+    }
+    return count;
+  }
+
+  getOptChatInboxStatus(ownerId: string): OptChatInboxStatus {
+    const session = this.findOptChatSessionForOwner(ownerId);
+    if (!session) {
+      return { unreadCount: 0, pendingApprovalCount: 0 };
+    }
+    return {
+      sessionId: session.id,
+      unreadCount: session.unreadCount ?? 0,
+      pendingApprovalCount: this.countPendingUiApprovals(session.id),
+    };
   }
 
   getSessionProxyTokenHash(id: string): string | undefined {
@@ -1770,9 +1877,14 @@ export class KovinStore {
     return {
       id: String(row.id),
       name: String(row.name),
-      cronExpr: String(row.cron_expr),
+      scheduleKind: row.schedule_kind === "once" ? "once" : "cron",
+      cronExpr: String(row.cron_expr ?? ""),
+      runAt: row.run_at ? String(row.run_at) : undefined,
       timezone: String(row.timezone || "Asia/Tokyo"),
       enabled: Boolean(row.enabled),
+      targetMode: (row.target_mode === "optchat" ? "optchat" : "new_session") as ScheduledJobTargetMode,
+      notifySlackDm: Boolean(row.notify_slack_dm),
+      silentWhenNoAction: Boolean(row.silent_when_no_action),
       repo: rawRepo || undefined,
       baseBranch: String(row.base_branch || "main"),
       visibility: row.visibility === "personal" ? "personal" : "team",
@@ -1789,7 +1901,9 @@ export class KovinStore {
       lastRunAt: row.last_run_at ? String(row.last_run_at) : undefined,
       lastSessionId: row.last_session_id ? String(row.last_session_id) : undefined,
       lastStatus:
-        row.last_status === "success" || row.last_status === "failed"
+        row.last_status === "success" ||
+        row.last_status === "failed" ||
+        row.last_status === "skipped_silent"
           ? row.last_status
           : undefined,
       lastError: row.last_error ? String(row.last_error) : undefined,
@@ -1801,9 +1915,14 @@ export class KovinStore {
 
   createScheduledJob(input: {
     name: string;
+    scheduleKind?: ScheduledJobRecord["scheduleKind"];
     cronExpr: string;
+    runAt?: string;
     timezone: string;
     enabled: boolean;
+    targetMode?: ScheduledJobTargetMode;
+    notifySlackDm?: boolean;
+    silentWhenNoAction?: boolean;
     repo?: string;
     baseBranch: string;
     visibility: "personal" | "team";
@@ -1821,21 +1940,31 @@ export class KovinStore {
   }): ScheduledJobRecord {
     const id = `job_${crypto.randomBytes(6).toString("hex")}`;
     const now = new Date().toISOString();
+    const targetMode: ScheduledJobTargetMode =
+      input.targetMode === "optchat" ? "optchat" : "new_session";
+    const scheduleKind: ScheduledJobRecord["scheduleKind"] =
+      input.scheduleKind === "once" ? "once" : "cron";
     this.db
       .prepare(
         `INSERT INTO scheduled_jobs (
-          id, name, cron_expr, timezone, enabled, repo, base_branch, visibility, classification,
+          id, name, schedule_kind, cron_expr, run_at, timezone, enabled, target_mode, notify_slack_dm, silent_when_no_action,
+          repo, base_branch, visibility, classification,
           provider, model_id, slack_channel_id, slack_channel_name, prompt,
           owner_id, owner_name, owner_role, owner_classifications,
           next_run_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.name,
+        scheduleKind,
         input.cronExpr,
+        input.runAt ?? null,
         input.timezone,
         input.enabled ? 1 : 0,
+        targetMode,
+        input.notifySlackDm ? 1 : 0,
+        input.silentWhenNoAction ? 1 : 0,
         input.repo?.trim() ?? "",
         input.baseBranch,
         input.visibility,
@@ -1874,9 +2003,14 @@ export class KovinStore {
     id: string,
     patch: Partial<{
       name: string;
+      scheduleKind: ScheduledJobRecord["scheduleKind"];
       cronExpr: string;
+      runAt: string | null;
       timezone: string;
       enabled: boolean;
+      targetMode: ScheduledJobTargetMode;
+      notifySlackDm: boolean;
+      silentWhenNoAction: boolean;
       repo: string | null;
       baseBranch: string;
       visibility: "personal" | "team";
@@ -1888,7 +2022,7 @@ export class KovinStore {
       prompt: string;
       lastRunAt: string | null;
       lastSessionId: string | null;
-      lastStatus: "success" | "failed" | null;
+      lastStatus: "success" | "failed" | "skipped_silent" | null;
       lastError: string | null;
       nextRunAt: string | null;
     }>,
@@ -1900,9 +2034,16 @@ export class KovinStore {
       values.push(val);
     };
     if (patch.name !== undefined) push("name", patch.name);
+    if (patch.scheduleKind !== undefined) push("schedule_kind", patch.scheduleKind);
     if (patch.cronExpr !== undefined) push("cron_expr", patch.cronExpr);
+    if (patch.runAt !== undefined) push("run_at", patch.runAt);
     if (patch.timezone !== undefined) push("timezone", patch.timezone);
     if (patch.enabled !== undefined) push("enabled", patch.enabled ? 1 : 0);
+    if (patch.targetMode !== undefined) push("target_mode", patch.targetMode);
+    if (patch.notifySlackDm !== undefined) push("notify_slack_dm", patch.notifySlackDm ? 1 : 0);
+    if (patch.silentWhenNoAction !== undefined) {
+      push("silent_when_no_action", patch.silentWhenNoAction ? 1 : 0);
+    }
     if (patch.repo !== undefined) push("repo", patch.repo?.trim() ?? "");
     if (patch.baseBranch !== undefined) push("base_branch", patch.baseBranch);
     if (patch.visibility !== undefined) push("visibility", patch.visibility);
@@ -1934,7 +2075,7 @@ export class KovinStore {
     jobId: string;
     sessionId?: string;
     trigger: "schedule" | "manual";
-    status: "started" | "failed";
+    status: ScheduledJobRunRecord["status"];
     error?: string;
   }): ScheduledJobRunRecord {
     const id = `jrun_${crypto.randomBytes(6).toString("hex")}`;
@@ -1964,6 +2105,25 @@ export class KovinStore {
     };
   }
 
+  updateScheduledJobRun(
+    runId: string,
+    patch: { status?: ScheduledJobRunRecord["status"]; error?: string | null },
+  ): void {
+    const sets: string[] = [];
+    const vals: (string | null)[] = [];
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      vals.push(patch.status);
+    }
+    if (patch.error !== undefined) {
+      sets.push("error = ?");
+      vals.push(patch.error);
+    }
+    if (sets.length === 0) return;
+    vals.push(runId);
+    this.db.prepare(`UPDATE scheduled_job_runs SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
+  }
+
   listScheduledJobRuns(jobId: string, limit = 10): ScheduledJobRunRecord[] {
     const rows = this.db
       .prepare(
@@ -1978,7 +2138,14 @@ export class KovinStore {
       jobId: String(r.job_id),
       sessionId: r.session_id ? String(r.session_id) : undefined,
       trigger: r.trigger === "manual" ? "manual" : "schedule",
-      status: r.status === "failed" ? "failed" : "started",
+      status:
+        r.status === "failed"
+          ? "failed"
+          : r.status === "skipped_silent"
+            ? "skipped_silent"
+            : r.status === "completed"
+              ? "completed"
+              : "started",
       error: r.error ? String(r.error) : undefined,
       createdAt: String(r.created_at),
     }));
