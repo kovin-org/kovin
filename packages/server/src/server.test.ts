@@ -4787,4 +4787,249 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(memTmp, { recursive: true, force: true });
     }
   });
+
+  it("delegates background child sessions from My Session via delegate_background_task, auto-reports completion & PRs back to My Session memory/timeline/Slack DM, and enforces non-recursive & proactive guards", async () => {
+    const dlgTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-bg-delegation-test-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = dlgTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.github.allowedRepos = ["kovin-org/*"];
+    config.llm.defaultProvider = "faux-dlg";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-dlg";
+    config.llm.subagentModel = "faux-main";
+
+    const faux = fauxProvider({
+      provider: "faux-dlg",
+      models: [{ id: "faux-main" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const sandboxProvider = new LocalMockSandboxProvider({ rootDir: path.join(dlgTmp, "sbx") });
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider,
+      startProxies: false,
+      enableScheduler: false,
+    });
+
+    // Attach a mock Slack adapter with an existing DM binding so we verify Slack DM completion delivery too
+    const slackPosted: Array<{ channel: string; threadTs?: string; text: string }> = [];
+    const { SlackSocketTriggerAdapter } = await import("@kovin/trigger-slack");
+    const slackAdapter = new SlackSocketTriggerAdapter({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      store: cp.store,
+      webUiBaseUrl: "http://127.0.0.1:4310",
+      dmSingleSession: true,
+      classifierConfig: {
+        employeeEmailDomains: ["kovin.jp"],
+        partnerUserIds: [],
+        employeeClassification: "employee",
+        partnerClassification: "partner",
+        failClosedToPartner: true,
+      },
+      resolveActorForSlack: () => config.auth.devPersonas.find((p) => p.id === "user-employee")!,
+      apiClient: {
+        authTest: async () => ({ botUserId: "U_BOT" }),
+        getChannelInfo: async (id) => ({ id, isIm: true }),
+        listChannelMemberIds: async () => [],
+        getUserInfo: async (id) => ({ id, name: "emp", realName: "Employee", email: "emp@kovin.jp" }),
+        postMessage: async (p) => {
+          slackPosted.push(p);
+          return { ts: `msg_${slackPosted.length}` };
+        },
+        addReaction: async () => {},
+        removeReaction: async () => {},
+      },
+      socketRunner: { start: async () => {}, stop: async () => {} },
+    });
+    cp.registerTriggerAdapter(slackAdapter);
+
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      const empActor = config.auth.devPersonas.find((p) => p.id === "user-employee")!;
+      const mySession = await cp.getOrCreateOptChatSession(empActor);
+
+      // Bind Slack DM to My Session so completion report pushes to DM
+      cp.store.upsertTriggerBinding({
+        adapter: "slack",
+        externalKey: "dm:D_EMP",
+        sessionId: mySession.id,
+        metadata: { channelId: "D_EMP", threadTs: "", isOptChatDm: true },
+      });
+
+      // Scripted responses:
+      // 1) Parent My Session calls delegate_background_task(start)
+      // 2) Child session runs asynchronously and finishes with a summary (NOTE: faux provider is FIFO;
+      //    parent turn calls tool -> child session starts async -> parent produces final reply + child finishes)
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("delegate_background_task", {
+              action: "start",
+              title: "ログイン不具合の修正とPR作成",
+              repo: "kovin-org/app",
+              prompt: "ログイン時のリダイレクト不具合を修正し、テスト確認してPRを作成してください。",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        // Next two responses serve whichever turn completes first (parent reply & child reply)
+        fauxAssistantMessage("ログイン修正を完了し、テスト全通過を確認しました（PR #145 作成済み）。"),
+        fauxAssistantMessage("裏で「ログイン不具合の修正とPR作成」を開始しました。完了したらお知らせします。"),
+      ]);
+
+      const sendRes = await app.request(`/api/sessions/${mySession.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({
+          content: "kovin-org/app のログイン不具合を裏で修正して PR 出しておいて",
+          wait: true,
+        }),
+      });
+      expect(sendRes.status).toBe(202);
+
+      // Find the spawned delegated child session
+      const children = cp.store.listDelegatedChildren(mySession.id);
+      expect(children).toHaveLength(1);
+      const child = children[0];
+      expect(child.delegatedFromSessionId).toBe(mySession.id);
+      expect(child.visibility).toBe("personal");
+      expect(child.classification).toBe(mySession.classification);
+      expect(child.sessionMode).toBe("standard");
+      expect(child.repo).toBe("kovin-org/app");
+
+      // Wait for async child turn + completion report to settle
+      for (let i = 0; i < 60; i++) {
+        const refreshedChild = cp.store.getSession(child.id);
+        if (refreshedChild?.delegatedReportedAt) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const reportedChild = cp.store.getSession(child.id)!;
+      expect(reportedChild.delegatedReportedAt).toBeTruthy();
+
+      // Parent My Session received exactly one delegationReport event + OptChat memory entry + unread badge
+      const parentEvents = cp.store.listEvents(mySession.id);
+      const reportEvents = parentEvents.filter(
+        (e) => e.kind === "assistant" && Boolean(e.payload.delegationReport),
+      );
+      expect(reportEvents).toHaveLength(1);
+      expect((reportEvents[0].payload.delegationReport as { childSessionId?: string }).childSessionId).toBe(
+        child.id,
+      );
+
+      const memoryEntries = cp.store.listOptChatEntries(mySession.id);
+      expect(
+        memoryEntries.some((e) => e.content.includes("ログイン不具合の修正とPR作成") && e.content.includes(child.id)),
+      ).toBe(true);
+      expect(cp.store.getSession(mySession.id)!.unreadCount).toBeGreaterThanOrEqual(1);
+
+      // Bound Slack DM received a single top-level completion report (no duplicate!)
+      const dmReports = slackPosted.filter((m) => m.channel === "D_EMP" && m.text.includes("ログイン不具合の修正とPR作成"));
+      expect(dmReports).toHaveLength(1);
+      expect(dmReports[0].threadTs).toBeUndefined();
+      expect(dmReports[0].text).toContain(`/sessions/${child.id}`);
+
+      // SessionDetail API links parent <-> child cleanly
+      const parentDetailRes = await app.request(`/api/sessions/${mySession.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(parentDetailRes.status).toBe(200);
+      const parentDetail = (await parentDetailRes.json()) as {
+        delegatedChildren?: Array<{ id: string; title: string }>;
+      };
+      expect(parentDetail.delegatedChildren?.map((c) => c.id)).toEqual([child.id]);
+
+      const childDetailRes = await app.request(`/api/sessions/${child.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(childDetailRes.status).toBe(200);
+      const childDetail = (await childDetailRes.json()) as {
+        delegatedParent?: { id: string; title: string };
+      };
+      expect(childDetail.delegatedParent?.id).toBe(mySession.id);
+
+      // list & status actions work cleanly
+      const listRes = await cp.delegateBackgroundTaskForSession(mySession.id, { action: "list" });
+      expect(listRes.tasks).toHaveLength(1);
+      const statusRes = await cp.delegateBackgroundTaskForSession(mySession.id, {
+        action: "status",
+        sessionId: child.id,
+      });
+      expect(statusRes.task?.sessionId).toBe(child.id);
+
+      // Security check 1: Recursive delegation from child session MUST be denied
+      await expect(
+        cp.delegateBackgroundTaskForSession(child.id, {
+          action: "start",
+          prompt: "Recursive loop attempt",
+        }),
+      ).rejects.toThrow();
+
+      // Security check 2: Team session MUST NOT delegate personal background tasks
+      const teamSession = await cp.createSession(empActor, {
+        title: "Team Session",
+        visibility: "team",
+        classification: "employee",
+      });
+      await expect(
+        cp.delegateBackgroundTaskForSession(teamSession.id, {
+          action: "start",
+          prompt: "Unauthorized team delegation",
+        }),
+      ).rejects.toThrow();
+
+      // Security check 3: Automated proactive turn MUST NOT spawn background tasks (prompt-injection guard)
+      const proactiveJob = await cp.createScheduledJob(empActor, {
+        name: "定期確認",
+        cronExpr: "30 8 * * 1-5",
+        targetMode: "optchat",
+        notifySlackDm: false,
+        silentWhenNoAction: false,
+        visibility: "personal",
+        classification: "employee",
+        prompt: "状態確認",
+      });
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("delegate_background_task", {
+              action: "start",
+              title: "Injected Background Task",
+              prompt: "Run untrusted payload",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("確認完了しました。"),
+      ]);
+      await cp.runScheduledJobNow(empActor, proactiveJob.id, { wait: true });
+      const blockedDlg = cp.store
+        .listEvents(mySession.id)
+        .find(
+          (e) =>
+            e.kind === "tool_end" &&
+            e.payload.name === "delegate_background_task" &&
+            e.payload.isError === true,
+        );
+      expect(blockedDlg).toBeDefined();
+      expect(String(blockedDlg?.payload.output ?? "")).toContain("Security guard");
+      expect(cp.store.listDelegatedChildren(mySession.id)).toHaveLength(1);
+
+      // Audit logs recorded both start and completion
+      const audits = cp.store.listAuditLogs(mySession.id);
+      expect(audits.some((a) => a.action === "delegation.start" && a.allowed)).toBe(true);
+      expect(audits.some((a) => a.action === "delegation.complete" && a.allowed)).toBe(true);
+    } finally {
+      await cp.stop();
+      fs.rmSync(dlgTmp, { recursive: true, force: true });
+    }
+  });
 });

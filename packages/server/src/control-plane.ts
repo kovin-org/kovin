@@ -13,6 +13,7 @@ import {
   isValidRepoSlug,
   loadConfig,
   matchRepoPattern,
+  redactProxyTokens,
   signToken,
   validateOnceRunAt,
   validateTimezone,
@@ -20,6 +21,7 @@ import {
   type Actor,
   type AuthProvider,
   type ClassificationId,
+  type DelegatedChildSummary,
   type ExternalIdentityLinkRecord,
   type ForkChildSummary,
   type GitHubCredentialProvider,
@@ -58,6 +60,9 @@ import {
   resolveModelContextWindow,
   resolveSupportedThinkingLevels,
   validateModelSelection,
+  type DelegateBackgroundTaskActionInput,
+  type DelegateBackgroundTaskActionResult,
+  type DelegatedTaskStatusView,
   type ManageMyRoutinesActionInput,
   type ManageMyRoutinesActionResult,
   type ManagePersonalMemoryActionInput,
@@ -212,6 +217,7 @@ function parseNextGitHubLink(linkHeader: string | null, expectedOrigin: string):
 
 const MAX_USER_IMAGES_PER_MESSAGE = 4;
 const MAX_USER_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_ACTIVE_DELEGATED_SESSIONS = 3;
 const ALLOWED_USER_IMAGE_MIME_TO_EXT: Record<string, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -544,6 +550,8 @@ export class KovinControlPlane {
         this.readSessionTranscriptForSession(sessionId, params),
       searchPastSessions: (sessionId, params) => this.searchPastSessionsForSession(sessionId, params),
       manageMyRoutines: (sessionId, input) => this.manageMyRoutinesForSession(sessionId, input),
+      delegateBackgroundTask: (sessionId, input) =>
+        this.delegateBackgroundTaskForSession(sessionId, input),
       getPersonalMemoryPrompt: (sessionId) => this.getPersonalMemoryPromptForSession(sessionId),
       managePersonalMemory: (sessionId, input) =>
         this.managePersonalMemoryForSession(sessionId, input),
@@ -1595,7 +1603,11 @@ export class KovinControlPlane {
   async createSession(
     actor: Actor,
     input: CreateSessionInput,
-    options?: { waitInitialPrompt?: boolean },
+    options?: {
+      waitInitialPrompt?: boolean;
+      delegatedFromSessionId?: string;
+      onTurnSettled?: (result: { sessionId: string; ok: boolean; error?: string }) => Promise<void> | void;
+    },
   ): Promise<SessionRecord> {
     const cleanRepo = input.repo?.trim() || undefined;
     const decision = this.policyEngine.canCreateSession(actor, {
@@ -1644,6 +1656,7 @@ export class KovinControlPlane {
       provider: resolvedProvider,
       modelId: resolvedModelId,
       thinkingLevel: resolvedThinkingLevel,
+      delegatedFromSessionId: options?.delegatedFromSessionId,
       sandboxStatus: "creating",
       sandboxImage: input.sandboxImage ?? "base",
       status: "idle",
@@ -1659,6 +1672,13 @@ export class KovinControlPlane {
         stage: "sandbox_create",
         message,
       });
+      if (options?.onTurnSettled) {
+        try {
+          await options.onTurnSettled({ sessionId: session.id, ok: false, error: message });
+        } catch {
+          // ignore callback errors
+        }
+      }
       // Keep session record visible so user can inspect error in UI
       return this.store.getSession(session.id)!;
     }
@@ -1675,6 +1695,9 @@ export class KovinControlPlane {
         wait: options?.waitInitialPrompt ?? false,
         images: savedImages,
         files: savedFiles,
+        onTurnSettled: options?.onTurnSettled
+          ? (res) => options.onTurnSettled!({ sessionId: session.id, ...res })
+          : undefined,
       });
     }
 
@@ -1890,6 +1913,37 @@ export class KovinControlPlane {
             status: rawParent.status,
           }
         : undefined;
+    const rawDelegatedParent = session.delegatedFromSessionId
+      ? this.store.getSession(session.delegatedFromSessionId)
+      : undefined;
+    const delegatedParent =
+      rawDelegatedParent && this.policyEngine.canViewSession(actor, rawDelegatedParent)
+        ? {
+            id: rawDelegatedParent.id,
+            title: rawDelegatedParent.title,
+            status: rawDelegatedParent.status,
+          }
+        : undefined;
+    const delegatedChildren: DelegatedChildSummary[] =
+      session.sessionMode === "optchat"
+        ? this.store
+            .listDelegatedChildren(sessionId, 15)
+            .filter((child) => this.policyEngine.canViewSession(actor, child))
+            .map((child) => ({
+              id: child.id,
+              title: child.title,
+              repo: child.repo,
+              status: child.status,
+              visibility: child.visibility,
+              classification: child.classification,
+              ownerId: child.ownerId,
+              ownerName: child.ownerName,
+              prCount: this.store.listPullRequests(child.id).length,
+              delegatedReportedAt: child.delegatedReportedAt,
+              createdAt: child.createdAt,
+              updatedAt: child.updatedAt,
+            }))
+        : [];
     return {
       session,
       events: this.store.listEvents(sessionId),
@@ -1907,6 +1961,8 @@ export class KovinControlPlane {
       pendingSteers: this.runtime.listPendingSteers(sessionId),
       forkParent,
       forkChildren,
+      delegatedParent,
+      delegatedChildren,
       sideChat: this.buildSideChatSnapshot(session),
       ...(session.sessionMode === "optchat"
         ? { optChatMemory: this.buildOptChatMemorySnapshotForSession(session) }
@@ -3692,6 +3748,335 @@ export class KovinControlPlane {
       return { action: "delete", deleted, deletedMemory: deletedRecord };
     } catch (err) {
       throw new BadRequestError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private extractChildSessionSummary(childSessionId: string): {
+    summary?: string;
+    lastError?: string;
+  } {
+    const events = this.store.listEvents(childSessionId);
+    let summary: string | undefined;
+    let lastError: string | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const evt = events[i];
+      if (!summary && evt.kind === "assistant") {
+        const raw = typeof evt.payload.text === "string" ? evt.payload.text.trim() : "";
+        const cleaned = redactProxyTokens(raw.replace(/\[tool_call:[^\]]*\]\s*/g, "").trim());
+        if (cleaned) {
+          summary = cleaned.length > 600 ? `${cleaned.slice(0, 599)}…` : cleaned;
+        }
+      } else if (!lastError && evt.kind === "error") {
+        const msg =
+          typeof evt.payload.message === "string"
+            ? evt.payload.message
+            : typeof evt.payload.detail === "string"
+              ? evt.payload.detail
+              : "";
+        if (msg.trim()) {
+          lastError = redactProxyTokens(msg.trim()).slice(0, 300);
+        }
+      }
+      if (summary && lastError) break;
+    }
+    return { summary, lastError };
+  }
+
+  private buildDelegatedTaskView(child: SessionRecord): DelegatedTaskStatusView {
+    const pullRequests = this.store.listPullRequests(child.id).map((p) => ({
+      prNumber: p.prNumber,
+      title: p.title,
+      url: p.url,
+      state: p.state,
+    }));
+    const previews = this.store
+      .listPreviews(child.id)
+      .filter((p) => p.active)
+      .map((p) => ({
+        port: p.port,
+        label: p.label,
+        url: p.url,
+      }));
+    const waitingInput =
+      child.status === "idle" && this.store.countPendingUiApprovals(child.id) > 0;
+    const { summary, lastError } = this.extractChildSessionSummary(child.id);
+    return {
+      sessionId: child.id,
+      title: child.title,
+      repo: child.repo,
+      baseBranch: child.baseBranch,
+      status: child.status,
+      url: `/sessions/${encodeURIComponent(child.id)}`,
+      waitingInput,
+      lastSummary: child.status === "failed" ? lastError ?? summary : summary,
+      pullRequests,
+      previews,
+      createdAt: child.createdAt,
+      updatedAt: child.updatedAt,
+      reportedAt: child.delegatedReportedAt,
+    };
+  }
+
+  /**
+   * Host-side tool handler for `delegate_background_task` inside the user's personal My Session.
+   * Launches an isolated personal standard child session asynchronously (never team, never recursive)
+   * and automatically delivers a completion report back to My Session and linked Slack DM.
+   */
+  async delegateBackgroundTaskForSession(
+    parentSessionId: string,
+    input: DelegateBackgroundTaskActionInput,
+  ): Promise<DelegateBackgroundTaskActionResult> {
+    const parent = this.store.getSession(parentSessionId);
+    if (!parent || parent.sessionMode !== "optchat" || parent.visibility !== "personal") {
+      throw new PolicyDeniedError(
+        "delegate_background_task は個人専用のマイセッション内でのみ使用できます。",
+      );
+    }
+
+    if (input.action === "list") {
+      const children = this.store.listDelegatedChildren(parent.id, 15);
+      return {
+        action: "list",
+        tasks: children.map((c) => this.buildDelegatedTaskView(c)),
+      };
+    }
+
+    if (input.action === "status") {
+      const targetId = input.sessionId?.trim();
+      if (!targetId) {
+        throw new BadRequestError("状況を確認する作業の sessionId を指定してください。");
+      }
+      const child = this.store.getSession(targetId);
+      if (
+        !child ||
+        child.delegatedFromSessionId !== parent.id ||
+        child.ownerId !== parent.ownerId
+      ) {
+        throw new PolicyDeniedError(
+          `指定された作業セッション (${targetId}) は見つからないか、このマイセッションから参照できません。`,
+        );
+      }
+      return {
+        action: "status",
+        task: this.buildDelegatedTaskView(child),
+      };
+    }
+
+    const prompt = input.prompt?.trim();
+    if (!prompt) {
+      throw new BadRequestError("バックグラウンド作業の指示内容（prompt）を指定してください。");
+    }
+
+    const activeRunning = this.store
+      .listDelegatedChildren(parent.id, 20)
+      .filter((c) => c.status === "running");
+    if (activeRunning.length >= MAX_ACTIVE_DELEGATED_SESSIONS) {
+      throw new BadRequestError(
+        `現在、裏で実行中の作業が上限（${MAX_ACTIVE_DELEGATED_SESSIONS}件）に達しています。完了後に新しい作業を委譲してください。`,
+      );
+    }
+
+    // Never grant admin elevation from an agent tool call; keep child strictly personal at parent classification
+    const ownerActor: Actor = {
+      id: parent.ownerId,
+      name: parent.ownerName,
+      role: "employee",
+      classifications: [parent.classification],
+    };
+
+    const child = await this.createSession(
+      ownerActor,
+      {
+        title: input.title?.trim() || undefined,
+        repo: input.repo?.trim() || undefined,
+        baseBranch: input.baseBranch?.trim() || "main",
+        visibility: "personal",
+        classification: parent.classification,
+        sandboxImage: input.sandboxImage ?? "base",
+        provider: parent.provider,
+        modelId: parent.modelId,
+        thinkingLevel: parent.thinkingLevel,
+        initialPrompt: prompt,
+      },
+      {
+        waitInitialPrompt: false,
+        delegatedFromSessionId: parent.id,
+        onTurnSettled: async ({ sessionId: childId, ok, error }) => {
+          await this.reportDelegatedTaskCompletion(parent.id, childId, { ok, error });
+        },
+      },
+    );
+
+    this.store.recordAuditLog({
+      sessionId: parent.id,
+      actorId: parent.ownerId,
+      action: "delegation.start",
+      target: `${child.title} (${child.id})${child.repo ? ` [${child.repo}]` : ""}`,
+      allowed: true,
+    });
+
+    // Notify parent Web UI immediately so the running background task indicator refreshes
+    this.broadcast(parent.id, {
+      id: `dlg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId: parent.id,
+      seq: -1,
+      kind: "status",
+      payload: { status: parent.status, delegationUpdated: true, childSessionId: child.id },
+      createdAt: new Date().toISOString(),
+    });
+
+    return {
+      action: "start",
+      task: this.buildDelegatedTaskView(child),
+    };
+  }
+
+  private async reportDelegatedTaskCompletion(
+    parentSessionId: string,
+    childSessionId: string,
+    result: { ok: boolean; error?: string },
+  ): Promise<void> {
+    const parent = this.store.getSession(parentSessionId);
+    const child = this.store.getSession(childSessionId);
+    if (!parent || !child) return;
+
+    // Atomically guarantee at-most-once completion reporting
+    if (!this.store.markDelegatedSessionReported(childSessionId)) {
+      return;
+    }
+
+    const pullRequests = this.store.listPullRequests(child.id).map((p) => ({
+      prNumber: p.prNumber,
+      title: p.title,
+      url: p.url,
+      state: p.state,
+    }));
+    const previews = this.store
+      .listPreviews(child.id)
+      .filter((p) => p.active)
+      .map((p) => ({
+        port: p.port,
+        label: p.label,
+        url: p.url,
+      }));
+    const waitingInput =
+      result.ok && child.status !== "failed" && this.store.countPendingUiApprovals(child.id) > 0;
+    const outcome: "completed" | "waiting_input" | "failed" =
+      !result.ok || child.status === "failed"
+        ? "failed"
+        : waitingInput
+          ? "waiting_input"
+          : "completed";
+
+    const { summary, lastError } = this.extractChildSessionSummary(child.id);
+    const cleanError = result.error
+      ? redactProxyTokens(result.error).slice(0, 300)
+      : lastError;
+
+    const heading =
+      outcome === "failed"
+        ? `バックグラウンド作業でエラーが発生しました: ${child.title}`
+        : outcome === "waiting_input"
+          ? `バックグラウンド作業が確認待ちです: ${child.title}`
+          : `バックグラウンド作業が完了しました: ${child.title}`;
+    const repoSuffix = child.repo ? `（${child.repo}）` : "";
+
+    const bodyLines: string[] = [`**${heading}**${repoSuffix}`];
+    if (outcome === "failed" && cleanError) {
+      bodyLines.push("", `エラー内容: ${cleanError}`);
+    } else if (summary) {
+      bodyLines.push("", summary);
+    } else if (outcome === "waiting_input") {
+      bodyLines.push("", "確認・選択が必要なカードが表示されています。作業セッションを開いて回答してください。");
+    }
+    if (pullRequests.length > 0) {
+      bodyLines.push(
+        "",
+        "作成された PR:",
+        ...pullRequests.map((p) => `- [#${p.prNumber} ${p.title}](${p.url})`),
+      );
+    }
+    if (previews.length > 0) {
+      bodyLines.push(
+        "",
+        "プレビュー:",
+        ...previews.map((p) => `- [${p.label || `ポート ${p.port}`}](${p.url})`),
+      );
+    }
+
+    const reportMarkdown = bodyLines.join("\n");
+    const optChatRecordText = `${reportMarkdown}\n\n（作業セッション: ${child.id}）`;
+
+    // Persist into OptChat memory so My Session remembers the completed task in subsequent turns
+    this.store.appendOptChatEntry(parent.id, {
+      role: "assistant",
+      content: optChatRecordText,
+      source: "proactive",
+    });
+
+    // Append a rich completion report message to My Session timeline
+    const reportEvent = this.store.appendEvent(parent.id, "assistant", {
+      text: reportMarkdown,
+      proactive: true,
+      delegationReport: {
+        childSessionId: child.id,
+        childTitle: child.title,
+        repo: child.repo,
+        outcome,
+        pullRequests: pullRequests.map((p) => ({
+          prNumber: p.prNumber,
+          title: p.title,
+          url: p.url,
+        })),
+        previews,
+      },
+    });
+    this.store.incrementSessionUnread(parent.id, 1);
+
+    this.store.recordAuditLog({
+      sessionId: parent.id,
+      actorId: parent.ownerId,
+      action: outcome === "failed" ? "delegation.fail" : "delegation.complete",
+      target: `${child.title} (${child.id})`,
+      allowed: true,
+      reason: outcome === "failed" ? cleanError : `PRs: ${pullRequests.length}`,
+    });
+
+    this.broadcast(parent.id, reportEvent);
+    this.broadcast(parent.id, {
+      id: `optmem_dlg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId: parent.id,
+      seq: -1,
+      kind: "optchat_memory",
+      payload: { delegationReported: true, childSessionId: child.id },
+      createdAt: new Date().toISOString(),
+    });
+    this.broadcast(parent.id, {
+      id: `dlg_done_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId: parent.id,
+      seq: -1,
+      kind: "status",
+      payload: { status: parent.status, delegationUpdated: true, childSessionId: child.id },
+      createdAt: new Date().toISOString(),
+    });
+
+    if (this.slackAdapter) {
+      await this.slackAdapter
+        .deliverDelegationReportToDm(parent.id, {
+          childSessionId: child.id,
+          childTitle: child.title,
+          repo: child.repo,
+          outcome,
+          summary,
+          error: cleanError,
+          pullRequests: pullRequests.map((p) => ({
+            prNumber: p.prNumber,
+            title: p.title,
+            url: p.url,
+          })),
+          previews,
+        })
+        .catch(() => {});
     }
   }
 

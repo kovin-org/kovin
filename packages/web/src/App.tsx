@@ -1220,6 +1220,17 @@ export default function App() {
             .catch(() => {});
           return;
         }
+        if (evt.kind === "status" && evt.payload.delegationUpdated === true) {
+          void loadDetail(selectedId);
+          void fetchSessions(effectiveActor)
+            .then((r) => {
+              setSessions(r.sessions);
+              if (r.usageBySession) setUsageBySession(r.usageBySession);
+              if (r.optChatInbox) setOptChatInbox(r.optChatInbox);
+            })
+            .catch(() => {});
+          return;
+        }
         if (
           evt.kind === "assistant" ||
           evt.kind === "thinking" ||
@@ -3260,8 +3271,43 @@ export default function App() {
                       classification={detail.session.classification}
                       label={classificationMap.get(detail.session.classification)?.label}
                     />
+                    {detail.session.sessionMode === "optchat" &&
+                      (() => {
+                        const runningChildren = (detail.delegatedChildren ?? []).filter(
+                          (c) => c.status === "running",
+                        );
+                        if (runningChildren.length === 0) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (runningChildren.length === 1) {
+                                openSession(runningChildren[0].id);
+                              } else {
+                                setRightTab("overview");
+                                setShowMobileInspector(true);
+                              }
+                            }}
+                            title={runningChildren.map((c) => c.title).join(" / ")}
+                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200 transition hover:bg-violet-500/25"
+                          >
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+                            裏で {runningChildren.length} 件実行中
+                          </button>
+                        );
+                      })()}
                   </div>
                   <div className="mt-0.5 flex min-w-0 items-center gap-2.5 text-[11px] text-slate-400">
+                    {detail.session.delegatedFromSessionId && (
+                      <button
+                        type="button"
+                        onClick={() => openSession(detail.session.delegatedFromSessionId!)}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-violet-300 hover:text-violet-200"
+                      >
+                        <InfinityIcon className="h-3 w-3 shrink-0" />
+                        <span>マイセッションへ戻る</span>
+                      </button>
+                    )}
                     {detail.session.sessionMode !== "optchat" && detail.session.repo && (
                       <span className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap">
                         <GitBranch className="h-3 w-3 shrink-0" />
@@ -3793,12 +3839,46 @@ export default function App() {
                           : undefined;
                       const branchChildren =
                         entryId !== undefined ? forkChildrenByEntryId.get(entryId) ?? [] : [];
+                      const delegationReport =
+                        evt.payload.delegationReport &&
+                        typeof evt.payload.delegationReport === "object"
+                          ? (evt.payload.delegationReport as {
+                              childSessionId?: string;
+                              childTitle?: string;
+                              repo?: string;
+                              outcome?: "completed" | "waiting_input" | "failed";
+                            })
+                          : undefined;
                       if (!text && !thinkingText) return null;
+                      const cardBorderCls = delegationReport
+                        ? delegationReport.outcome === "failed"
+                          ? "border-rose-500/35 bg-rose-950/15"
+                          : delegationReport.outcome === "waiting_input"
+                            ? "border-amber-500/35 bg-amber-950/15"
+                            : "border-emerald-500/35 bg-emerald-950/15"
+                        : "border-slate-800 bg-slate-900/70";
                       return (
-                        <div key={evt.id} className="group/asst rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
+                        <div key={evt.id} className={`group/asst rounded-xl border px-4 py-3 ${cardBorderCls}`}>
                           <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5 text-[11px] font-medium text-indigo-400">
                               <Bot className="h-3.5 w-3.5" /> kovin
+                              {delegationReport && (
+                                <span
+                                  className={`shrink-0 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[9px] font-medium ${
+                                    delegationReport.outcome === "failed"
+                                      ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                                      : delegationReport.outcome === "waiting_input"
+                                        ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                                        : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                                  }`}
+                                >
+                                  {delegationReport.outcome === "failed"
+                                    ? "裏タスク: エラー"
+                                    : delegationReport.outcome === "waiting_input"
+                                      ? "裏タスク: 確認待ち"
+                                      : "裏タスク完了"}
+                                </span>
+                              )}
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5">
                               {branchChildren.map((child) => (
@@ -3848,6 +3928,22 @@ export default function App() {
                             </details>
                           )}
                           {text && <MarkdownView content={text} />}
+                          {delegationReport?.childSessionId && (
+                            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
+                              <span className="truncate text-[11px] text-slate-400">
+                                {delegationReport.childTitle || "委譲した作業セッション"}
+                                {delegationReport.repo ? ` · ${delegationReport.repo}` : ""}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openSession(delegationReport.childSessionId!)}
+                                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 hover:text-white"
+                              >
+                                <ExternalLink className="h-3 w-3 shrink-0" />
+                                作業セッションを開く
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     }
@@ -4844,6 +4940,23 @@ export default function App() {
                           </div>
                         </>
                       )}
+                      {detail.session.delegatedFromSessionId && (
+                        <div className="flex items-start justify-between gap-2 border-t border-slate-800/80 pt-2">
+                          <dt className="shrink-0 text-slate-400">委譲元</dt>
+                          <dd className="min-w-0 text-right">
+                            <button
+                              type="button"
+                              onClick={() => openSession(detail.session.delegatedFromSessionId!)}
+                              className="inline-flex max-w-full items-center gap-1 text-violet-300 underline decoration-violet-500/40 underline-offset-2 hover:text-violet-200"
+                            >
+                              <InfinityIcon className="h-3 w-3 shrink-0" />
+                              <span className="truncate">
+                                {detail.delegatedParent?.title ?? "マイセッション"}
+                              </span>
+                            </button>
+                          </dd>
+                        </div>
+                      )}
                       {detail.session.forkedFromSessionId && (
                         <div className="flex items-start justify-between gap-2 border-t border-slate-800/80 pt-2">
                           <dt className="shrink-0 text-slate-400">分岐元</dt>
@@ -4895,6 +5008,55 @@ export default function App() {
                               }`}
                             >
                               <span className="truncate font-mono font-medium">/{sk.slug}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {(detail.delegatedChildren?.length ?? 0) > 0 && (
+                      <div>
+                        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
+                          <Sparkles className="h-3 w-3 text-violet-400" />
+                          <span>裏で委譲した作業 ({detail.delegatedChildren!.length})</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {detail.delegatedChildren!.map((child) => (
+                            <button
+                              key={child.id}
+                              type="button"
+                              onClick={() => openSession(child.id)}
+                              className="flex w-full items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 text-left transition hover:border-violet-500/45 hover:bg-violet-950/20"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium text-slate-100">
+                                  {child.title}
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                                  <span>
+                                    {child.status === "running"
+                                      ? "実行中"
+                                      : child.status === "failed"
+                                        ? "エラー"
+                                        : "完了"}
+                                  </span>
+                                  {child.repo && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="truncate font-mono">{child.repo}</span>
+                                    </>
+                                  )}
+                                  {child.prCount > 0 && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-emerald-300">PR {child.prCount}件</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="mt-1 shrink-0">
+                                <StatusDot status={child.status} />
+                              </div>
                             </button>
                           ))}
                         </div>

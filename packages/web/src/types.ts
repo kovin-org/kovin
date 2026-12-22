@@ -236,6 +236,8 @@ export interface SessionRecord {
   durableConversationId?: string;
   forkedFromSessionId?: string;
   forkedAtEntryId?: number;
+  delegatedFromSessionId?: string;
+  delegatedReportedAt?: string;
   sandboxId?: string;
   sandboxStatus: "creating" | "running" | "paused" | "stopped" | "error";
   sandboxImage: "base" | "browser";
@@ -309,6 +311,21 @@ export interface ForkChildSummary {
   modelId: string;
   thinkingLevel?: ThinkingLevel;
   forkedAtEntryId?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DelegatedChildSummary {
+  id: string;
+  title: string;
+  repo?: string;
+  status: SessionRecord["status"];
+  visibility: "personal" | "team";
+  classification: string;
+  ownerId: string;
+  ownerName: string;
+  prCount: number;
+  delegatedReportedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -633,6 +650,8 @@ export interface SessionDetail {
   pendingSteers?: QueuedMessageRecord[];
   forkParent?: ForkParentSummary;
   forkChildren?: ForkChildSummary[];
+  delegatedParent?: ForkParentSummary;
+  delegatedChildren?: DelegatedChildSummary[];
   sideChat?: SideChatSnapshot;
   optChatMemory?: OptChatMemorySnapshot;
   supportedThinkingLevels?: ThinkingLevel[];

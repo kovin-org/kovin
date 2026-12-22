@@ -57,6 +57,10 @@ export interface SessionRecord {
   forkedFromSessionId?: string;
   /** Durable entry ID in the parent session from which this session branched. */
   forkedAtEntryId?: number;
+  /** Parent My Session ID when this session was spawned as an async background delegated task. */
+  delegatedFromSessionId?: string;
+  /** ISO timestamp when this delegated task's completion report was delivered back to the parent My Session. */
+  delegatedReportedAt?: string;
   /** Durable pi-durable conversation ID for this session's parallel Side Chat (inside the same SQLite Harness). */
   sideChatConversationId?: string;
   /** Main conversation entry ID from which the current Side Chat forked. */
@@ -121,6 +125,21 @@ export interface ForkChildSummary {
   modelId: string;
   thinkingLevel?: ThinkingLevel;
   forkedAtEntryId?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DelegatedChildSummary {
+  id: string;
+  title: string;
+  repo?: string;
+  status: SessionStatus;
+  visibility: SessionVisibility;
+  classification: ClassificationId;
+  ownerId: string;
+  ownerName: string;
+  prCount: number;
+  delegatedReportedAt?: string;
   createdAt: string;
   updatedAt: string;
 }

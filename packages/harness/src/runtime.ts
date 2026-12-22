@@ -133,6 +133,8 @@ import {
   SUBAGENT_WRITE_TOOL_NAMES,
   createKovinSandboxExtension,
   loadMergedSkillBundleFromSandbox,
+  type DelegateBackgroundTaskActionInput,
+  type DelegateBackgroundTaskActionResult,
   type ManageMyRoutinesActionInput,
   type ManageMyRoutinesActionResult,
   type ManagePersonalMemoryActionInput,
@@ -217,6 +219,10 @@ export interface KovinHarnessRuntimeOptions {
     sessionId: string,
     input: ManageMyRoutinesActionInput,
   ): Promise<ManageMyRoutinesActionResult>;
+  delegateBackgroundTask?(
+    sessionId: string,
+    input: DelegateBackgroundTaskActionInput,
+  ): Promise<DelegateBackgroundTaskActionResult>;
   getPersonalMemoryPrompt?(sessionId: string): string | undefined;
   managePersonalMemory?(
     sessionId: string,
@@ -409,6 +415,17 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
         : typeof record.id === "string" && record.id.trim()
           ? record.id.trim()
           : "";
+    return label ? `${record.action}: ${label}` : record.action;
+  }
+  if (name === "delegate_background_task" && typeof record.action === "string") {
+    const label =
+      typeof record.title === "string" && record.title.trim()
+        ? clip(record.title.trim(), 48)
+        : typeof record.repo === "string" && record.repo.trim()
+          ? clip(record.repo.trim(), 48)
+          : typeof record.sessionId === "string" && record.sessionId.trim()
+            ? record.sessionId.trim()
+            : "";
     return label ? `${record.action}: ${label}` : record.action;
   }
   if (name.startsWith("mcp__")) {
@@ -617,6 +634,13 @@ export class KovinHarnessRuntime {
               ? {
                   onManageMyRoutines: (input) =>
                     this.options.manageMyRoutines!(sessionId, input),
+                  isProactiveTurn: () => Boolean(this.managed.get(sessionId)?.activeProactive),
+                }
+              : {}),
+            ...(session.visibility === "personal" && this.options.delegateBackgroundTask
+              ? {
+                  onDelegateBackgroundTask: (input) =>
+                    this.options.delegateBackgroundTask!(sessionId, input),
                   isProactiveTurn: () => Boolean(this.managed.get(sessionId)?.activeProactive),
                 }
               : {}),

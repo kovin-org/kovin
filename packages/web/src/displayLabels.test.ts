@@ -10,6 +10,7 @@ describe("displayLabels helpers (ユーザー向け日本語表示整形)", () =
   it("maps internal tool names and MCP qualified names to readable Japanese labels", () => {
     expect(formatToolLabelJa("manage_my_routines")).toBe("定期チェック・リマインダーを更新");
     expect(formatToolLabelJa("manage_personal_memory")).toBe("パーソナル記憶を更新");
+    expect(formatToolLabelJa("delegate_background_task")).toBe("バックグラウンド作業を委譲");
     expect(formatToolLabelJa("optchat_zoom")).toBe("過去のやり取りを参照");
     expect(formatToolLabelJa("bash")).toBe("コマンドを実行");
     expect(formatToolLabelJa("mcp__notion__search_pages")).toBe("外部ツール (notion)");
@@ -26,6 +27,12 @@ describe("displayLabels helpers (ユーザー向け日本語表示整形)", () =
     );
     expect(formatToolSummaryJa("manage_personal_memory", "delete: PR #142 mem_deadbeef")).toBe(
       "削除: PR #142",
+    );
+    expect(formatToolSummaryJa("delegate_background_task", "start: ログイン修正")).toBe(
+      "開始: ログイン修正",
+    );
+    expect(formatToolSummaryJa("delegate_background_task", "status: ses_12ab34cd56ef")).toBe(
+      "状況を確認",
     );
     expect(formatToolSummaryJa("read_file", "src/app.ts (read-only)")).toBe("src/app.ts");
     expect(formatToolSummaryJa("load_skill", "bugfix ref: references/checklist.md")).toBe(

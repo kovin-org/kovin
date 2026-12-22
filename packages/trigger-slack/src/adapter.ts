@@ -873,6 +873,65 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     }
   }
 
+  /**
+   * Push a background delegated task's completion report directly to the user's bound Slack DM
+   * (top-level message, no thread forcing). Returns true if posted.
+   */
+  async deliverDelegationReportToDm(
+    parentSessionId: string,
+    report: {
+      childSessionId: string;
+      childTitle: string;
+      repo?: string;
+      outcome: "completed" | "waiting_input" | "failed";
+      summary?: string;
+      error?: string;
+      pullRequests: Array<{ prNumber: number; title: string; url: string }>;
+      previews: Array<{ port: number; label: string; url: string }>;
+    },
+  ): Promise<boolean> {
+    const binding = this.options.store.getTriggerBindingBySession("slack", parentSessionId);
+    if (!binding || !binding.metadata.isOptChatDm) return false;
+    const channel = String(binding.metadata.channelId ?? "");
+    if (!channel) return false;
+
+    const childUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(report.childSessionId)}`;
+    const icon =
+      report.outcome === "failed" ? "⚠️" : report.outcome === "waiting_input" ? "💬" : "✅";
+    const statusText =
+      report.outcome === "failed"
+        ? "バックグラウンド作業でエラーが発生しました"
+        : report.outcome === "waiting_input"
+          ? "バックグラウンド作業が確認待ちです"
+          : "バックグラウンド作業が完了しました";
+    const repoPart = report.repo ? `（${report.repo}）` : "";
+
+    const lines: string[] = [
+      `${icon} *${statusText}*: *${report.childTitle}*${repoPart}  (<${childUrl}|作業セッションを開く>)`,
+    ];
+    if (report.outcome === "failed" && report.error) {
+      lines.push(`\nエラー: ${report.error}`);
+    } else if (report.summary) {
+      lines.push(`\n${markdownToSlackMrkdwn(report.summary)}`);
+    }
+    if (report.pullRequests.length > 0) {
+      lines.push(
+        `\n*Pull Request:*\n${report.pullRequests.map((p) => `• <${p.url}|#${p.prNumber} ${p.title}>`).join("\n")}`,
+      );
+    }
+    if (report.previews.length > 0) {
+      lines.push(
+        `\n*プレビュー:*\n${report.previews.map((p) => `• <${p.url}|${p.label || `ポート ${p.port}`}>`).join("\n")}`,
+      );
+    }
+
+    const combined = lines.join("\n");
+    for (const chunk of splitSlackText(combined)) {
+      await this.api.postMessage({ channel, text: chunk });
+    }
+    return true;
+  }
+
   private async extractSlackImageAttachments(
     files?: SlackFileAttachment[],
   ): Promise<{ images: UserImageAttachmentInput[]; warning?: string }> {
@@ -1519,6 +1578,8 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
     const effectiveThreadTs = threadTs || undefined;
 
     if (event.kind === "assistant") {
+      // Delegation completion reports are delivered explicitly via deliverDelegationReportToDm
+      if (event.payload.delegationReport) return;
       const rawText = String(event.payload.text ?? "");
       const readable = extractReadableAssistantText(rawText);
       if (!readable) return;

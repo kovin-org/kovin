@@ -92,6 +92,8 @@ export class KovinStore {
         durable_conversation_id TEXT,
         forked_from_session_id TEXT,
         forked_at_entry_id INTEGER,
+        delegated_from_session_id TEXT,
+        delegated_reported_at TEXT,
         side_chat_conversation_id TEXT,
         side_chat_forked_at_entry_id INTEGER,
         sandbox_id TEXT,
@@ -374,8 +376,17 @@ export class KovinStore {
     if (!sessionCols.some((col) => col.name === "unread_count")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0;");
     }
+    if (!sessionCols.some((col) => col.name === "delegated_from_session_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN delegated_from_session_id TEXT;");
+    }
+    if (!sessionCols.some((col) => col.name === "delegated_reported_at")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN delegated_reported_at TEXT;");
+    }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_sessions_forked_from ON sessions(forked_from_session_id);",
+    );
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sessions_delegated_from ON sessions(delegated_from_session_id, created_at);",
     );
     const hasLegacyPlainCol = sessionCols.some((col) => col.name === "proxy_token");
     if (hasLegacyPlainCol) {
@@ -457,6 +468,12 @@ export class KovinStore {
         row.forked_at_entry_id !== null && row.forked_at_entry_id !== undefined
           ? Number(row.forked_at_entry_id)
           : undefined,
+      delegatedFromSessionId: row.delegated_from_session_id
+        ? String(row.delegated_from_session_id)
+        : undefined,
+      delegatedReportedAt: row.delegated_reported_at
+        ? String(row.delegated_reported_at)
+        : undefined,
       sideChatConversationId: row.side_chat_conversation_id
         ? String(row.side_chat_conversation_id)
         : undefined,
@@ -484,8 +501,9 @@ export class KovinStore {
         id, title, repo, base_branch, working_branch, visibility, session_mode, classification,
         owner_id, owner_name, agent_name, provider, model_id, thinking_level,
         durable_conversation_id, forked_from_session_id, forked_at_entry_id,
+        delegated_from_session_id, delegated_reported_at,
         sandbox_id, sandbox_status, sandbox_image, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       id,
@@ -505,6 +523,8 @@ export class KovinStore {
       input.durableConversationId ?? null,
       input.forkedFromSessionId ?? null,
       input.forkedAtEntryId ?? null,
+      input.delegatedFromSessionId ?? null,
+      input.delegatedReportedAt ?? null,
       input.sandboxId ?? null,
       input.sandboxStatus,
       input.sandboxImage,
@@ -984,6 +1004,30 @@ export class KovinStore {
       .prepare("SELECT * FROM sessions WHERE forked_from_session_id = ? ORDER BY created_at ASC")
       .all(parentSessionId) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
+  }
+
+  listDelegatedChildren(parentSessionId: string, limit = 20): SessionRecord[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sessions WHERE delegated_from_session_id = ? ORDER BY created_at DESC LIMIT ?",
+      )
+      .all(parentSessionId, safeLimit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  /**
+   * Atomically claim one-shot completion reporting for a delegated child session.
+   * Returns `true` only on the first call so completion reports are never duplicated.
+   */
+  markDelegatedSessionReported(sessionId: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        "UPDATE sessions SET delegated_reported_at = ? WHERE id = ? AND delegated_reported_at IS NULL",
+      )
+      .run(now, sessionId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   deleteSession(id: string): boolean {
