@@ -38,6 +38,7 @@ import {
   runScheduledJobNow,
   updateScheduledJob,
 } from "./api.ts";
+import { formatModelDisplayName } from "./displayLabels.ts";
 import { RepoPicker } from "./RepoPicker.tsx";
 import {
   COMMON_TIMEZONES,
@@ -455,8 +456,8 @@ export function RoutinesView({
       parts.push(clsLabelMap.get(classification) ?? classification);
     }
     if (modelValue) {
-      const [, mId] = modelValue.split("::");
-      if (mId) parts.push(mId);
+      const [pId, mId] = modelValue.split("::");
+      if (mId) parts.push(formatModelDisplayName(meta.providers, pId, mId));
     }
     if (timezone && timezone !== "Asia/Tokyo") {
       parts.push(timezone);
@@ -465,7 +466,7 @@ export function RoutinesView({
       parts.push("一時停止中");
     }
     return parts.length > 0 ? parts.join(" · ") : "既定のまま";
-  }, [allowedClassifications.length, clsLabelMap, classification, modelValue, timezone, editingJobId, enabled]);
+  }, [allowedClassifications.length, clsLabelMap, classification, modelValue, meta.providers, timezone, editingJobId, enabled]);
 
   const branchOptions = useMemo(
     () => Array.from(new Set([baseBranch || "main", ...repoBranches].filter(Boolean))),
@@ -620,7 +621,7 @@ export function RoutinesView({
                           </span>
                           {job.slackChannelId && (
                             <span
-                              title={`Slack チャンネル ID: ${job.slackChannelId}`}
+                              title={job.slackChannelName ? `Slack 通知先: #${job.slackChannelName}` : "Slack 通知先"}
                               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
                             >
                               <Hash className="h-2.5 w-2.5" />
@@ -628,9 +629,9 @@ export function RoutinesView({
                             </span>
                           )}
                           {job.modelId && (
-                            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[10px] text-slate-400">
+                            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] text-slate-400">
                               <Bot className="h-3 w-3 text-slate-500" />
-                              {job.modelId}
+                              {formatModelDisplayName(meta.providers, job.provider, job.modelId)}
                             </span>
                           )}
                           {allowedClassifications.length > 1 && (
@@ -745,7 +746,7 @@ export function RoutinesView({
                                 if (!run.sessionId) return;
                                 onSelectSession(run.sessionId);
                               }}
-                              title={run.error ?? run.sessionId ?? ""}
+                              title={run.error ?? (run.sessionId ? "クリックしてセッションを開く" : "")}
                               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] transition ${
                                 run.status === "failed"
                                   ? "border-rose-500/30 bg-rose-950/30 text-rose-300"
@@ -854,7 +855,7 @@ export function RoutinesView({
                     何をしてほしいか
                   </label>
                   <span className="text-[10px] text-slate-500">
-                    先頭に <code className="text-slate-400">/</code> でスキル補完
+                    先頭に <code className="text-slate-400">/</code> でコマンド補完
                   </span>
                 </div>
 
@@ -1010,9 +1011,11 @@ export function RoutinesView({
                                 {ch.isMember ? "" : "（要招待）"}
                               </option>
                             ))}
-                            <option value="__manual__" className="bg-slate-900 text-slate-400">
-                              チャンネル ID を入力…
-                            </option>
+                            {slackChannelsError && (
+                              <option value="__manual__" className="bg-slate-900 text-slate-400">
+                                チャンネル ID を直接入力…
+                              </option>
+                            )}
                           </select>
                         ) : (
                           <div className="inline-flex items-center gap-1">
@@ -1126,10 +1129,10 @@ export function RoutinesView({
                           aria-label="使用モデル"
                           value={modelValue}
                           onChange={(e) => setModelValue(e.target.value)}
-                          className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-white focus:border-indigo-500 focus:outline-none"
+                          className="w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                         >
                           <option value="" className="bg-slate-900 text-slate-300">
-                            デフォルト（{meta.defaultLlm.modelId}）
+                            既定（{formatModelDisplayName(meta.providers, meta.defaultLlm.provider, meta.defaultLlm.modelId)}）
                           </option>
                           {usableProviders.map((p) =>
                             p.models.map((m) => (
@@ -1138,7 +1141,7 @@ export function RoutinesView({
                                 value={`${p.id}::${m.id}`}
                                 className="bg-slate-900 text-slate-100"
                               >
-                                {usableProviders.length > 1 ? `${p.id} / ${m.id}` : m.id}
+                                {usableProviders.length > 1 ? `${p.name} / ${m.name}` : m.name}
                               </option>
                             )),
                           )}

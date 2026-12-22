@@ -339,7 +339,11 @@ export function WorkspaceChangesPanel({
         <button
           type="button"
           disabled={loading}
-          onClick={() => (mode === "diff" ? void loadChanges(false) : void loadFiles(false))}
+          onClick={() => {
+            const shouldWake = Boolean(activeData && !activeData.loaded);
+            if (mode === "diff") void loadChanges(shouldWake);
+            else void loadFiles(shouldWake);
+          }}
           title="最新の状態に更新"
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700 hover:text-white disabled:opacity-40"
         >
@@ -352,9 +356,9 @@ export function WorkspaceChangesPanel({
         <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-center">
           <div className="text-xs font-medium text-slate-200">
             {activeData.sandboxStatus === "paused"
-              ? "休止中のため変更を読み込んでいません"
+              ? "作業環境は休止中です"
               : activeData.sandboxStatus === "stopped"
-                ? "停止中のため変更を読み込んでいません"
+                ? "作業環境は停止中です"
                 : activeData.sandboxStatus === "creating"
                   ? "作業環境を準備中です"
                   : "作業環境を読み込んでいません"}
@@ -366,7 +370,11 @@ export function WorkspaceChangesPanel({
             className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Play className="h-3 w-3" />
-            {loading ? "読み込み中..." : "読み込む"}
+            {loading
+              ? "読み込み中..."
+              : activeData.sandboxStatus === "creating"
+                ? "再読み込み"
+                : "再開して読み込む"}
           </button>
         </div>
       ) : mode === "diff" ? (
@@ -401,10 +409,10 @@ export function WorkspaceChangesPanel({
                         <GitBranch className="h-3 w-3" />
                         {repo.branch}
                       </span>
-                      <span>vs {repo.baseRef}</span>
+                      <span>比較元: {repo.baseRef}</span>
                       {repo.aheadCount > 0 && (
                         <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
-                          {repo.aheadCount} commit{repo.aheadCount > 1 ? "s" : ""}
+                          {repo.aheadCount} 件のコミット
                         </span>
                       )}
                     </div>
@@ -421,7 +429,7 @@ export function WorkspaceChangesPanel({
                           className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/12 px-2 py-1 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/22"
                         >
                           <GitPullRequest className="h-3 w-3 shrink-0" />
-                          <span>/unslop して PR 作成</span>
+                          <span>整理して PR 作成</span>
                         </button>
                         <button
                           type="button"
@@ -479,9 +487,9 @@ export function WorkspaceChangesPanel({
                               </div>
                               <div className="shrink-0 font-mono text-[10px]">
                                 {file.isBinary ? (
-                                  <span className="text-slate-500">bin</span>
+                                  <span className="text-slate-500">バイナリ</span>
                                 ) : file.untracked ? (
-                                  <span className="text-emerald-400">new</span>
+                                  <span className="text-emerald-400">新規</span>
                                 ) : (
                                   <>
                                     {file.additions > 0 && (
@@ -497,7 +505,7 @@ export function WorkspaceChangesPanel({
                             {onMentionFile && (
                               <button
                                 type="button"
-                                title={`\`${file.workspacePath}\` への修正指示をチャット欄へ入力`}
+                                title={`${file.workspacePath} への修正指示をチャット欄へ入力`}
                                 aria-label={`${file.path} に修正指示`}
                                 onClick={() => onMentionFile(file.workspacePath)}
                                 className="shrink-0 rounded-md p-1 text-slate-500 opacity-70 transition hover:bg-indigo-500/20 hover:text-indigo-200 group-hover:opacity-100"

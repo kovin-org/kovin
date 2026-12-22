@@ -84,11 +84,6 @@ export function RepoPicker({
     !trimmedQuery.includes("..") &&
     !exactMatchInList;
 
-  const selectedRepo = useMemo(
-    () => repos.find((r) => r.fullName.toLowerCase() === value.trim().toLowerCase()),
-    [repos, value],
-  );
-
   const handleChoose = (fullName: string, defaultBranch?: string) => {
     onSelect(fullName, defaultBranch);
     setOpen(false);
@@ -181,7 +176,7 @@ export function RepoPicker({
                   <span>リポジトリ指定なし</span>
                 </div>
                 <div className="mt-0.5 text-[10px] text-slate-400">
-                  空のワークスペースで開始し、必要なリポジトリを会話中に取得
+                  リポジトリを指定せず開始（必要なら会話中に取得）
                 </div>
               </div>
               {!value.trim() && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />}
@@ -238,7 +233,7 @@ export function RepoPicker({
                           </span>
                           {repo.archived && (
                             <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1 text-[9px] text-slate-400">
-                              archived
+                              アーカイブ済み
                             </span>
                           )}
                         </div>
@@ -274,12 +269,6 @@ export function RepoPicker({
                     <code className="font-mono font-semibold">{trimmedQuery}</code> を直接指定
                   </span>
                 </button>
-              </div>
-            )}
-
-            {selectedRepo && (
-              <div className="mt-1 border-t border-slate-800/80 px-2.5 pt-1.5 pb-0.5 text-[10px] text-slate-500">
-                選択中: {selectedRepo.fullName}（既定ブランチ: {selectedRepo.defaultBranch}）
               </div>
             )}
           </div>

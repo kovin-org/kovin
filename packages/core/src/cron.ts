@@ -279,7 +279,7 @@ export function validateOnceRunAt(
 ): string {
   const trimmed = runAt.trim();
   if (!trimmed) {
-    throw new Error("実行日時（runAt）を指定してください。");
+    throw new Error("実行日時を指定してください。");
   }
   const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) {

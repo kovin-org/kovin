@@ -28,6 +28,27 @@ import {
   type SlackBlock,
 } from "./ui-blocks.js";
 
+function formatSlackAuditActionJa(rawAction?: string): string {
+  switch (rawAction) {
+    case "proxy.git_force_push":
+      return "強制プッシュの防止";
+    case "proxy.git_protected_branch":
+      return "保護ブランチへの直接更新の防止";
+    case "proxy.git_repo_policy":
+      return "許可されていないリポジトリへのアクセス制限";
+    case "proxy.connect":
+      return "外部ネットワーク接続の制限";
+    case "mcp.call":
+      return "外部連携ツールの利用制限";
+    case "session.history_read":
+      return "別セッション履歴の閲覧制限";
+    case "session.create":
+      return "セッション作成の制限";
+    default:
+      return "セキュリティポリシーによる制限";
+  }
+}
+
 export interface SlackChannelSummary {
   id: string;
   name: string;
@@ -1009,14 +1030,14 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
           type: "section",
           text: {
             type: "mrkdwn",
-            text: `*Playbooks（作業手順）*\n${playbookLines}`,
+            text: `*作業手順（コマンド）*\n${playbookLines}`,
           },
         },
         {
           type: "section",
           text: {
             type: "mrkdwn",
-            text: `*Skills（専門部品）*\n${skillLines}`,
+            text: `*専門コマンド*\n${skillLines}`,
           },
         },
         {
@@ -1024,7 +1045,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
           elements: [
             {
               type: "mrkdwn",
-              text: "使い方: `@kovin /bugfix ログインが落ちる原因を調べて` のように先頭に `/コマンド` を付けて送信（対象リポの `.kovin/`・`.agents/skills/` も自動反映されます）",
+              text: "使い方: `@kovin /bugfix ログインが落ちる原因を調べて` のように先頭に `/コマンド` を付けて送信（リポジトリ独自のルールも自動で反映されます）",
             },
           ],
         },
@@ -1219,7 +1240,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         await this.api.postMessage({
           channel: channelId,
           threadTs: replyThreadTs || undefined,
-          text: `⚠️ OptChat セッションへの送信に失敗しました: ${msg}`,
+          text: `⚠️ マイセッションへの送信に失敗しました: ${msg}`,
         });
         return {};
       }
@@ -1262,11 +1283,15 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       const sessionUrl = `${this.options.webUiBaseUrl.replace(/\/$/, "")}/sessions/${encodeURIComponent(session.id)}`;
 
       const startSummaryText = [
-        `🤖 kovin セッションを開始しました (${session.id})`,
+        `🤖 kovin セッションを開始しました`,
         `公開範囲: ${visLabel} / 情報区分: ${clsLabel}`,
         `判定理由: ${effectiveReason}`,
         `Web UI: ${sessionUrl}`,
       ].join(" · ");
+      const isRestrictedClassification = effectiveClassification === partnerCls;
+      const footerHint = isRestrictedClassification
+        ? `${effectiveReason} · このスレッドへの返信で継続できます`
+        : "このスレッドへの返信で、メンション無しでも続けて会話できます";
 
       await this.api.postMessage({
         channel: channelId,
@@ -1287,7 +1312,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
             elements: [
               {
                 type: "mrkdwn",
-                text: `判定: ${effectiveReason} · このスレッドへの返信で継続できます`,
+                text: footerHint,
               },
             ],
           },
@@ -1600,7 +1625,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
       if (!uiPayload?.uiId || !uiPayload.spec) return;
       const fullPayload: KovinUiEventPayload = {
         uiId: uiPayload.uiId,
-        title: uiPayload.title ?? "UI カード",
+        title: uiPayload.title ?? "お知らせ",
         summary: uiPayload.summary,
         awaitResponse: Boolean(uiPayload.awaitResponse),
         hasInteractiveButtons: Boolean(uiPayload.hasInteractiveButtons),
@@ -1769,10 +1794,11 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         | { prNumber?: number; title?: string; url?: string; repo?: string }
         | undefined;
       if (pr?.url) {
+        const repoSuffix = pr.repo ? ` (${pr.repo})` : "";
         await this.api.postMessage({
           channel,
           threadTs,
-          text: `🔀 *Pull Request を作成しました*: <${pr.url}|#${pr.prNumber} ${pr.title ?? ""}> (${pr.repo ?? ""})`,
+          text: `🔀 *Pull Request を作成しました*: <${pr.url}|#${pr.prNumber} ${pr.title ?? ""}>${repoSuffix}`,
         });
       }
       return;
@@ -1784,7 +1810,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         await this.api.postMessage({
           channel,
           threadTs,
-          text: `🌐 *プレビューを公開しました*: <${preview.url}|${preview.label ?? `Port ${preview.port}`}>`,
+          text: `🌐 *プレビューを公開しました*: <${preview.url}|${preview.label ?? `ポート ${preview.port}`}>`,
         });
       }
       return;
@@ -1824,7 +1850,7 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         await this.api.postMessage({
           channel,
           threadTs,
-          text: `📸 スクショ *${title}* を保存しました（Slack への直接アップロードに失敗しました: ${hint} / Web UI: ${sessionUrl}）`,
+          text: `📸 スクリーンショット *${title}* を保存しました（Slack への直接アップロードに失敗しました: ${hint} / Web UI: ${sessionUrl}）`,
         });
       }
       return;
@@ -1835,10 +1861,11 @@ export class SlackSocketTriggerAdapter implements TriggerAdapter {
         | { allowed?: boolean; action?: string; target?: string; reason?: string }
         | undefined;
       if (audit && audit.allowed === false) {
+        const actionLabel = formatSlackAuditActionJa(audit.action);
         await this.api.postMessage({
           channel,
           threadTs,
-          text: `🛡️ *ポリシー／プロキシによりブロック* (\`${audit.action ?? ""}\`)\n• 対象: \`${audit.target ?? ""}\`\n• 理由: ${audit.reason ?? "denied"}`,
+          text: `🛡️ *セキュリティ設定により操作を制限しました*（${actionLabel}）\n• 対象: \`${audit.target ?? ""}\`\n• 理由: ${audit.reason ?? "権限により制限されました"}`,
         });
       }
       return;

@@ -26,19 +26,16 @@ function eventKindBadge(hit: SessionSearchHit): { label: string; cls: string } {
   }
   switch (hit.eventKind) {
     case "user":
-      return { label: "ユーザー", cls: "border-sky-500/30 bg-sky-500/15 text-sky-300" };
     case "assistant":
-      return { label: "応答", cls: "border-slate-700 bg-slate-800 text-slate-300" };
+      return { label: "会話", cls: "border-sky-500/30 bg-sky-500/15 text-sky-300" };
     case "tool_end":
-      return { label: "ツール", cls: "border-amber-500/30 bg-amber-500/15 text-amber-300" };
     case "compaction":
-      return { label: "要約圧縮", cls: "border-violet-500/30 bg-violet-500/15 text-violet-300" };
+    case "subagent_end":
+      return { label: "作業ログ", cls: "border-amber-500/30 bg-amber-500/15 text-amber-300" };
     case "error":
       return { label: "エラー", cls: "border-rose-500/30 bg-rose-500/15 text-rose-300" };
-    case "subagent_end":
-      return { label: "サブエージェント", cls: "border-teal-500/30 bg-teal-500/15 text-teal-300" };
     default:
-      return { label: hit.eventKind ?? "イベント", cls: "border-slate-700 bg-slate-800 text-slate-300" };
+      return { label: "その他", cls: "border-slate-700 bg-slate-800 text-slate-300" };
   }
 }
 
@@ -171,13 +168,13 @@ export function SessionSearchModal({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="過去セッションのメッセージ・ツールエラー・要約を横断検索..."
+            placeholder="過去の会話やエラーを検索..."
             className="min-w-0 flex-1 bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
           />
           <button
             type="button"
             onClick={() => setOnlyErrors((v) => !v)}
-            title="ツールエラー・失敗ログのみに絞る"
+            title="エラーが発生した箇所のみに絞る"
             className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
               onlyErrors
                 ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
@@ -208,10 +205,10 @@ export function SessionSearchModal({
           {!query.trim() ? (
             <div className="px-4 py-8 text-center text-xs text-slate-400">
               <p className="font-medium text-slate-300">
-                閲覧権限のあるすべての過去セッションを全文検索できます
+                過去のセッションをまとめて検索できます
               </p>
               <p className="mt-1.5 text-[11px] text-slate-500">
-                スペース区切りで AND 検索に対応（例: <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">playwright timeout</code>）。閲覧権限のあるセッションのみ検索されます。
+                スペース区切りで複数キーワード検索ができます（閲覧可能なセッションのみ対象）。
               </p>
             </div>
           ) : loading && hits.length === 0 ? (

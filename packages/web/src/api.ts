@@ -58,7 +58,7 @@ async function request<T>(
   });
 
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
+    let msg = `通信エラーが発生しました (${res.status})`;
     let code: string | undefined;
     try {
       const body = (await res.json()) as { error?: string; code?: string };

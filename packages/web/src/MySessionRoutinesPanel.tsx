@@ -20,6 +20,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -471,13 +472,13 @@ export function MySessionRoutinesPanel({
                       {job.notifySlackDm && (
                         <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
                           <Bell className="h-2.5 w-2.5 shrink-0" />
-                          DM
+                          Slack DM
                         </span>
                       )}
                       {job.silentWhenNoAction && (
                         <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
                           <BellOff className="h-2.5 w-2.5 shrink-0" />
-                          異常時のみ
+                          要対応時のみ
                         </span>
                       )}
                     </div>
@@ -503,7 +504,7 @@ export function MySessionRoutinesPanel({
                         aria-label={job.enabled ? `${job.name} を一時停止` : `${job.name} を再開`}
                         className="rounded-md border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:border-slate-700 hover:text-white disabled:opacity-40"
                       >
-                        {job.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                        {job.enabled ? <Pause className="h-3 w-3" /> : <RotateCcw className="h-3 w-3" />}
                       </button>
                     )}
                     <button
@@ -558,7 +559,7 @@ export function MySessionRoutinesPanel({
                         <CheckCircle2 className="h-2.5 w-2.5 text-emerald-400" />
                       )}
                       <span className="font-mono">{formatCompactDateTime(latestRun.createdAt)}</span>
-                      {latestRun.status === "skipped_silent" && <span>異常なし</span>}
+                      {latestRun.status === "skipped_silent" && <span>対応事項なし</span>}
                       {latestRun.status === "started" && <span>実行中</span>}
                     </span>
                   )}
@@ -653,7 +654,7 @@ export function MySessionRoutinesPanel({
                     何をしてほしいか
                   </label>
                   <span className="text-[10px] text-slate-500">
-                    先頭に <code className="text-slate-400">/</code> でスキル補完
+                    先頭に <code className="text-slate-400">/</code> でコマンド補完
                   </span>
                 </div>
 
@@ -731,7 +732,7 @@ export function MySessionRoutinesPanel({
                       }`}
                     >
                       <BellOff className="h-3 w-3 shrink-0" />
-                      <span>異常がなければ通知しない</span>
+                      <span>対応が不要なら通知しない</span>
                     </button>
                   </div>
                 </div>

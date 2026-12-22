@@ -62,7 +62,7 @@ export function MermaidBlock({ code }: { code: string }) {
       <div className="flex items-center justify-between border-b border-slate-800/80 px-3 py-1.5 text-[10px] text-slate-400">
         <span className="inline-flex items-center gap-1.5 font-medium text-indigo-300">
           <GitBranch className="h-3 w-3" />
-          Mermaid 図解
+          図解
         </span>
         <button
           type="button"
@@ -75,7 +75,7 @@ export function MermaidBlock({ code }: { code: string }) {
             </>
           ) : (
             <>
-              <Code2 className="h-3 w-3" /> ソース
+              <Code2 className="h-3 w-3" /> コード
             </>
           )}
         </button>
@@ -85,7 +85,7 @@ export function MermaidBlock({ code }: { code: string }) {
         <div className="p-3">
           {error && (
             <div className="mb-2 rounded-md border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[10px] text-amber-200">
-              図の描画に失敗したためソースを表示しています
+              図を表示できなかったためコードを表示しています
             </div>
           )}
           <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-slate-200">

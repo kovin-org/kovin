@@ -121,10 +121,10 @@ export function ContextWindowRing({
   const displayPct = rawPct >= 10 || rawPct === 0 ? `${Math.round(rawPct)}%` : `${rawPct.toFixed(1)}%`;
 
   const tooltip = compacting
-    ? "コンテキストを要約圧縮中..."
+    ? "会話を整理しています..."
     : hasWindow
-      ? `コンテキスト使用率 ${rawPct.toFixed(1)}% (${formatTokens(context.usedTokens)} / ${formatTokens(context.contextWindow!)} tokens)`
-      : `直近ターン使用量: ${formatTokens(context.usedTokens)} tokens`;
+      ? `会話の容量 ${rawPct.toFixed(0)}% 使用中（クリックで整理）`
+      : `直近の使用量: ${formatTokens(context.usedTokens)}`;
 
   const handleManualCompact = async () => {
     if (!onCompact || compacting || disabled) return;
@@ -133,11 +133,11 @@ export function ContextWindowRing({
       const res = await onCompact(focusText.trim() || undefined);
       if (res.compacted) {
         setFocusText("");
-        setFeedback({ kind: "ok", message: "コンテキストを要約圧縮しました。" });
+        setFeedback({ kind: "ok", message: "これまでの会話を整理して軽くしました。" });
       } else {
         setFeedback({
           kind: "info",
-          message: res.reason ?? "圧縮対象がありませんでした。",
+          message: res.reason ?? "整理するほど会話が溜まっていません。",
         });
       }
     } catch (err) {
@@ -195,10 +195,10 @@ export function ContextWindowRing({
         </svg>
         <span className={`font-mono font-medium ${compacting ? "text-sky-200" : severity.text}`}>
           {compacting
-            ? "圧縮中..."
+            ? "整理中..."
             : hasWindow
               ? displayPct
-              : `${formatTokens(context.usedTokens)} tok`}
+              : formatTokens(context.usedTokens)}
         </span>
       </button>
 
@@ -206,16 +206,16 @@ export function ContextWindowRing({
         <div className="absolute right-0 bottom-full z-40 mb-2 w-72 rounded-xl border border-slate-700/90 bg-slate-900 p-3.5 text-xs shadow-2xl">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <span className="font-semibold text-white">コンテキストウィンドウ</span>
+              <span className="font-semibold text-white">会話の容量</span>
               {context.compacted && (
                 <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[9px] text-sky-300">
-                  圧縮済
+                  整理済
                 </span>
               )}
             </div>
             {hasWindow && (
               <span className={`font-mono text-xs font-semibold ${severity.text}`}>
-                {rawPct.toFixed(1)}%
+                {rawPct.toFixed(0)}%
               </span>
             )}
           </div>
@@ -228,31 +228,14 @@ export function ContextWindowRing({
                   style={{ width: `${clampedPct}%` }}
                 />
               </div>
-              <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
-                <span>
+              <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-400">
+                <span className="font-mono">
                   {formatTokens(context.usedTokens)} / {formatTokens(context.contextWindow!)}
                 </span>
                 <span>残り {formatTokens(remaining ?? 0)}</span>
               </div>
             </>
           )}
-
-          <div className="mt-2.5 grid grid-cols-3 gap-1.5 border-t border-slate-800 pt-2.5 text-[10px]">
-            <div className="rounded-md bg-slate-950 px-2 py-1">
-              <div className="text-slate-500">Input</div>
-              <div className="font-mono text-slate-200">{formatTokens(context.inputTokens)}</div>
-            </div>
-            <div className="rounded-md bg-slate-950 px-2 py-1">
-              <div className="text-slate-500">Cache</div>
-              <div className="font-mono text-emerald-300">
-                {formatTokens(context.cacheReadTokens)}
-              </div>
-            </div>
-            <div className="rounded-md bg-slate-950 px-2 py-1">
-              <div className="text-slate-500">Output</div>
-              <div className="font-mono text-sky-300">{formatTokens(context.outputTokens)}</div>
-            </div>
-          </div>
 
           {onCompact && (
             <div className="mt-3 space-y-2 border-t border-slate-800 pt-2.5">
@@ -277,7 +260,7 @@ export function ContextWindowRing({
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 hover:text-white disabled:opacity-40"
               >
                 <Minimize2 className={`h-3.5 w-3.5 ${compacting ? "animate-pulse" : ""}`} />
-                <span>{compacting ? "要約圧縮を実行中..." : "今すぐコンテキストを圧縮"}</span>
+                <span>{compacting ? "会話を整理中..." : "これまでの会話を整理して軽くする"}</span>
               </button>
               {feedback && (
                 <div
@@ -295,9 +278,10 @@ export function ContextWindowRing({
             </div>
           )}
 
-          <div className="mt-2.5 flex items-center justify-between text-[10px] text-slate-500">
-            <span className="truncate font-mono">{context.modelId}</span>
-            <span>{context.compacted ? "圧縮後の推定値" : "直近メインターン"}</span>
+          <div className="mt-2.5 text-[10px] text-slate-500">
+            {context.compacted
+              ? "※ 会話整理後の目安です"
+              : "上限に近づくと自動で過去の会話を整理します"}
           </div>
         </div>
       )}
@@ -321,10 +305,10 @@ export function SessionUsageCard({ usage }: { usage?: SessionUsageSummary }) {
       <div className="mb-2 flex items-center justify-between text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
         <span className="inline-flex items-center gap-1.5">
           <Coins className="h-3.5 w-3.5 text-amber-400" />
-          コスト・トークン
+          利用状況
         </span>
-        <span className="font-mono text-[10px] font-normal text-slate-500 normal-case">
-          {usage.turns} turns
+        <span className="text-[10px] font-normal text-slate-500 normal-case">
+          {usage.turns} 回の応答
         </span>
       </div>
 
@@ -335,73 +319,32 @@ export function SessionUsageCard({ usage }: { usage?: SessionUsageSummary }) {
             <div className="font-mono text-lg font-bold tracking-tight text-white">
               {formatUsd(usage.costTotal)}
             </div>
-            <div className="text-[10px] text-slate-500">推定コスト (USD)</div>
+            <div className="text-[10px] text-slate-500">推定コスト</div>
           </div>
           <div className="text-right">
             <div className="font-mono text-xs font-semibold text-slate-200">
-              {formatTokens(usage.totalTokens)} tok
+              {formatTokens(usage.totalTokens)} トークン
             </div>
             {cacheHitPct > 0 && (
               <div className="mt-0.5 inline-block rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                キャッシュ {cacheHitPct}%
+                キャッシュ活用 {cacheHitPct}%
               </div>
             )}
           </div>
         </div>
 
-        {/* Context Window Occupancy Bar */}
-        {usage.context && usage.context.contextWindow && usage.context.contextWindow > 0 && (() => {
-          const ctx = usage.context!;
-          const pct =
-            ctx.percentUsed ?? Math.round((ctx.usedTokens / ctx.contextWindow!) * 1000) / 10;
-          const clamped = Math.min(100, Math.max(0, pct));
-          const sev = getContextSeverity(pct);
-          return (
-            <div className="border-t border-slate-800/80 pt-2.5">
-              <div className="mb-1 flex items-center justify-between text-[10px]">
-                <span className="text-slate-400">コンテキスト使用率</span>
-                <span className={`font-mono font-medium ${sev.text}`}>
-                  {formatTokens(ctx.usedTokens)} / {formatTokens(ctx.contextWindow!)} ({pct.toFixed(1)}%)
-                </span>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${sev.bar}`}
-                  style={{ width: `${clamped}%` }}
-                />
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* Token Breakdown Grid */}
+        {/* Simple Input/Output Breakdown */}
         <div className="grid grid-cols-2 gap-1.5 border-t border-slate-800/80 pt-2.5 text-[11px]">
           <div className="rounded-lg bg-slate-900/80 px-2.5 py-1.5">
-            <div className="text-[10px] text-slate-500">Input</div>
+            <div className="text-[10px] text-slate-500">入力</div>
             <div className="font-mono font-medium text-slate-200">
-              {formatTokens(usage.inputTokens)}
+              {formatTokens(usage.inputTokens + usage.cacheReadTokens)}
             </div>
           </div>
           <div className="rounded-lg bg-slate-900/80 px-2.5 py-1.5">
-            <div className="text-[10px] text-slate-500">Output</div>
+            <div className="text-[10px] text-slate-500">出力</div>
             <div className="font-mono font-medium text-slate-200">
               {formatTokens(usage.outputTokens)}
-            </div>
-          </div>
-          <div className="rounded-lg bg-slate-900/80 px-2.5 py-1.5">
-            <div className="text-[10px] text-slate-500">Cache Read</div>
-            <div className="font-mono font-medium text-emerald-300">
-              {formatTokens(usage.cacheReadTokens)}
-            </div>
-          </div>
-          <div className="rounded-lg bg-slate-900/80 px-2.5 py-1.5">
-            <div className="text-[10px] text-slate-500">
-              {usage.reasoningTokens > 0 ? "Reasoning" : "Cache Write"}
-            </div>
-            <div className="font-mono font-medium text-sky-300">
-              {formatTokens(
-                usage.reasoningTokens > 0 ? usage.reasoningTokens : usage.cacheWriteTokens,
-              )}
             </div>
           </div>
         </div>
@@ -411,10 +354,10 @@ export function SessionUsageCard({ usage }: { usage?: SessionUsageSummary }) {
           <div className="border-t border-slate-800/80 pt-2.5">
             <div className="mb-1 flex justify-between text-[10px] text-slate-400">
               <span>
-                メイン: {usage.main.turns}t ({formatUsd(usage.main.costTotal)})
+                メイン会話: {usage.main.turns}回 ({formatUsd(usage.main.costTotal)})
               </span>
               <span>
-                サブ: {usage.subagents.turns}t ({formatUsd(usage.subagents.costTotal)})
+                分担調査: {usage.subagents.turns}回 ({formatUsd(usage.subagents.costTotal)})
               </span>
             </div>
             <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
@@ -436,11 +379,11 @@ export function SessionUsageCard({ usage }: { usage?: SessionUsageSummary }) {
                 key={`${m.provider}/${m.modelId}`}
                 className="flex items-center justify-between gap-2 text-[11px]"
               >
-                <span className="truncate font-mono text-slate-300" title={`${m.provider}/${m.modelId}`}>
+                <span className="truncate font-mono text-slate-300" title={m.modelId}>
                   {m.modelId}
                 </span>
                 <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                  {m.turns}t · {formatUsd(m.costTotal)}
+                  {m.turns}回 · {formatUsd(m.costTotal)}
                 </span>
               </div>
             ))}
@@ -502,7 +445,7 @@ export function UsageDashboardModal({
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2 font-semibold text-white">
             <BarChart3 className="h-4 w-4 text-amber-400" />
-            コスト・トークン利用状況ダッシュボード
+            利用状況
           </div>
           <div className="flex items-center gap-2">
             <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
@@ -550,12 +493,12 @@ export function UsageDashboardModal({
               {/* 4 KPI Summary Cards */}
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
-                  <div className="text-[11px] text-slate-400">累計コスト (閲覧可能分)</div>
+                  <div className="text-[11px] text-slate-400">累計コスト</div>
                   <div className="mt-1 font-mono text-xl font-bold text-white">
                     {formatUsd(data.overall.costTotal)}
                   </div>
                   <div className="mt-0.5 text-[10px] text-slate-500">
-                    In {formatUsd(data.overall.costInput)} / Out {formatUsd(data.overall.costOutput)}
+                    入力 {formatUsd(data.overall.costInput)} / 出力 {formatUsd(data.overall.costOutput)}
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
@@ -564,25 +507,25 @@ export function UsageDashboardModal({
                     {formatUsd(data.today.costTotal)}
                   </div>
                   <div className="mt-0.5 text-[10px] text-slate-500">
-                    {data.today.turns} turns · {formatTokens(data.today.totalTokens)} tok
+                    {data.today.turns} 回の応答
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
-                  <div className="text-[11px] text-slate-400">総トークン数</div>
+                  <div className="text-[11px] text-slate-400">合計トークン数</div>
                   <div className="mt-1 font-mono text-xl font-bold text-indigo-300">
                     {formatTokens(data.overall.totalTokens)}
                   </div>
                   <div className="mt-0.5 text-[10px] text-emerald-400">
-                    キャッシュヒット率 {overallCacheHit}%
+                    キャッシュ活用 {overallCacheHit}%
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
-                  <div className="text-[11px] text-slate-400">総 LLM ターン数</div>
+                  <div className="text-[11px] text-slate-400">合計応答回数</div>
                   <div className="mt-1 font-mono text-xl font-bold text-sky-300">
                     {data.overall.turns}
                   </div>
                   <div className="mt-0.5 text-[10px] text-slate-500">
-                    メイン＋サブエージェント合計
+                    全セッション合計
                   </div>
                 </div>
               </div>
@@ -591,10 +534,10 @@ export function UsageDashboardModal({
               <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="font-semibold text-slate-200">
-                    日別コスト推移（直近 {data.days} 日間）
+                    日別コスト（直近 {data.days} 日間）
                   </span>
                   <span className="font-mono text-[10px] text-slate-500">
-                    Max {formatUsd(maxDailyCost)}/day
+                    最大 {formatUsd(maxDailyCost)} / 日
                   </span>
                 </div>
                 <div className="flex h-36 items-end gap-1.5 pt-4">
@@ -606,7 +549,7 @@ export function UsageDashboardModal({
                       <div
                         key={pt.date}
                         className="group flex h-full flex-1 flex-col items-center justify-end gap-1.5"
-                        title={`${pt.date}: ${formatUsd(pt.costTotal)} · ${formatTokens(pt.totalTokens)} tok · ${pt.turns} turns`}
+                        title={`${pt.date}: ${formatUsd(pt.costTotal)} · ${pt.turns} 回`}
                       >
                         <div className="relative flex w-full flex-1 items-end justify-center">
                           <div
@@ -646,7 +589,7 @@ export function UsageDashboardModal({
                               {m.modelId}
                             </div>
                             <div className="text-[10px] text-slate-500">
-                              {m.provider} · {m.turns} turns · {formatTokens(m.totalTokens)} tok
+                              {m.turns} 回 · {formatTokens(m.totalTokens)} トークン
                             </div>
                           </div>
                           <div className="shrink-0 font-mono text-xs font-semibold text-amber-300">
@@ -682,7 +625,7 @@ export function UsageDashboardModal({
                               {s.title}
                             </div>
                             <div className="text-[10px] text-slate-500">
-                              {s.ownerName} · {s.turns} turns · {formatTokens(s.totalTokens)} tok
+                              {s.ownerName} · {s.turns} 回
                             </div>
                           </div>
                           <div className="shrink-0 font-mono text-xs font-semibold text-amber-300">

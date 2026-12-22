@@ -12,11 +12,11 @@ import {
 import { CalendarClock, Clock } from "lucide-react";
 
 export const COMMON_TIMEZONES: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "Asia/Tokyo", label: "Asia/Tokyo（日本標準時）" },
-  { value: "UTC", label: "UTC" },
-  { value: "America/Los_Angeles", label: "America/Los_Angeles（米国太平洋）" },
-  { value: "America/New_York", label: "America/New_York（米国東部）" },
-  { value: "Europe/London", label: "Europe/London（英国）" },
+  { value: "Asia/Tokyo", label: "日本時間（Asia/Tokyo）" },
+  { value: "UTC", label: "協定世界時（UTC）" },
+  { value: "America/Los_Angeles", label: "米国太平洋時間（America/Los_Angeles）" },
+  { value: "America/New_York", label: "米国東部時間（America/New_York）" },
+  { value: "Europe/London", label: "英国時間（Europe/London）" },
 ];
 
 const SCHEDULE_KINDS: ReadonlyArray<{ id: ScheduleDraftKind; label: string; onceOnly?: boolean }> = [
@@ -26,7 +26,7 @@ const SCHEDULE_KINDS: ReadonlyArray<{ id: ScheduleDraftKind; label: string; once
   { id: "interval", label: "間隔" },
   { id: "monthly", label: "毎月" },
   { id: "once", label: "1回のみ", onceOnly: true },
-  { id: "custom", label: "Cron" },
+  { id: "custom", label: "詳細" },
 ];
 
 function toDateTimeLocalValue(iso: string): string {

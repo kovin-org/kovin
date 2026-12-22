@@ -15,7 +15,7 @@ import type { SkillCatalog, SkillMeta } from "./types.ts";
 const BTW_VIRTUAL_SKILL: SkillMeta = {
   name: "side-chat",
   slug: "btw",
-  description: "メイン会話を止めず・汚さずにサイドチャットで並列質問する",
+  description: "メイン会話を止めずに横でちょっと質問する",
   kind: "shortcut",
   source: "builtin",
   sourceLabel: "shortcut",
@@ -86,13 +86,13 @@ export function SlashSkillMenu({
   return (
     <div
       role="listbox"
-      aria-label="スキル・プレイブック補完"
+      aria-label="コマンド候補"
       className="absolute right-0 bottom-full left-0 z-40 mb-2 max-h-72 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900/98 p-1.5 shadow-2xl backdrop-blur"
     >
       <div className="flex items-center justify-between px-2.5 py-1 text-[10px] font-medium text-slate-400">
         <span className="inline-flex items-center gap-1">
           <Sparkles className="h-3 w-3 text-indigo-400" />
-          スキル / プレイブックを指定して実行
+          コマンドを指定して実行
         </span>
         <span className="font-mono text-[9px] text-slate-500">↑↓ 選択 · Tab/Enter 決定 · Esc 閉じる</span>
       </div>
@@ -133,14 +133,14 @@ export function SlashSkillMenu({
                     }`}
                   >
                     {item.kind === "shortcut"
-                      ? "Side Chat"
+                      ? "サブ質問"
                       : isPlaybook
-                        ? "Playbook"
-                        : "Skill"}
+                        ? "手順"
+                        : "専門"}
                   </span>
                   {item.source === "repo" && (
-                    <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-200">
-                      {item.sourceLabel}
+                    <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-200">
+                      リポジトリ独自
                     </span>
                   )}
                 </div>
@@ -150,9 +150,6 @@ export function SlashSkillMenu({
                   </p>
                 )}
               </div>
-              <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                {item.name}
-              </span>
             </button>
           );
         })}
@@ -283,8 +280,8 @@ export function SkillsModal({
                     {showSlash ? `/${item.slug}` : item.name}
                   </span>
                   {item.source === "repo" && (
-                    <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 font-mono text-[9px] text-amber-200">
-                      {item.sourceLabel}
+                    <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 text-[9px] text-amber-200">
+                      独自
                     </span>
                   )}
                 </div>
@@ -313,7 +310,7 @@ export function SkillsModal({
           <div className="flex flex-wrap items-center gap-2">
             <BookOpen className="h-4 w-4 text-indigo-400" />
             <span className="text-sm font-semibold text-white">
-              kovin-skills (pstack 3層アーキテクチャ)
+              スキル一覧
             </span>
             <span className="rounded-full border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-slate-300">
               {totalCount} 件
@@ -321,8 +318,7 @@ export function SkillsModal({
             {repoLoaded && (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-200">
                 <FolderGit2 className="h-3 w-3" />
-                {sessionRepo || "リポ連携中"}
-                {catalog?.hasAgentsMd ? " · AGENTS.md" : ""}
+                {sessionRepo || "リポジトリ連携中"}
               </span>
             )}
           </div>
@@ -339,12 +335,7 @@ export function SkillsModal({
         {/* Explainer bar */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-950/60 px-5 py-2 text-[11px] text-slate-400">
           <span>
-            <strong className="text-emerald-300">Principles</strong> は全ターン常時適用、
-            <strong className="text-indigo-300">Playbooks</strong>・
-            <strong className="text-sky-300">Skills</strong> は <code className="rounded bg-slate-800 px-1 text-slate-200">load_skill</code> で動的ロード（チャットで <code className="rounded bg-slate-800 px-1 text-slate-200">/slug</code> 指定も可能）。
-          </span>
-          <span className="font-mono text-[10px] text-slate-500">
-            .kovin/ &gt; .agents/skills/ &gt; .claude/skills/ &gt; builtin
+            チャット欄で <code className="rounded bg-slate-800 px-1 text-slate-200">/コマンド</code> を入力すると手順や専門コマンドを指定できます。基本方針とリポジトリ独自ルールは自動で適用されます。
           </span>
         </div>
 
@@ -365,10 +356,10 @@ export function SkillsModal({
               </div>
             </div>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
-              {renderGroup("Playbooks（作業手順）", "text-indigo-300", filteredGroups.playbooks, true)}
-              {renderGroup("Skills（専門能力 / 部品）", "text-sky-300", filteredGroups.skills, true)}
-              {renderGroup("Principles（原則・常時適用）", "text-emerald-300", filteredGroups.principles, false)}
-              {renderGroup("Repo Rules (.kovin/)", "text-amber-300", filteredGroups.repoRules, false)}
+              {renderGroup("作業手順（コマンド）", "text-indigo-300", filteredGroups.playbooks, true)}
+              {renderGroup("専門コマンド", "text-sky-300", filteredGroups.skills, true)}
+              {renderGroup("基本方針（自動適用）", "text-emerald-300", filteredGroups.principles, false)}
+              {renderGroup("リポジトリ独自ルール", "text-amber-300", filteredGroups.repoRules, false)}
               {filteredGroups.playbooks.length === 0 &&
                 filteredGroups.skills.length === 0 &&
                 filteredGroups.principles.length === 0 &&
@@ -397,31 +388,23 @@ export function SkillsModal({
                         <FileText className="h-4 w-4 text-amber-400" />
                       )}
                       <h3 className="font-mono text-sm font-semibold text-white">
-                        {selected.name}
+                        {selected.kind === "playbook" || selected.kind === "skill"
+                          ? `/${selected.slug}`
+                          : selected.name}
                       </h3>
-                      {(selected.kind === "playbook" || selected.kind === "skill") && (
-                        <span className="rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-200">
-                          /{selected.slug}
-                        </span>
-                      )}
                       <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                        className={`rounded border px-1.5 py-0.5 text-[10px] ${
                           selected.source === "repo"
                             ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
                             : "border-slate-700 bg-slate-800 text-slate-300"
                         }`}
                       >
-                        {selected.sourceLabel}
+                        {selected.source === "repo" ? "リポジトリ独自" : "標準"}
                       </span>
                     </div>
                     {(selected.summaryJa || selected.description) && (
                       <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
                         {selected.summaryJa || selected.description}
-                      </p>
-                    )}
-                    {selected.summaryJa && selected.description && (
-                      <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                        {selected.description}
                       </p>
                     )}
                     {selected.references.length > 0 && (
@@ -430,13 +413,13 @@ export function SkillsModal({
                         <button
                           type="button"
                           onClick={() => setActiveRef(null)}
-                          className={`rounded border px-1.5 py-0.5 font-mono transition ${
+                          className={`rounded border px-1.5 py-0.5 transition ${
                             !activeRef
                               ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
                               : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600"
                           }`}
                         >
-                          SKILL.md
+                          概要
                         </button>
                         {selected.references.map((r) => {
                           const readable = Boolean(selected.referenceContents?.[r]);
@@ -453,7 +436,7 @@ export function SkillsModal({
                                   : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white"
                               }`}
                             >
-                              references/{r}
+                              {r.replace(/\.md$/i, "")}
                             </button>
                           );
                         })}
@@ -483,7 +466,7 @@ export function SkillsModal({
               </>
             ) : (
               <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
-                左の一覧からスキルを選択すると `SKILL.md` の内容を確認できます。
+                左の一覧からスキルを選ぶと詳細を確認できます。
               </div>
             )}
           </div>

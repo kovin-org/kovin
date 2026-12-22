@@ -13,6 +13,7 @@ import {
   searchOptChatMemory,
   zoomOptChatMemory,
 } from "./api.ts";
+import { MarkdownView } from "./MarkdownView.tsx";
 import type {
   OptChatMemorySnapshot,
   OptChatSearchHit,
@@ -38,6 +39,17 @@ interface ZoomFrame {
 function formatRangeLabel(startSeq: number, endSeq: number): string {
   const count = Math.max(1, endSeq - startSeq + 1);
   return count === 1 ? "元のやり取り" : `${count}件のまとめ`;
+}
+
+function stripMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function formatShortTime(iso: string): string {
@@ -381,9 +393,9 @@ export function OptChatMemoryPanel({
                         {formatShortTime(entry.createdAt)}
                       </span>
                     </div>
-                    <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed text-slate-200">
-                      {entry.content}
-                    </pre>
+                    <div className="max-h-60 overflow-y-auto text-[11px] leading-relaxed text-slate-200">
+                      <MarkdownView content={entry.content} />
+                    </div>
                   </div>
                 ))
               )}
@@ -471,7 +483,7 @@ export function OptChatMemoryPanel({
                       </span>
                     </div>
                     <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-slate-300">
-                      {entry.content}
+                      {stripMarkdownPreview(entry.content)}
                     </p>
                   </button>
                 ))}

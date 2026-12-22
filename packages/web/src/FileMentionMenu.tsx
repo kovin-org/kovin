@@ -118,13 +118,13 @@ export function FileMentionMenu({
   return (
     <div
       role="listbox"
-      aria-label="ワークスペースファイル補完"
+      aria-label="ファイル候補"
       className="absolute right-0 bottom-full left-0 z-40 mb-2 max-h-72 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900/98 p-1.5 shadow-2xl backdrop-blur"
     >
       <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[10px] font-medium text-slate-400">
         <span className="inline-flex items-center gap-1">
           <AtSign className="h-3 w-3 text-sky-400" />
-          ワークスペースのファイルを指定
+          ファイルを選択
         </span>
         <span className="shrink-0 font-mono text-[9px] text-slate-500">
           ↑↓ 選択 · Tab/Enter 決定 · Esc 閉じる
@@ -138,7 +138,7 @@ export function FileMentionMenu({
         </div>
       ) : sandboxPaused ? (
         <div className="px-3 py-2.5 text-[11px] text-amber-300/90">
-          作業環境が休止中のためファイル一覧を取得できません。「変更 → ファイル」タブから起動すると補完できます。
+          作業環境が休止中です。右パネルの「変更」タブから再開するとファイルを補完できます。
         </div>
       ) : items.length === 0 ? (
         <div className="px-3 py-2.5 text-[11px] text-slate-500">

@@ -66,7 +66,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
       rows.push({
         kind: "meta",
         prefix: "",
-        text: rawLine,
+        text: rawLine.includes("No newline at end of file") ? "（末尾に改行なし）" : rawLine,
       });
     } else if (rawLine.startsWith(" ")) {
       rows.push({
@@ -190,7 +190,7 @@ export function DiffView({
                   }
                   title={
                     onSelectLine && targetLine !== undefined
-                      ? `クリックして L${targetLine} への修正指示を指定`
+                      ? `クリックして ${targetLine}行目 への修正指示を指定`
                       : undefined
                   }
                   className={`${rowBg} ${
@@ -270,7 +270,7 @@ export function CodeView({
                         ? () => onSelectLine({ line: lineNum, side: "new", text: line })
                         : undefined
                     }
-                    title={onSelectLine ? `クリックして L${lineNum} への修正指示を指定` : undefined}
+                    title={onSelectLine ? `クリックして ${lineNum}行目 への修正指示を指定` : undefined}
                     className={`${
                       isPinned
                         ? "bg-indigo-600/25 text-white ring-1 ring-inset ring-indigo-400/40"

@@ -82,6 +82,12 @@ import {
 import type { KovinUiActionEventPayload, KovinUiSpec } from "@kovin/core/ui-catalog";
 import { CodeView, DiffView, type SelectedCodeLine } from "./DiffView.tsx";
 import {
+  formatAuditActionJa,
+  formatModelDisplayName,
+  formatToolLabelJa,
+  formatToolSummaryJa,
+} from "./displayLabels.ts";
+import {
   FileMentionMenu,
   applyAtFileMention,
   getAtFileMentionContext,
@@ -201,8 +207,8 @@ function buildTimelineDisplayItems(events: SessionEventRecord[]): TimelineDispla
       const callId = typeof evt.payload.callId === "string" ? evt.payload.callId : "";
       const name = String(evt.payload.name ?? "");
       const isError = Boolean(evt.payload.isError);
-      // Successful render_ui calls render directly as rich GenerativeUiCard elements
-      if (name === "render_ui" && !isError) {
+      // Successful UI/artifact/preview tools already render dedicated cards right below
+      if ((name === "render_ui" || name === "write_artifact" || name === "expose_preview") && !isError) {
         continue;
       }
       // Hide intermediate render_ui validation-error retries once a subsequent `ui` card succeeds in the same turn
@@ -271,12 +277,12 @@ function buildTimelineDisplayItems(events: SessionEventRecord[]): TimelineDispla
 function summarizeToolGroupNames(items: TimelineToolDoneItem[]): string {
   const counts = new Map<string, number>();
   for (const it of items) {
-    const label = it.name || "tool";
+    const label = formatToolLabelJa(it.name);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   return Array.from(counts.entries())
     .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
-    .join(", ");
+    .join("、");
 }
 
 const MAX_USER_IMAGES = 4;
@@ -1405,10 +1411,7 @@ export default function App() {
   const activeSkillTotalCount = useMemo(() => {
     if (!activeSkillCatalog) return 0;
     return (
-      activeSkillCatalog.playbooks.length +
-      (activeSkillCatalog.skills?.length ?? 0) +
-      activeSkillCatalog.principles.length +
-      (activeSkillCatalog.repoRules?.length ?? 0)
+      activeSkillCatalog.playbooks.length + (activeSkillCatalog.skills?.length ?? 0)
     );
   }, [activeSkillCatalog]);
 
@@ -1803,9 +1806,9 @@ export default function App() {
     (atEntryId?: number, previewText?: string) => {
       if (!detail) return;
       const sess = detail.session;
-      const defaultTitle = sess.title.startsWith("[Fork] ")
+      const defaultTitle = sess.title.endsWith("（分岐）")
         ? sess.title
-        : `[Fork] ${sess.title}`;
+        : `${sess.title}（分岐）`;
       setForkTitle(defaultTitle);
       setForkVisibility(sess.visibility);
       setForkProvider(sess.provider);
@@ -2201,12 +2204,12 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-lg font-semibold text-white">kovin</h1>
-              <p className="text-xs text-slate-400">Cloud Coding Agent</p>
+              <p className="text-xs text-slate-400">AI 開発・業務アシスタント</p>
             </div>
           </div>
 
           <p className="mt-5 text-xs leading-relaxed text-slate-300">
-            社内 SSO アカウントでログインして利用します。所属グループに応じて閲覧権限・情報区分が自動で設定されます。
+            社内アカウントでログインして利用します。所属グループに応じて閲覧範囲や利用できるリポジトリが自動で設定されます。
           </p>
 
           <a
@@ -2219,7 +2222,7 @@ export default function App() {
 
           <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-            <span>社内 SSO で安全に認証されます</span>
+            <span>安全に認証されます</span>
           </div>
         </div>
       </div>
@@ -2299,10 +2302,10 @@ export default function App() {
                 </>
               )}
               <ChevronDown className="h-3 w-3 text-slate-400" />
-              {mcpHasError && (
+              {mcpHasError && meta?.actor.role === "admin" && (
                 <span
                   className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-slate-900"
-                  title="MCP サーバーにエラーがあります"
+                  title="外部連携ツールにエラーがあります"
                 />
               )}
             </button>
@@ -2371,7 +2374,7 @@ export default function App() {
                               : "text-slate-400"
                         }`}
                       />
-                      <span>MCP サーバー</span>
+                      <span>外部連携ツール</span>
                     </span>
                     <span className="font-mono text-[11px] text-slate-400">
                       {mcpConnectedCount}
@@ -2455,7 +2458,11 @@ export default function App() {
               type="button"
               disabled={openingOptChat}
               onClick={() => void handleOpenOptChatSession()}
-              title="過去の会話を継続して覚えている自分専用のセッション（Slack DM とも共有）"
+              title={
+                meta?.slackDmSingleSession
+                  ? "過去の会話を継続して覚えている自分専用のセッション（Slack DM と共有）"
+                  : "過去の会話を継続して覚えている自分専用のセッション"
+              }
               className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition disabled:opacity-60 ${
                 detail?.session.sessionMode === "optchat" && !showCreate && !showRoutines
                   ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
@@ -2648,7 +2655,13 @@ export default function App() {
                                 ) : (
                                   <Users className="h-3 w-3 shrink-0 text-indigo-400/80" />
                                 )}
-                                <span className="truncate">{s.repo || "リポジトリ指定なし"}</span>
+                                {s.repo ? (
+                                  <span className="truncate">{s.repo}</span>
+                                ) : (
+                                  <span className="truncate text-slate-500">
+                                    {s.visibility === "personal" ? "個人" : "チーム"}
+                                  </span>
+                                )}
                               </div>
                               <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
                                 {allowedClassificationsForActor.length > 1 && (
@@ -2723,8 +2736,8 @@ export default function App() {
                 <ShieldAlert className="mx-auto h-10 w-10 text-rose-400" />
                 <h2 className="mt-3 text-base font-semibold text-white">
                   {sessionLoadError.status === 403
-                    ? "このセッションを閲覧する権限がありません (403)"
-                    : "セッションが見つかりません (404)"}
+                    ? "このセッションを閲覧する権限がありません"
+                    : "セッションが見つかりません"}
                 </h2>
                 <p className="mt-2 text-xs leading-relaxed text-rose-200/90">
                   {sessionLoadError.message}
@@ -2749,7 +2762,7 @@ export default function App() {
                       何を進めますか？
                     </h1>
                     <p className="mt-1 text-xs text-slate-400">
-                      指示を入力して Enter で開始できます。リポジトリ未指定のままでも開始できます。
+                      やりたいことを入力して Enter で開始できます。
                     </p>
                   </div>
                   {detail && (
@@ -2767,7 +2780,7 @@ export default function App() {
                   <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-rose-500/40 bg-rose-950/50 p-3.5 text-xs text-rose-200">
                     <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                     <div>
-                      <div className="font-semibold text-rose-100">ポリシーまたは作成エラー</div>
+                      <div className="font-semibold text-rose-100">セッションを開始できませんでした</div>
                       <div className="mt-0.5">{createError}</div>
                     </div>
                   </div>
@@ -2869,7 +2882,7 @@ export default function App() {
                         void handleCreateSubmit();
                       }
                     }}
-                    placeholder="例: /bugfix ログインが落ちる原因を調べて直して（/ でスキル補完・画像やログファイルの D&D 添付も可）"
+                    placeholder="やりたいことを入力してください（/ でコマンド指定・ファイル添付にも対応）"
                     className="w-full resize-none bg-transparent px-4 pt-4 pb-2 text-sm leading-relaxed text-white placeholder:text-slate-500 focus:outline-none"
                   />
 
@@ -2934,7 +2947,7 @@ export default function App() {
                         disabled={
                           newImages.length >= MAX_USER_IMAGES && newFiles.length >= MAX_USER_FILES
                         }
-                        title={`画像・ログ・テキストファイルを添付（画像最大${MAX_USER_IMAGES}枚・テキスト最大${MAX_USER_FILES}件 / Ctrl+V・D&D対応）`}
+                        title={`画像・テキストファイルを添付（画像最大${MAX_USER_IMAGES}枚・テキスト最大${MAX_USER_FILES}件）`}
                         className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40 ${
                           newImages.length + newFiles.length > 0
                             ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-300"
@@ -3055,7 +3068,9 @@ export default function App() {
                             }`}
                           >
                             <Bot className="h-3 w-3 shrink-0 text-indigo-400" />
-                            <span className="truncate font-mono">{newModelId}</span>
+                            <span className="truncate">
+                              {formatModelDisplayName(usableProviders, newProvider, newModelId)}
+                            </span>
                             {selectedModelThinkingLevels.length > 0 && (
                               <span className="shrink-0 text-sky-300">
                                 · {EFFORT_LABELS[newThinkingLevel] ?? newThinkingLevel}
@@ -3077,8 +3092,8 @@ export default function App() {
                                       使用モデル
                                     </label>
                                     {selectedProviderMeta && (
-                                      <span className="font-mono text-[10px] text-slate-400">
-                                        {selectedProviderMeta.id}
+                                      <span className="text-[10px] text-slate-400">
+                                        {selectedProviderMeta.name}
                                       </span>
                                     )}
                                   </div>
@@ -3090,7 +3105,7 @@ export default function App() {
                                       if (pId) setNewProvider(pId);
                                       if (mId) setNewModelId(mId);
                                     }}
-                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-white focus:border-indigo-500 focus:outline-none"
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
                                   >
                                     {usableProviders.length === 1
                                       ? usableProviders[0].models.map((m) => (
@@ -3099,16 +3114,13 @@ export default function App() {
                                             value={`${usableProviders[0].id}::${m.id}`}
                                             className="bg-slate-900 text-slate-100"
                                           >
-                                            {m.id}
-                                            {m.contextWindow
-                                              ? ` (${formatTokens(m.contextWindow)})`
-                                              : ""}
+                                            {m.name || m.id}
                                           </option>
                                         ))
                                       : usableProviders.map((p) => (
                                           <optgroup
                                             key={p.id}
-                                            label={p.id}
+                                            label={p.name}
                                             className="bg-slate-900 text-slate-300"
                                           >
                                             {p.models.map((m) => (
@@ -3117,10 +3129,7 @@ export default function App() {
                                                 value={`${p.id}::${m.id}`}
                                                 className="bg-slate-900 text-slate-100"
                                               >
-                                                {m.id}
-                                                {m.contextWindow
-                                                  ? ` (${formatTokens(m.contextWindow)})`
-                                                  : ""}
+                                                {m.name || m.id}
                                               </option>
                                             ))}
                                           </optgroup>
@@ -3157,11 +3166,11 @@ export default function App() {
                         </div>
                       ) : (
                         <span
-                          title="認証済みの LLM プロバイダがありません。kovin login または API キーを設定してください"
+                          title="利用可能な AI モデルがまだ設定されていません。管理者にお問い合わせください。"
                           className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200"
                         >
                           <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
-                          <span>LLM 未認証</span>
+                          <span>AI 未設定</span>
                         </span>
                       )}
                     </div>
@@ -3188,6 +3197,15 @@ export default function App() {
                   <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
                     {quickStartSkills.map((sk) => {
                       const active = newPrompt.trimStart().startsWith(`/${sk.slug} `);
+                      const shortJa: Record<string, string> = {
+                        feature: "機能追加",
+                        bugfix: "バグ修正",
+                        research: "調査",
+                        review: "レビュー",
+                        how: "仕組み解説",
+                        architect: "設計相談",
+                        learn: "知見を整理",
+                      };
                       return (
                         <button
                           key={sk.name}
@@ -3202,25 +3220,21 @@ export default function App() {
                             setNewSlashDismissed(true);
                             newPromptTextareaRef.current?.focus();
                           }}
-                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 font-mono text-[11px] transition ${
+                          className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] transition ${
                             active
                               ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-100"
                               : "border-slate-800 bg-slate-900/70 text-slate-300 hover:border-indigo-500/40 hover:bg-slate-900 hover:text-white"
                           }`}
                         >
-                          <span className={sk.kind === "playbook" ? "text-indigo-400" : "text-sky-400"}>
+                          <span className={`font-mono ${sk.kind === "playbook" ? "text-indigo-400" : "text-sky-400"}`}>
                             /{sk.slug}
                           </span>
+                          {shortJa[sk.slug] && (
+                            <span className="text-[10px] text-slate-400">{shortJa[sk.slug]}</span>
+                          )}
                         </button>
                       );
                     })}
-                    <button
-                      type="button"
-                      onClick={() => openSkillsModal()}
-                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-slate-800/80 bg-transparent px-2.5 py-1 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
-                    >
-                      <span>スキル一覧</span>
-                    </button>
                   </div>
                 )}
               </div>
@@ -3248,18 +3262,20 @@ export default function App() {
                     />
                   </div>
                   <div className="mt-0.5 flex min-w-0 items-center gap-2.5 text-[11px] text-slate-400">
-                    {detail.session.sessionMode !== "optchat" && (
+                    {detail.session.sessionMode !== "optchat" && detail.session.repo && (
                       <span className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap">
                         <GitBranch className="h-3 w-3 shrink-0" />
                         <span className="truncate">
-                          {detail.session.repo
-                            ? `${detail.session.repo} (${detail.session.baseBranch})`
-                            : "リポジトリ指定なし"}
+                          {detail.session.repo} ({detail.session.baseBranch})
                         </span>
                       </span>
                     )}
-                    <span className="truncate font-mono whitespace-nowrap text-slate-500">
-                      {detail.session.modelId}
+                    <span className="truncate whitespace-nowrap text-slate-500">
+                      {formatModelDisplayName(
+                        meta?.providers,
+                        detail.session.provider,
+                        detail.session.modelId,
+                      )}
                     </span>
                   </div>
                 </div>
@@ -3302,8 +3318,16 @@ export default function App() {
                   {/* Responsive Right Inspector Toggle (visible on screens narrower than lg) */}
                   <button
                     type="button"
-                    aria-label="詳細・変更・サイドチャットパネルを開く"
-                    title="詳細・変更・サイドチャットを開く"
+                    aria-label={
+                      detail.session.sessionMode === "optchat"
+                        ? "記憶・定期・変更パネルを開く"
+                        : "詳細・変更・サブ質問パネルを開く"
+                    }
+                    title={
+                      detail.session.sessionMode === "optchat"
+                        ? "記憶・定期・変更を開く"
+                        : "詳細・変更・サブ質問を開く"
+                    }
                     onClick={() => setShowMobileInspector((v) => !v)}
                     className={`relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs transition lg:hidden ${
                       showMobileInspector
@@ -3341,43 +3365,18 @@ export default function App() {
                         />
                         <div className="absolute right-0 z-40 mt-1.5 w-56 overflow-hidden rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-xs shadow-2xl">
                           {detail.session.sessionMode !== "optchat" && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={detail.session.status === "running" || forking}
-                                onClick={() => {
-                                  setShowSessionMenu(false);
-                                  openForkModal();
-                                }}
-                                className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
-                              >
-                                <GitFork className="h-3.5 w-3.5 text-emerald-400" />
-                                <span>セッションを分岐 (Fork)</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={
-                                  detail.session.status === "closed" ||
-                                  detail.session.status === "running" ||
-                                  compactingSession
-                                }
-                                onClick={() => {
-                                  setShowSessionMenu(false);
-                                  void handleCompactSession().then((res) => {
-                                    if (!res.compacted && res.reason) {
-                                      setGlobalError(res.reason);
-                                    }
-                                  });
-                                }}
-                                className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
-                              >
-                                <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
-                                <span>
-                                  {compactingSession ? "要約圧縮中..." : "コンテキストを要約圧縮"}
-                                </span>
-                              </button>
-                            </>
+                            <button
+                              type="button"
+                              disabled={detail.session.status === "running" || forking}
+                              onClick={() => {
+                                setShowSessionMenu(false);
+                                openForkModal();
+                              }}
+                              className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                            >
+                              <GitFork className="h-3.5 w-3.5 text-emerald-400" />
+                              <span>セッションを分岐</span>
+                            </button>
                           )}
 
                           {meta &&
@@ -3456,6 +3455,10 @@ export default function App() {
 
                   {buildTimelineDisplayItems(detail.events).map((displayItem) => {
                     if (displayItem.kind === "tool_running") {
+                      const cleanSummary = formatToolSummaryJa(
+                        displayItem.name,
+                        displayItem.summary,
+                      );
                       return (
                         <div
                           key={displayItem.id}
@@ -3463,9 +3466,11 @@ export default function App() {
                         >
                           <Terminal className="h-3.5 w-3.5 shrink-0 animate-pulse text-sky-400" />
                           <span className="truncate">
-                            実行中: <code className="text-sky-300">{displayItem.name}</code>
-                            {displayItem.summary && (
-                              <code className="ml-1.5 text-slate-400">{displayItem.summary}</code>
+                            <span className="font-medium text-sky-200">
+                              {formatToolLabelJa(displayItem.name)}
+                            </span>
+                            {cleanSummary && (
+                              <span className="ml-1.5 text-slate-400">{cleanSummary}</span>
                             )}
                           </span>
                         </div>
@@ -3483,10 +3488,10 @@ export default function App() {
                             <div className="flex min-w-0 items-center gap-2">
                               <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                               <span className="shrink-0 font-medium text-slate-200">
-                                {displayItem.items.length} 件の操作を完了
+                                {displayItem.items.length} 件の作業を完了
                               </span>
-                              <span className="truncate font-mono text-[10px] text-slate-500">
-                                ({summaryNames})
+                              <span className="truncate text-[10px] text-slate-500">
+                                （{summaryNames}）
                               </span>
                             </div>
                             <span className="shrink-0 text-[10px] text-slate-500 group-open/tg:hidden">
@@ -3497,23 +3502,30 @@ export default function App() {
                             </span>
                           </summary>
                           <div className="mt-2 space-y-1.5 border-t border-slate-800/80 pt-2">
-                            {displayItem.items.map((tool) => (
-                              <details
-                                key={tool.id}
-                                className="rounded-md border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5"
-                              >
-                                <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
-                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400/80" />
-                                  <code className="font-medium text-slate-200">{tool.name}</code>
-                                  {tool.summary && (
-                                    <code className="truncate text-slate-400">{tool.summary}</code>
-                                  )}
-                                </summary>
-                                <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
-                                  {tool.output}
-                                </pre>
-                              </details>
-                            ))}
+                            {displayItem.items.map((tool) => {
+                              const cleanSummary = formatToolSummaryJa(tool.name, tool.summary);
+                              return (
+                                <details
+                                  key={tool.id}
+                                  className="rounded-md border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5"
+                                >
+                                  <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                                    <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400/80" />
+                                    <span className="font-medium text-slate-200">
+                                      {formatToolLabelJa(tool.name)}
+                                    </span>
+                                    {cleanSummary && (
+                                      <span className="truncate text-slate-400">
+                                        {cleanSummary}
+                                      </span>
+                                    )}
+                                  </summary>
+                                  <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                                    {tool.output}
+                                  </pre>
+                                </details>
+                              );
+                            })}
                           </div>
                         </details>
                       );
@@ -3521,6 +3533,7 @@ export default function App() {
 
                     if (displayItem.kind === "tool_done") {
                       const tool = displayItem.item;
+                      const cleanSummary = formatToolSummaryJa(tool.name, tool.summary);
                       return (
                         <details
                           key={tool.id}
@@ -3537,11 +3550,11 @@ export default function App() {
                               <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                             )}
                             <span className="truncate">
-                              <code>{tool.name}</code>
-                              {tool.summary && (
-                                <code className="ml-1.5 font-normal text-slate-400">
-                                  {tool.summary}
-                                </code>
+                              <span>{formatToolLabelJa(tool.name)}</span>
+                              {cleanSummary && (
+                                <span className="ml-1.5 font-normal text-slate-400">
+                                  {cleanSummary}
+                                </span>
                               )}
                             </span>
                           </summary>
@@ -3626,20 +3639,10 @@ export default function App() {
                                   </span>
                                 )}
                                 {activatedSkill?.slug && (
-                                  <>
-                                    <span className="inline-flex items-center gap-1 rounded-md border border-indigo-300/40 bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-100">
-                                      <Sparkles className="h-2.5 w-2.5 text-indigo-200" />
-                                      /{activatedSkill.slug}
-                                    </span>
-                                    {activatedSkill.name && (
-                                      <span className="font-mono text-[10px] text-indigo-100/75">
-                                        {activatedSkill.name}
-                                        {activatedSkill.sourceLabel && activatedSkill.sourceLabel !== "builtin"
-                                          ? ` · ${activatedSkill.sourceLabel}`
-                                          : ""}
-                                      </span>
-                                    )}
-                                  </>
+                                  <span className="inline-flex items-center gap-1 rounded-md border border-indigo-300/40 bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-100">
+                                    <Sparkles className="h-2.5 w-2.5 text-indigo-200" />
+                                    /{activatedSkill.slug}
+                                  </span>
                                 )}
                               </div>
                             )}
@@ -3748,9 +3751,9 @@ export default function App() {
                           ? evt.payload.parentSessionId
                           : "";
                       const parentTitle =
-                        typeof evt.payload.parentTitle === "string"
-                          ? evt.payload.parentTitle
-                          : parentSessionId;
+                        typeof evt.payload.parentTitle === "string" && evt.payload.parentTitle.trim()
+                          ? evt.payload.parentTitle.trim()
+                          : "元のセッション";
                       return (
                         <div
                           key={evt.id}
@@ -3816,11 +3819,11 @@ export default function App() {
                                     type="button"
                                     disabled={detail.session.status === "running" || forking}
                                     onClick={() => openForkModal(entryId, text.slice(0, 140))}
-                                    title="このメッセージ時点から別セッションへ分岐 (Fork)"
+                                    title="このメッセージ時点から別セッションへ分岐"
                                     className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-950/80 px-2 py-0.5 text-[10px] text-slate-400 opacity-0 transition group-hover/asst:opacity-100 hover:border-emerald-500/50 hover:bg-emerald-950/40 hover:text-emerald-300 focus:opacity-100 disabled:opacity-0"
                                   >
                                     <GitFork className="h-2.5 w-2.5" />
-                                    ここから Fork
+                                    ここから分岐
                                   </button>
                                 )}
                             </div>
@@ -3831,9 +3834,6 @@ export default function App() {
                                 <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
                                   <Brain className="h-3 w-3 shrink-0 text-violet-400" />
                                   <span>思考プロセス</span>
-                                  <span className="truncate font-normal text-violet-300/60">
-                                    ({thinkingText.length.toLocaleString()} 文字)
-                                  </span>
                                 </span>
                                 <span className="shrink-0 text-[10px] text-violet-400 group-open/think:hidden">
                                   表示 ▾
@@ -3934,7 +3934,9 @@ export default function App() {
                               <div className="truncate font-semibold text-indigo-100">
                                 成果物: {art.title || art.path}
                               </div>
-                              <div className="truncate text-[10px] text-indigo-300/70">{art.path}</div>
+                              {art.title && art.title !== art.path && (
+                                <div className="truncate text-[10px] text-indigo-300/70">{art.path}</div>
+                              )}
                             </div>
                           </div>
                         </button>
@@ -3961,7 +3963,7 @@ export default function App() {
                             <Globe className="h-4 w-4 shrink-0 text-sky-400" />
                             <div className="min-w-0">
                               <div className="truncate font-semibold text-sky-100">
-                                プレビュー公開: {preview.label || `Port ${preview.port}`}
+                                プレビュー: {preview.label || `ポート ${preview.port}`}
                               </div>
                               {preview.url && (
                                 <div className="truncate text-[10px] text-sky-300/80">{preview.url}</div>
@@ -3978,18 +3980,10 @@ export default function App() {
                       const rawReason = String(evt.payload.reason ?? "manual");
                       const reasonLabel =
                         rawReason === "manual"
-                          ? "手動圧縮"
+                          ? "手動"
                           : rawReason === "overflow"
-                            ? "自動復旧"
-                            : "自動圧縮";
-                      const beforeTok =
-                        typeof evt.payload.beforeTokens === "number"
-                          ? evt.payload.beforeTokens
-                          : undefined;
-                      const afterTok =
-                        typeof evt.payload.afterTokens === "number"
-                          ? evt.payload.afterTokens
-                          : undefined;
+                            ? "自動整理"
+                            : "自動";
                       return (
                         <details
                           key={evt.id}
@@ -3998,15 +3992,10 @@ export default function App() {
                           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sky-200 select-none">
                             <div className="flex flex-wrap items-center gap-2">
                               <Minimize2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                              <span className="font-medium">コンテキストを要約圧縮しました</span>
+                              <span className="font-medium">これまでの会話を整理して軽くしました</span>
                               <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
                                 {reasonLabel}
                               </span>
-                              {beforeTok !== undefined && afterTok !== undefined && (
-                                <span className="font-mono text-[10px] text-sky-300/80">
-                                  {formatTokens(beforeTok)} → {formatTokens(afterTok)} tok
-                                </span>
-                              )}
                             </div>
                             <span className="shrink-0 text-[10px] text-sky-400 group-open:hidden">
                               要約を表示 ▾
@@ -4035,7 +4024,7 @@ export default function App() {
                           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                           <div>
                             <div className="font-semibold">
-                              セキュリティポリシーにより制限されました ({audit.action})
+                              セキュリティ設定により操作が制限されました（{formatAuditActionJa(audit.action)}）
                             </div>
                             <div className="text-amber-300/90">{audit.target}</div>
                             {audit.reason && <div className="mt-0.5 text-amber-200/80">{audit.reason}</div>}
@@ -4142,17 +4131,20 @@ export default function App() {
                         {(detail.pendingSteers ?? []).map((st) => (
                           <div
                             key={st.id}
-                            className="flex items-center gap-2 rounded-lg border border-sky-500/20 bg-slate-950/80 px-2.5 py-1.5"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-slate-950/80 px-2.5 py-1.5"
                           >
-                            <span className="truncate text-[11px] text-slate-200">
-                              {st.content || "（添付画像のみ）"}
-                            </span>
-                            {st.images.length > 0 && (
-                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                                <ImageIcon className="h-2.5 w-2.5" />
-                                {st.images.length}
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate text-[11px] text-slate-200">
+                                {st.content || "（添付ファイルのみ）"}
                               </span>
-                            )}
+                              {st.images.length > 0 && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                                  <ImageIcon className="h-2.5 w-2.5" />
+                                  {st.images.length}
+                                </span>
+                              )}
+                            </div>
+                            <span className="shrink-0 text-[10px] text-sky-300/80">まもなく反映</span>
                           </div>
                         ))}
                         {(detail.queuedMessages ?? []).map((q) => (
@@ -4162,7 +4154,7 @@ export default function App() {
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <span className="truncate text-[11px] text-slate-200">
-                                {q.content || "（添付画像のみ）"}
+                                {q.content || "（添付ファイルのみ）"}
                               </span>
                               {q.images.length > 0 && (
                                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
@@ -4428,8 +4420,10 @@ export default function App() {
                       }}
                       placeholder={
                         detail.session.status === "running"
-                          ? "実行中に軌道修正できます（@ でファイル指定 · 次のタイミングで割り込み反映）..."
-                          : "続けてメッセージを送信 (/ でスキル · @ でファイル指定 · ログ/画像の D&D 添付可)..."
+                          ? "実行中に追加の指示や軌道修正を送れます..."
+                          : detail.session.sessionMode === "optchat"
+                            ? "メッセージを入力（/ でコマンド指定・ファイル添付も可）..."
+                            : "メッセージを入力（/ でコマンド · @ でファイル指定）..."
                       }
                       className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
@@ -4442,7 +4436,7 @@ export default function App() {
                             composerImages.length >= MAX_USER_IMAGES &&
                             composerFiles.length >= MAX_USER_FILES
                           }
-                          title={`画像・ログ・テキストファイルを添付（画像最大${MAX_USER_IMAGES}枚・テキスト最大${MAX_USER_FILES}件 / Ctrl+V・D&D対応）`}
+                          title={`画像・テキストファイルを添付（画像最大${MAX_USER_IMAGES}枚・テキスト最大${MAX_USER_FILES}件）`}
                           className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] transition disabled:opacity-40 ${
                             composerImages.length + composerFiles.length > 0
                               ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300"
@@ -4572,14 +4566,14 @@ export default function App() {
                     detail?.session.sessionMode === "optchat"
                       ? ([
                           ["memory", "記憶", "過去のやり取りのまとめ・検索"],
-                          ["routines", "定期", "マイセッション向けの定期チェック・ブリーフィング"],
-                          ["changes", "変更", "ワークスペース変更・Diff・成果物"],
-                          ["overview", "詳細", "モデル・コスト・ログ"],
+                          ["routines", "定期", "マイセッション向けの定期チェック・リマインダー"],
+                          ["changes", "変更", "変更ファイル・成果物"],
+                          ["overview", "詳細", "モデル・利用状況"],
                         ] as const)
                       : ([
-                          ["overview", "詳細", "セッション情報・分岐・コスト"],
-                          ["changes", "変更", "ワークスペース変更・Diff・成果物"],
-                          ["sidechat", "サイドチャット", "メインと並列に質問できるサイドチャット (/btw)"],
+                          ["overview", "詳細", "セッション情報・分岐・利用状況"],
+                          ["changes", "変更", "変更ファイル・成果物"],
+                          ["sidechat", "サブ質問", "メイン会話を邪魔せず別枠で質問"],
                         ] as const)
                   ).map(([id, label, tip]) => {
                     const sideCount =
@@ -4813,40 +4807,33 @@ export default function App() {
                     <dl className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-400">モデル</dt>
-                        <dd className="truncate font-mono text-[11px] text-slate-200">
-                          {detail.session.modelId}
+                        <dd className="truncate text-[11px] text-slate-200">
+                          {formatModelDisplayName(
+                            meta?.providers,
+                            detail.session.provider,
+                            detail.session.modelId,
+                          )}
                           {detail.session.thinkingLevel
                             ? ` · ${EFFORT_LABELS[detail.session.thinkingLevel] ?? detail.session.thinkingLevel}`
                             : ""}
                         </dd>
                       </div>
                       {detail.session.sessionMode !== "optchat" && (
-                        <div className="flex justify-between gap-2">
-                          <dt className="text-slate-400">公開範囲</dt>
-                          <dd className="inline-flex items-center gap-1 font-medium text-slate-100">
-                            {detail.session.visibility === "personal" ? (
-                              <>
-                                <Lock className="h-3 w-3" /> 個人
-                              </>
-                            ) : (
-                              <>
-                                <Users className="h-3 w-3 text-indigo-400" /> チーム
-                              </>
-                            )}
-                          </dd>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between gap-2">
-                        <dt className="text-slate-400">情報区分</dt>
-                        <dd>
-                          <ClassificationBadge
-                            classification={detail.session.classification}
-                            label={classificationMap.get(detail.session.classification)?.label}
-                          />
-                        </dd>
-                      </div>
-                      {detail.session.sessionMode !== "optchat" && (
                         <>
+                          <div className="flex justify-between gap-2">
+                            <dt className="text-slate-400">公開範囲</dt>
+                            <dd className="inline-flex items-center gap-1 font-medium text-slate-100">
+                              {detail.session.visibility === "personal" ? (
+                                <>
+                                  <Lock className="h-3 w-3" /> 個人
+                                </>
+                              ) : (
+                                <>
+                                  <Users className="h-3 w-3 text-indigo-400" /> チーム
+                                </>
+                              )}
+                            </dd>
+                          </div>
                           <div className="flex justify-between gap-2">
                             <dt className="text-slate-400">作成者</dt>
                             <dd className="text-slate-200">{detail.session.ownerName}</dd>
@@ -4871,7 +4858,7 @@ export default function App() {
                                 {detail.forkParent?.title ??
                                   sessions.find((s) => s.id === detail.session.forkedFromSessionId)
                                     ?.title ??
-                                  detail.session.forkedFromSessionId}
+                                  "元のセッション"}
                               </span>
                             </button>
                           </dd>
@@ -4908,9 +4895,6 @@ export default function App() {
                               }`}
                             >
                               <span className="truncate font-mono font-medium">/{sk.slug}</span>
-                              <span className="shrink-0 rounded bg-slate-900/80 px-1 py-0.5 text-[9px] text-slate-400">
-                                {sk.mode === "explicit" ? "明示" : "自動"}
-                              </span>
                             </button>
                           ))}
                         </div>
@@ -4949,7 +4933,13 @@ export default function App() {
                                     </span>
                                   )}
                                   <span>·</span>
-                                  <span className="truncate font-mono">{child.modelId}</span>
+                                  <span className="truncate">
+                                    {formatModelDisplayName(
+                                      meta?.providers,
+                                      undefined,
+                                      child.modelId,
+                                    )}
+                                  </span>
                                 </div>
                               </div>
                               <div className="mt-1 shrink-0">
@@ -4988,7 +4978,7 @@ export default function App() {
                     {detail.subagents.length > 0 && (
                       <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
                         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] font-medium text-slate-300 select-none hover:text-white">
-                          <span>サブエージェント ({detail.subagents.length})</span>
+                          <span>分担した調査 ({detail.subagents.length})</span>
                           <ChevronDown className="h-3 w-3 text-slate-400 transition group-open:rotate-180" />
                         </summary>
                         <div className="space-y-2 border-t border-slate-800/80 p-2.5">
@@ -5027,22 +5017,31 @@ export default function App() {
                       </details>
                     )}
 
-                    {/* Collapsible Audit Logs (only shown when non-empty) */}
-                    {detail.auditLogs.length > 0 && (
+                    {/* Collapsible Security/Audit Logs (shown only for admins or when an operation was blocked) */}
+                    {detail.auditLogs.length > 0 &&
+                      (meta?.actor.role === "admin" ||
+                        detail.auditLogs.some((l) => !l.allowed)) && (
                       <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
                         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] font-medium text-slate-300 select-none hover:text-white">
                           <span className="inline-flex items-center gap-1.5">
-                            <span>監査ログ ({detail.auditLogs.length})</span>
+                            <span>
+                              {meta?.actor.role === "admin"
+                                ? `セキュリティ記録 (${detail.auditLogs.length})`
+                                : "制限された操作"}
+                            </span>
                             {detail.auditLogs.some((l) => !l.allowed) && (
                               <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">
-                                ブロックあり
+                                制限あり
                               </span>
                             )}
                           </span>
                           <ChevronDown className="h-3 w-3 text-slate-400 transition group-open:rotate-180" />
                         </summary>
                         <div className="space-y-1.5 border-t border-slate-800/80 p-2.5">
-                          {detail.auditLogs.map((log) => (
+                          {(meta?.actor.role === "admin"
+                            ? detail.auditLogs
+                            : detail.auditLogs.filter((l) => !l.allowed)
+                          ).map((log) => (
                             <div
                               key={log.id}
                               className={`rounded-lg border p-2 text-[11px] ${
@@ -5052,11 +5051,11 @@ export default function App() {
                               }`}
                             >
                               <div className="flex items-center justify-between font-medium">
-                                <span>{log.action}</span>
+                                <span>{formatAuditActionJa(log.action)}</span>
                                 <span
                                   className={log.allowed ? "text-emerald-400" : "text-rose-400"}
                                 >
-                                  {log.allowed ? "許可" : "ブロック"}
+                                  {log.allowed ? "許可" : "制限"}
                                 </span>
                               </div>
                               <div className="mt-0.5 break-all text-[10px] text-slate-400">
@@ -5087,7 +5086,7 @@ export default function App() {
         />
       )}
 
-      {/* MCP Servers Modal */}
+      {/* External Tools (MCP) Modal */}
       {showMcp && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
@@ -5100,26 +5099,28 @@ export default function App() {
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
               <div className="flex items-center gap-2 font-semibold text-white">
                 <Plug className="h-4 w-4 text-emerald-400" />
-                MCP サーバー ({mcpServers.filter((s) => s.status === "connected").length}/{mcpServers.length} 接続中)
+                外部連携ツール ({mcpServers.filter((s) => s.status === "connected").length}/{mcpServers.length} 接続中)
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={refreshingMcp}
-                  onClick={() => {
-                    setRefreshingMcp(true);
-                    void refreshMcpServers(effectiveActor)
-                      .then((res) => setMcpServers(res.servers))
-                      .catch((err) =>
-                        setGlobalError(err instanceof Error ? err.message : String(err)),
-                      )
-                      .finally(() => setRefreshingMcp(false));
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 hover:border-slate-600 hover:text-white disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingMcp ? "animate-spin" : ""}`} />
-                  {refreshingMcp ? "再接続中..." : "再接続"}
-                </button>
+                {meta?.actor.role === "admin" && (
+                  <button
+                    type="button"
+                    disabled={refreshingMcp}
+                    onClick={() => {
+                      setRefreshingMcp(true);
+                      void refreshMcpServers(effectiveActor)
+                        .then((res) => setMcpServers(res.servers))
+                        .catch((err) =>
+                          setGlobalError(err instanceof Error ? err.message : String(err)),
+                        )
+                        .finally(() => setRefreshingMcp(false));
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 hover:border-slate-600 hover:text-white disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingMcp ? "animate-spin" : ""}`} />
+                    {refreshingMcp ? "再接続中..." : "再接続"}
+                  </button>
+                )}
                 <button type="button" onClick={() => setShowMcp(false)} className="text-slate-400 hover:text-white">
                   <X className="h-4 w-4" />
                 </button>
@@ -5135,11 +5136,12 @@ export default function App() {
                 <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-6 text-center">
                   <Plug className="mx-auto h-7 w-7 text-slate-600" />
                   <p className="mt-2 font-medium text-slate-300">
-                    現在の権限で表示可能な MCP サーバーはまだ設定されていません
+                    現在利用できる外部連携ツールはありません
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500">
-                    <code className="text-slate-400">kovin.config.yaml</code> の{" "}
-                    <code className="text-slate-400">mcpServers</code> に Streamable HTTP または stdio サーバーを追加して再起動してください（例: Context7, Notion, Linear, Sentry）。
+                    {meta?.actor.role === "admin"
+                      ? "設定ファイルの外部連携ツール設定を追加して再起動すると利用できます（例: Context7, Notion, Linear, Sentry）。"
+                      : "外部ツールの追加が必要な場合は管理者にお問い合わせください。"}
                   </p>
                 </div>
               ) : (
@@ -5156,18 +5158,10 @@ export default function App() {
                     <div key={srv.name} className="rounded-xl border border-slate-800 bg-slate-950 p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-semibold text-white">{srv.name}</span>
+                          <span className="text-sm font-semibold text-white">{srv.name}</span>
                           <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusBadge.cls}`}>
                             {statusBadge.label}
                           </span>
-                          <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
-                            {srv.transport}
-                          </span>
-                          {srv.allowSubagents && (
-                            <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
-                              Subagent可
-                            </span>
-                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           {srv.allowedClassifications.length === 0 ? (
@@ -5189,9 +5183,13 @@ export default function App() {
                       {srv.description && (
                         <p className="mt-1.5 text-[11px] text-slate-300">{srv.description}</p>
                       )}
-                      <div className="mt-1 font-mono text-[10px] break-all text-slate-500">{srv.target}</div>
+                      {meta?.actor.role === "admin" && (
+                        <div className="mt-1 font-mono text-[10px] break-all text-slate-500">
+                          {srv.transport.toUpperCase()} · {srv.target}
+                        </div>
+                      )}
 
-                      {srv.error && (
+                      {srv.error && meta?.actor.role === "admin" && (
                         <div className="mt-2.5 rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 font-mono text-[11px] text-rose-200">
                           {srv.error}
                         </div>
@@ -5199,8 +5197,8 @@ export default function App() {
 
                       {srv.tools.length > 0 && (
                         <div className="mt-3 border-t border-slate-800/80 pt-2.5">
-                          <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                            公開ツール ({srv.tools.length})
+                          <div className="mb-1.5 text-[10px] font-medium text-slate-500">
+                            利用できる機能 ({srv.tools.length})
                           </div>
                           <div className="grid gap-1.5 sm:grid-cols-2">
                             {srv.tools.map((t) => (
@@ -5208,8 +5206,8 @@ export default function App() {
                                 key={t.qualifiedName}
                                 className="rounded-lg border border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5"
                               >
-                                <div className="truncate font-mono text-[11px] font-medium text-indigo-300" title={t.qualifiedName}>
-                                  {t.qualifiedName}
+                                <div className="truncate font-mono text-[11px] font-medium text-indigo-300" title={t.name}>
+                                  {t.name}
                                 </div>
                                 <div className="mt-0.5 line-clamp-2 text-[10px] text-slate-400">
                                   {t.description}
@@ -5255,7 +5253,9 @@ export default function App() {
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
               <div className="flex items-center gap-2 font-semibold text-rose-300">
                 <Trash2 className="h-4 w-4 text-rose-400" />
-                セッションを完全に削除しますか？
+                {confirmDeleteSession.sessionMode === "optchat"
+                  ? "マイセッションの記憶を初期化しますか？"
+                  : "セッションを完全に削除しますか？"}
               </div>
               <button
                 type="button"
@@ -5268,17 +5268,24 @@ export default function App() {
             </div>
             <div className="space-y-3 p-5 text-xs leading-relaxed text-slate-300">
               <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-medium text-white">
-                {confirmDeleteSession.title}
+                {confirmDeleteSession.sessionMode === "optchat"
+                  ? "マイセッション"
+                  : confirmDeleteSession.title}
               </div>
-              <p>この操作は取り消せません。以下のデータが完全に削除されます：</p>
-              <ul className="list-disc space-y-1 pl-5 text-slate-400">
-                <li>チャット履歴・イベント・Durable 実行ログ</li>
-                <li>サンドボックスコンテナおよびワークスペース / 成果物ボリューム</li>
-                <li>プレビュー設定および Slack スレッド紐付け</li>
-              </ul>
-              <p className="text-[11px] text-slate-500">
-                ※ セキュリティ監査ログ（Audit Log）のみ記録として保持されます。
-              </p>
+              {confirmDeleteSession.sessionMode === "optchat" ? (
+                <p>
+                  この操作は取り消せません。これまでの会話履歴と記憶がすべてリセットされます（登録済みの定期チェック・リマインダーは残ります）。
+                </p>
+              ) : (
+                <>
+                  <p>この操作は取り消せません。以下のデータが完全に削除されます：</p>
+                  <ul className="list-disc space-y-1 pl-5 text-slate-400">
+                    <li>これまでの会話履歴</li>
+                    <li>作業ファイルおよび作成した成果物・プレビュー</li>
+                    <li>Slack スレッドとの連携</li>
+                  </ul>
+                </>
+              )}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -5295,7 +5302,11 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  {managingSession ? "削除中..." : "完全に削除する"}
+                  {managingSession
+                    ? "削除中..."
+                    : confirmDeleteSession.sessionMode === "optchat"
+                      ? "記憶を初期化する"
+                      : "完全に削除する"}
                 </button>
               </div>
             </div>
@@ -5321,8 +5332,8 @@ export default function App() {
                     <span className="truncate font-mono text-xs font-semibold text-white">
                       {workspaceModal.data.workspacePath}
                     </span>
-                    <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                      vs {workspaceModal.data.baseRef}
+                    <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                      比較元: {workspaceModal.data.baseRef}
                     </span>
                   </>
                 ) : (
@@ -5423,7 +5434,7 @@ export default function App() {
                     {workspaceModal.kind === "diff"
                       ? workspaceModal.data.workspacePath
                       : workspaceModal.data.path}
-                    {diffModalLine ? `:L${diffModalLine.line}` : ""}
+                    {diffModalLine ? ` (${diffModalLine.line}行目)` : ""}
                   </span>
                   {diffModalLine && (
                     <button
@@ -5443,7 +5454,7 @@ export default function App() {
                   onChange={(e) => setDiffModalInstruction(e.target.value)}
                   placeholder={
                     diffModalLine
-                      ? `L${diffModalLine.line} への修正指示を入力して Enter で送信...`
+                      ? `${diffModalLine.line}行目への修正指示を入力して Enter で送信...`
                       : "行をクリックしてピン留め、またはこのファイルへの修正指示を入力..."
                   }
                   className="min-w-[180px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
@@ -5498,7 +5509,7 @@ export default function App() {
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <GitFork className="h-4 w-4 text-emerald-400" />
-                <h3 className="text-sm font-semibold text-white">セッションを分岐 (Fork)</h3>
+                <h3 className="text-sm font-semibold text-white">セッションを分岐</h3>
               </div>
               <button
                 type="button"
@@ -5521,7 +5532,7 @@ export default function App() {
                   元のセッションはそのまま残ります。ここまでの会話履歴を引き継いで別の方針を試せます。
                 </p>
                 {forkModal.previewText && (
-                  <div className="mt-2 truncate rounded-lg border border-emerald-500/20 bg-slate-950/70 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                  <div className="mt-2 truncate rounded-lg border border-emerald-500/20 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-300">
                     “{forkModal.previewText}”
                   </div>
                 )}
@@ -5536,7 +5547,7 @@ export default function App() {
                   value={forkTitle}
                   onChange={(e) => setForkTitle(e.target.value)}
                   maxLength={120}
-                  placeholder="[Fork] ..."
+                  placeholder="新しいセッション名を入力"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
@@ -5584,7 +5595,7 @@ export default function App() {
                           モデル
                         </label>
                         <select
-                          aria-label="Fork モデル"
+                          aria-label="分岐先モデル"
                           value={`${forkProvider}::${forkModelId}`}
                           onChange={(e) => {
                             const [p, m] = e.target.value.split("::");
@@ -5601,20 +5612,20 @@ export default function App() {
                               );
                             }
                           }}
-                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
                         >
                           {!forkSelectedProviderMeta?.models.some((m) => m.id === forkModelId) &&
                             forkProvider &&
                             forkModelId && (
                               <option value={`${forkProvider}::${forkModelId}`}>
-                                {forkModelId} (現在)
+                                {formatModelDisplayName(usableProviders, forkProvider, forkModelId)} (現在)
                               </option>
                             )}
                           {usableProviders.map((p) => (
                             <optgroup key={p.id} label={p.name}>
                               {p.models.map((m) => (
                                 <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
-                                  {m.id}
+                                  {m.name || m.id}
                                 </option>
                               ))}
                             </optgroup>
@@ -5629,7 +5640,7 @@ export default function App() {
                           推論強度
                         </label>
                         <select
-                          aria-label="Fork 推論強度"
+                          aria-label="分岐先の推論強度"
                           value={
                             forkModelThinkingLevels.includes(forkThinkingLevel)
                               ? forkThinkingLevel

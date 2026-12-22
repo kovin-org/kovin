@@ -113,7 +113,7 @@ function formatCodeTable(columns: string[], rows: string[][]): string {
   const bodyLines = rows
     .slice(0, 25)
     .map((r) => columns.map((_, i) => padCell(String(r[i] ?? ""), widths[i])).join(" | "));
-  const suffix = rows.length > 25 ? `\n... (+${rows.length - 25} rows)` : "";
+  const suffix = rows.length > 25 ? `\n…（他 ${rows.length - 25} 件）` : "";
   return `\`\`\`\n${headerLine}\n${sepLine}\n${bodyLines.join("\n")}${suffix}\n\`\`\``;
 }
 

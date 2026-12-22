@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { abortSideChat, resetSideChat, sendSideChatMessage } from "./api.ts";
+import { formatToolLabelJa, formatToolSummaryJa } from "./displayLabels.ts";
 import { MarkdownView } from "./MarkdownView.tsx";
 import type { SideChatSnapshot } from "./types.ts";
 
@@ -93,7 +94,7 @@ export function SideChatPanel({
         <div className="flex min-w-0 items-center gap-1.5">
           <MessageSquare className="h-3.5 w-3.5 shrink-0 text-sky-400" />
           <span className="truncate text-xs font-semibold text-slate-100">
-            サイドチャット
+            サブ質問
           </span>
           {running && (
             <span className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-400" />
@@ -105,18 +106,18 @@ export function SideChatPanel({
               type="button"
               disabled={resetting || sessionArchived}
               onClick={() => void handleSyncOrClear(true)}
-              title="メイン会話の最新状態に追従して会話をやり直す"
+              title="メイン会話の最新状態から質問し直す（今のサブ質問履歴はリセットされます）"
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
             >
               <RefreshCw className={`h-2.5 w-2.5 ${resetting ? "animate-spin" : ""}`} />
-              最新に同期
+              最新からやり直す
             </button>
             <button
               type="button"
               disabled={resetting}
               onClick={() => void handleSyncOrClear(false)}
-              title="サイドチャットをクリア"
-              aria-label="サイドチャットをクリア"
+              title="履歴をクリア"
+              aria-label="履歴をクリア"
               className="inline-flex shrink-0 items-center rounded-md border border-slate-700 bg-slate-900 p-1 text-slate-400 transition hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40"
             >
               <Trash2 className="h-3 w-3" />
@@ -133,10 +134,10 @@ export function SideChatPanel({
               メイン会話を止めずに横で質問できます
             </div>
             <p className="mt-1.5 text-slate-400">
-              会話の文脈を引き継いだまま答えます（必要なときだけ自動でコードを読み取り参照します。ファイルの変更は行いません）。
+              ここまでの会話内容を踏まえて答えます。ファイルの変更は行いません。
             </p>
             <p className="mt-2 text-[10px] text-slate-500">
-              メイン入力欄から <code className="rounded bg-slate-900 px-1 py-0.5 text-sky-300">/btw 質問内容</code> でも送れます。
+              メイン入力欄から <code className="rounded bg-slate-900 px-1 py-0.5 text-sky-300">/btw 質問内容</code> と送ることもできます。
             </p>
           </div>
         )}
@@ -189,6 +190,8 @@ export function SideChatPanel({
           }
 
           if (msg.role === "tool_end") {
+            const toolLabel = formatToolLabelJa(msg.toolName || "tool");
+            const toolSummary = formatToolSummaryJa(msg.toolName || "tool", msg.toolSummary);
             return (
               <details
                 key={msg.id}
@@ -205,9 +208,9 @@ export function SideChatPanel({
                     <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
                   )}
                   <span className="truncate">
-                    参照: <code>{msg.toolName || "tool"}</code>
-                    {msg.toolSummary && (
-                      <code className="ml-1 font-normal text-slate-400">{msg.toolSummary}</code>
+                    <span>{toolLabel}</span>
+                    {toolSummary && (
+                      <span className="ml-1.5 font-normal text-slate-400">{toolSummary}</span>
                     )}
                   </span>
                 </summary>
@@ -243,7 +246,7 @@ export function SideChatPanel({
                   <summary className="flex cursor-pointer list-none items-center justify-between gap-1 text-violet-300 select-none">
                     <span className="inline-flex items-center gap-1 font-medium">
                       <Brain className="h-2.5 w-2.5 text-violet-400" />
-                      思考プロセス ({msg.thinking.length.toLocaleString()} 文字)
+                      思考プロセス
                     </span>
                     <span className="text-violet-400 group-open/st:hidden">表示 ▾</span>
                     <span className="hidden text-violet-400 group-open/st:inline">閉じる ▴</span>
@@ -311,7 +314,7 @@ export function SideChatPanel({
               <button
                 type="button"
                 onClick={() => void handleAbort()}
-                title="サイドチャットのみ停止"
+                title="サブ質問を停止"
                 className="flex h-7 w-7 items-center justify-center rounded-lg border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
               >
                 <Square className="h-3 w-3" />
@@ -320,8 +323,8 @@ export function SideChatPanel({
             <button
               type="submit"
               disabled={sending || sessionArchived || !input.trim()}
-              title="サイドチャットに送信"
-              aria-label="サイドチャットに送信"
+              title="質問を送信"
+              aria-label="質問を送信"
               className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-600 text-white transition hover:bg-sky-500 disabled:opacity-40"
             >
               <Send className="h-3.5 w-3.5" />

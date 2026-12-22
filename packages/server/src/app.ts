@@ -260,17 +260,41 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
 
   app.get("/auth/callback", async (c) => {
     if (!controlPlane.oidcClient || !controlPlane.oidcAuthProvider) {
-      return c.text("OIDC authentication is not enabled", 400);
+      return c.html(
+        renderLinkPageHtml(
+          "認証設定エラー",
+          `<h1>SSO ログインは有効になっていません</h1>
+           <p>この環境では SSO ログインが設定されていません。</p>
+           <a class="btn" href="/">トップへ戻る</a>`,
+        ),
+        400,
+      );
     }
     const oidcErr = c.req.query("error");
     if (oidcErr) {
       const desc = c.req.query("error_description") ?? oidcErr;
-      return c.text(`SSO login failed: ${desc}`, 401);
+      return c.html(
+        renderLinkPageHtml(
+          "ログイン失敗",
+          `<h1>ログインに失敗しました</h1>
+           <p>認証が完了しませんでした（${escapeHtml(desc)}）。もう一度お試しください。</p>
+           <a class="btn" href="/auth/login">もう一度ログインする</a>`,
+        ),
+        401,
+      );
     }
     const code = c.req.query("code");
     const state = c.req.query("state");
     if (!code || !state) {
-      return c.text("Missing OIDC code or state parameter", 400);
+      return c.html(
+        renderLinkPageHtml(
+          "ログインエラー",
+          `<h1>ログイン情報が不足しています</h1>
+           <p>認証リンクが無効か期限切れです。もう一度ログインし直してください。</p>
+           <a class="btn" href="/auth/login">ログイン画面へ</a>`,
+        ),
+        400,
+      );
     }
 
     const cookies = parseCookieHeader(c.req.header("cookie"));
@@ -315,7 +339,15 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
         allowed: false,
         reason: msg,
       });
-      return c.text(`SSO verification failed: ${msg}`, 401);
+      return c.html(
+        renderLinkPageHtml(
+          "ログイン確認エラー",
+          `<h1>ログインを確認できませんでした</h1>
+           <p>認証の有効期限が切れたか、確認に失敗しました。もう一度お試しください。</p>
+           <a class="btn" href="/auth/login">もう一度ログインする</a>`,
+        ),
+        401,
+      );
     }
   });
 
@@ -352,12 +384,28 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
         const returnTo = `${reqUrl.pathname}${reqUrl.search}`;
         return c.redirect(`/auth/login?returnTo=${encodeURIComponent(returnTo)}`);
       }
-      return c.text("Authentication required", 401);
+      return c.html(
+        renderLinkPageHtml(
+          "ログインが必要です",
+          `<h1>ログインが必要です</h1>
+           <p>プレビューを表示するにはログインしてください。</p>
+           <a class="btn" href="/">kovin を開く</a>`,
+        ),
+        401,
+      );
     }
 
     const port = Number(c.req.param("port"));
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      return c.text("Invalid preview port", 400);
+      return c.html(
+        renderLinkPageHtml(
+          "プレビューエラー",
+          `<h1>プレビューを開けませんでした</h1>
+           <p>指定されたポート番号が正しくありません。</p>
+           <a class="btn" href="/">kovin を開く</a>`,
+        ),
+        400,
+      );
     }
 
     const launchUrl = await controlPlane.createPreviewLaunchUrl(
@@ -401,8 +449,8 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
         renderLinkPageHtml(
           "リンク期限切れ",
           `<h1>連携リンクが無効か期限切れです</h1>
-           <p>有効期限（10 分）が切れたか、すでに使用済みです。Slack で再度 <code>@kovin</code> へメンションして新しいリンクを取得してください。</p>
-           <a class="btn" href="/">kovin Web UI を開く</a>`,
+           <p>有効期限（10 分）が切れたか、すでに使用済みです。Slack からもう一度メッセージを送って新しいリンクを取得してください。</p>
+           <a class="btn" href="/">kovin を開く</a>`,
         ),
         400,
       );
@@ -428,22 +476,22 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     return c.html(
       renderLinkPageHtml(
         "Slack アカウント連携の確認",
-        `<h1>Slack ↔ SSO アカウント連携</h1>
-         <p>以下の Slack アカウントを、現在ログイン中の SSO アカウントに紐づけます。心当たりのないリンクの場合は連携しないでください。</p>
+        `<h1>Slack アカウント連携</h1>
+         <p>以下の Slack アカウントを、現在ログイン中のアカウントに紐づけます。心当たりのないリンクの場合は連携しないでください。</p>
          <div class="box">
-           <div class="row"><span class="label">Slack ユーザー</span><span class="val">${escapeHtml(pending.slackUserName)} (${escapeHtml(pending.slackUserId)})</span></div>
-           <div class="row"><span class="label">SSO アカウント</span><span class="val">${escapeHtml(actor.name)}${session?.email ? ` (${escapeHtml(session.email)})` : ""}</span></div>
+           <div class="row"><span class="label">Slack ユーザー</span><span class="val">${escapeHtml(pending.slackUserName)}</span></div>
+           <div class="row"><span class="label">ログイン中のアカウント</span><span class="val">${escapeHtml(actor.name)}${session?.email ? ` (${escapeHtml(session.email)})` : ""}</span></div>
            <div class="row"><span class="label">付与される区分</span><span class="val">${escapeHtml(classLabels)}</span></div>
            <div class="prompt">保留中の指示: ${escapeHtml(promptPreview)}</div>
          </div>
          <form method="POST" action="/auth/link-slack">
            <input type="hidden" name="token" value="${escapeHtml(token)}" />
            <input type="hidden" name="csrf" value="${escapeHtml(csrf)}" />
-           <button type="submit" class="btn">この SSO アカウントと連携して開始する</button>
+           <button type="submit" class="btn">このアカウントと連携して開始する</button>
          </form>
          ${
            controlPlane.authProvider.name === "oidc"
-             ? `<a class="sublink" href="/auth/logout">別の SSO アカウントでログインし直す</a>`
+             ? `<a class="sublink" href="/auth/logout">別のアカウントでログインし直す</a>`
              : ""
          }`,
       ),
@@ -461,7 +509,7 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     });
     if (!actor) {
       return c.html(
-        renderLinkPageHtml("認証エラー", "<h1>SSO ログインが必要です</h1>"),
+        renderLinkPageHtml("認証エラー", "<h1>ログインが必要です</h1>"),
         401,
       );
     }
@@ -476,7 +524,7 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     if (!csrf || !expectedCsrf || csrf !== expectedCsrf) {
       return c.html(
         renderLinkPageHtml(
-          "CSRF 検証エラー",
+          "確認エラー",
           "<h1>確認セッションが無効です</h1><p>Slack の連携リンクをもう一度開き直してください。</p>",
         ),
         403,
@@ -486,7 +534,7 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const session = controlPlane.oidcAuthProvider?.resolveSession(headers.cookie);
     const { link, sessionId } = await controlPlane.completeSlackLink(actor, session?.email, token);
     const nextHref = sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : "/";
-    const nextLabel = sessionId ? "開始されたセッションを開く" : "kovin Web UI を開く";
+    const nextLabel = sessionId ? "開始されたセッションを開く" : "kovin を開く";
 
     return c.html(
       renderLinkPageHtml(
