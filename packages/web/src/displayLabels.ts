@@ -12,6 +12,7 @@ const TOOL_LABELS_JA: Record<string, string> = {
   optchat_search: "過去の記憶を検索",
   optchat_zoom: "過去のやり取りを参照",
   manage_my_routines: "定期チェック・リマインダーを更新",
+  manage_personal_memory: "パーソナル記憶を更新",
   list_past_sessions: "過去のセッション一覧を確認",
   search_past_sessions: "過去のセッションを検索",
   read_session_transcript: "過去のセッションを参照",
@@ -59,6 +60,14 @@ export function formatToolSummaryJa(rawName?: string, rawSummary?: string): stri
       .replace(/\bjob_[a-f0-9]+\b/gi, "")
       .trim();
   }
+  if (rawName === "manage_personal_memory") {
+    return summary
+      .replace(/^list\b:?\s*/i, "一覧を確認")
+      .replace(/^upsert:\s*/i, "記録: ")
+      .replace(/^delete:\s*/i, "削除: ")
+      .replace(/\bmem_[a-f0-9]+\b/gi, "")
+      .trim();
+  }
   return summary
     .replace(/\s*\((read-only|write|errors-only[^)]*|offset=\d+[^)]*)\)/gi, "")
     .replace(/\bref:\s*references\//gi, "")
@@ -84,6 +93,8 @@ const AUDIT_ACTION_LABELS_JA: Record<string, string> = {
   "schedule.run": "ルーティン実行",
   "schedule.slack_post": "Slack 投稿",
   "schedule.slack_guard": "Slack チャンネル制限",
+  "personal_memory.upsert": "パーソナル記憶の更新",
+  "personal_memory.delete": "パーソナル記憶の削除",
   "auth.oidc_login": "ログイン",
   "auth.slack_link": "Slack 連携",
 };

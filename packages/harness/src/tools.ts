@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { num, obj, opt, str, unsafe } from "@earendil-works/pi-schema";
 import {
+  PERSONAL_MEMORY_CATEGORIES,
   buildKovinUiPromptSection,
   formatJobScheduleLabelJa,
   normalizeAndValidateKovinUiSpec,
@@ -15,6 +16,8 @@ import {
   type McpToolDescriptor,
   type OptChatSearchHit,
   type OptChatZoomResult,
+  type PersonalMemoryCategory,
+  type PersonalMemoryRecord,
   type SandboxProvider,
   type ScheduledJobRecord,
   type ScheduledJobScheduleKind,
@@ -54,6 +57,23 @@ export interface ManageMyRoutinesActionResult {
   job?: ScheduledJobRecord;
   deleted?: boolean;
   deletedJobName?: string;
+}
+
+export interface ManagePersonalMemoryActionInput {
+  action: "list" | "upsert" | "delete";
+  id?: string;
+  category?: PersonalMemoryCategory;
+  key?: string;
+  content?: string;
+}
+
+export interface ManagePersonalMemoryActionResult {
+  action: "list" | "upsert" | "delete";
+  memories?: PersonalMemoryRecord[];
+  memory?: PersonalMemoryRecord;
+  created?: boolean;
+  deleted?: boolean;
+  deletedMemory?: PersonalMemoryRecord;
 }
 
 export interface KovinToolCallbacks {
@@ -130,6 +150,10 @@ export interface KovinToolCallbacks {
     onlyErrors?: boolean;
     limit?: number;
   }): Promise<SessionSearchHit[]> | SessionSearchHit[];
+  getPersonalMemoryPrompt?(): string | undefined;
+  onManagePersonalMemory?(
+    input: ManagePersonalMemoryActionInput,
+  ): Promise<ManagePersonalMemoryActionResult> | ManagePersonalMemoryActionResult;
   getOptChatMemoryPrompt?(): string | undefined;
   onOptChatZoom?(params: { startSeq: number; endSeq: number }): OptChatZoomResult;
   onOptChatSearch?(params: { query: string; limit?: number }): OptChatSearchHit[];
@@ -382,6 +406,37 @@ const manageMyRoutinesParams = obj({
   ),
 });
 
+const managePersonalMemoryParams = obj({
+  action: str({
+    description:
+      "Action to perform: 'list' (inspect saved personal memories), 'upsert' (save a new item or update an existing item by id or matching category+key), or 'delete' (remove an obsolete/completed item by id or key).",
+  }),
+  id: opt(
+    str({
+      description:
+        "Existing memory ID (e.g. 'mem_...') when updating or deleting a specific entry.",
+    }),
+  ),
+  category: opt(
+    str({
+      description:
+        "Category of the personal memory: 'preference' (好み・回答スタイル・開発方針), 'responsibility' (担当領域・よく触るリポ・役割), 'task' (進行中タスク・課題), or 'note' (その他メモ). Required for action='upsert'.",
+    }),
+  ),
+  key: opt(
+    str({
+      description:
+        "Short, stable topic title (max 80 chars, e.g. '回答スタイル', '担当リポジトリ', 'PR #142 対応'). Used to update existing items without creating duplicates.",
+    }),
+  ),
+  content: opt(
+    str({
+      description:
+        "Concise factual detail to remember (max 500 chars). Required for action='upsert'. Never store secrets, tokens, or passwords.",
+    }),
+  ),
+});
+
 async function readMarkdownTreeFromSandbox(
   sandboxProvider: SandboxProvider,
   sandboxId: string,
@@ -508,6 +563,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
 
     const allowedRepos = callbacks.getAllowedRepos();
     const allowedDomains = callbacks.getAllowedConnectDomains?.() ?? [];
+    const personalMemoryPrompt = callbacks.getPersonalMemoryPrompt?.();
     const optChatMemoryPrompt = callbacks.getOptChatMemoryPrompt?.();
     const repoLine = session.repo
       ? `- Pre-cloned Repository: ${session.repo} (base branch: ${session.baseBranch}) in /workspace`
@@ -572,6 +628,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
       "- **No Secret Leakage**: Never log, print, or commit tokens, cookies, OAuth credentials, or sensitive headers into stdout, artifacts, PR descriptions, or error messages.",
       "- **Safe Shell & File Operations**: Always quote paths, validate inputs, and stay within the assigned session workspace.",
       ...(callbacks.onRenderUi ? [buildKovinUiPromptSection()] : []),
+      ...(personalMemoryPrompt ? ["", personalMemoryPrompt] : []),
       ...(optChatMemoryPrompt ? ["", optChatMemoryPrompt] : []),
     ].join("\n");
   });
@@ -1690,6 +1747,158 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     },
   });
 
+  const formatPersonalMemoryLine = (mem: PersonalMemoryRecord): string => {
+    const catLabel =
+      mem.category === "preference"
+        ? "好み"
+        : mem.category === "responsibility"
+          ? "担当"
+          : mem.category === "task"
+            ? "進行中"
+            : "メモ";
+    return `- [${mem.id}] (${catLabel}) **${mem.key}**: ${mem.content}`;
+  };
+
+  const managePersonalMemoryTool = defineTool({
+    name: "manage_personal_memory",
+    description:
+      "List, save/update ('upsert'), or delete persistent personal memory items (preferences, areas of responsibility, ongoing tasks, notes) scoped strictly to this user's personal sessions.",
+    parameters: managePersonalMemoryParams,
+    async execute(args) {
+      if (!callbacks.onManagePersonalMemory) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: "manage_personal_memory is only available inside personal sessions.",
+            },
+          ],
+          isError: true,
+        };
+      }
+      const actionRaw = args.action.trim().toLowerCase();
+      if (actionRaw !== "list" && actionRaw !== "upsert" && actionRaw !== "delete") {
+        return {
+          output: [
+            {
+              type: "text",
+              text: `Invalid action "${args.action}". Must be one of: list, upsert, delete.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      if (actionRaw !== "list" && callbacks.isProactiveTurn?.()) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: "Security guard: creating, updating, or deleting personal memory is disabled during automated background check turns. Propose the memory update to the user instead.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const rawCategory = args.category?.trim().toLowerCase();
+      let category: PersonalMemoryCategory | undefined;
+      if (rawCategory) {
+        if ((PERSONAL_MEMORY_CATEGORIES as readonly string[]).includes(rawCategory)) {
+          category = rawCategory as PersonalMemoryCategory;
+        } else {
+          return {
+            output: [
+              {
+                type: "text",
+                text: `Invalid category "${args.category}". Must be one of: ${PERSONAL_MEMORY_CATEGORIES.join(", ")}.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      try {
+        const res = await callbacks.onManagePersonalMemory({
+          action: actionRaw,
+          id: args.id?.trim() || undefined,
+          category,
+          key: args.key,
+          content: args.content,
+        });
+
+        if (res.action === "list") {
+          const items = res.memories ?? [];
+          if (items.length === 0) {
+            return {
+              output: [{ type: "text", text: "現在保存されているパーソナル記憶はありません。" }],
+              details: { action: "list", count: 0, id: "" },
+            };
+          }
+          return {
+            output: [
+              {
+                type: "text",
+                text: `保存されているパーソナル記憶 (${items.length}件):\n${items.map(formatPersonalMemoryLine).join("\n")}`,
+              },
+            ],
+            details: { action: "list", count: items.length, id: "" },
+          };
+        }
+
+        if (res.action === "upsert" && res.memory) {
+          return {
+            output: [
+              {
+                type: "text",
+                text: `${res.created ? "記憶しました" : "更新しました"}:\n${formatPersonalMemoryLine(res.memory)}`,
+              },
+            ],
+            details: {
+              action: "upsert",
+              count: 1,
+              id: res.memory.id,
+            },
+          };
+        }
+
+        if (res.action === "delete") {
+          return {
+            output: [
+              {
+                type: "text",
+                text: res.deleted
+                  ? `削除しました: ${res.deletedMemory ? `${res.deletedMemory.key} (${res.deletedMemory.id})` : args.id ?? args.key ?? ""}`
+                  : "対象のパーソナル記憶が見つかりませんでした。",
+              },
+            ],
+            details: {
+              action: "delete",
+              count: res.deleted ? 1 : 0,
+              id: res.deletedMemory?.id ?? args.id ?? "",
+            },
+          };
+        }
+
+        return {
+          output: [{ type: "text", text: "完了しました。" }],
+          details: { action: res.action, count: 0, id: "" },
+        };
+      } catch (err) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: err instanceof Error ? err.message : String(err),
+            },
+          ],
+          isError: true,
+        };
+      }
+    },
+  });
+
   const tools: ToolRegistration<any>[] = [
     bashTool,
     readFileTool,
@@ -1697,6 +1906,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     editFileTool,
     listFilesTool,
     loadSkillTool,
+    ...(callbacks.onManagePersonalMemory ? [managePersonalMemoryTool] : []),
     ...(callbacks.onOptChatZoom ? [optChatZoomTool] : []),
     ...(callbacks.onOptChatSearch ? [optChatSearchTool] : []),
     ...(callbacks.onManageMyRoutines ? [manageMyRoutinesTool] : []),

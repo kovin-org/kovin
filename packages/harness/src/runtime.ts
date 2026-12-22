@@ -76,7 +76,7 @@ function buildProactivePromptWrapper(prompt: string, proactive: ProactiveTurnOpt
     return [
       `[Proactive Heartbeat Check — Routine: "${proactive.jobName}"]`,
       "You are running a scheduled background heartbeat inside the user's personal OptChat session.",
-      "- Inspect your OptChat memory and the requested sources/tools thoroughly.",
+      "- Inspect the user's Personal Memory (preferences, responsibilities, ongoing tasks), OptChat history, and the requested sources/tools thoroughly.",
       "- If there is NOTHING genuinely important, urgent, failed, or actionable to report right now, do NOT call `render_ui` and reply with ONLY the exact token `[NO_NOTIFY]` (no explanation, no greeting).",
       "- If there IS something worth notifying the user about (an issue, PR/CI failure, pending item, or concrete proactive proposal), present a concise Japanese briefing and—when proposing an action—use `render_ui` with clear approval buttons (`awaitResponse: \"true\"`).",
       "",
@@ -87,7 +87,7 @@ function buildProactivePromptWrapper(prompt: string, proactive: ProactiveTurnOpt
   return [
     `[Proactive Briefing — Routine: "${proactive.jobName}"]`,
     "You are running a scheduled proactive briefing inside the user's personal OptChat session.",
-    "- Synthesize the user's OptChat memory (pending notes, recent decisions) together with the requested checks into a clear, concise Japanese briefing.",
+    "- Synthesize the user's Personal Memory (preferences, responsibilities, ongoing tasks) and OptChat history together with the requested checks into a clear, concise Japanese briefing.",
     "- Use `render_ui` when structured summary cards, tables, or approval buttons (`awaitResponse: \"true\"`) make the briefing easier to act on.",
     "",
     "---",
@@ -135,6 +135,8 @@ import {
   loadMergedSkillBundleFromSandbox,
   type ManageMyRoutinesActionInput,
   type ManageMyRoutinesActionResult,
+  type ManagePersonalMemoryActionInput,
+  type ManagePersonalMemoryActionResult,
 } from "./tools.js";
 import { resolveModelContextWindow } from "./models.js";
 
@@ -215,6 +217,11 @@ export interface KovinHarnessRuntimeOptions {
     sessionId: string,
     input: ManageMyRoutinesActionInput,
   ): Promise<ManageMyRoutinesActionResult>;
+  getPersonalMemoryPrompt?(sessionId: string): string | undefined;
+  managePersonalMemory?(
+    sessionId: string,
+    input: ManagePersonalMemoryActionInput,
+  ): Promise<ManagePersonalMemoryActionResult> | ManagePersonalMemoryActionResult;
   summarizeOptChatPair?(params: {
     sessionId: string;
     level: number;
@@ -395,6 +402,15 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
             : "";
     return label ? `${record.action}: ${label}` : record.action;
   }
+  if (name === "manage_personal_memory" && typeof record.action === "string") {
+    const label =
+      typeof record.key === "string" && record.key.trim()
+        ? clip(record.key.trim(), 48)
+        : typeof record.id === "string" && record.id.trim()
+          ? record.id.trim()
+          : "";
+    return label ? `${record.action}: ${label}` : record.action;
+  }
   if (name.startsWith("mcp__")) {
     for (const key of ["query", "libraryName", "libraryId", "topic", "url", "path", "id", "title", "name"]) {
       if (typeof record[key] === "string" && record[key].trim()) {
@@ -572,6 +588,23 @@ export class KovinHarnessRuntime {
       onSearchPastSessions: this.options.searchPastSessions
         ? (params) => this.options.searchPastSessions!(sessionId, params)
         : undefined,
+      ...(session.visibility === "personal"
+        ? {
+            ...(this.options.getPersonalMemoryPrompt
+              ? {
+                  getPersonalMemoryPrompt: () =>
+                    this.options.getPersonalMemoryPrompt!(sessionId),
+                }
+              : {}),
+            ...(this.options.managePersonalMemory
+              ? {
+                  onManagePersonalMemory: (input) =>
+                    this.options.managePersonalMemory!(sessionId, input),
+                  isProactiveTurn: () => Boolean(this.managed.get(sessionId)?.activeProactive),
+                }
+              : {}),
+          }
+        : {}),
       ...(session.sessionMode === "optchat"
         ? {
             getOptChatMemoryPrompt: () =>

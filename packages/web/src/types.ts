@@ -153,12 +153,26 @@ export interface OptChatFrontierItem {
   source?: OptChatEntrySource;
 }
 
+export type PersonalMemoryCategory = "preference" | "responsibility" | "task" | "note";
+
+export interface PersonalMemoryRecord {
+  id: string;
+  ownerId: string;
+  classification: string;
+  category: PersonalMemoryCategory;
+  key: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface OptChatMemorySnapshot {
   totalEntries: number;
   totalNodes: number;
   recentWindow: number;
   frontier: OptChatFrontierItem[];
   recentEntries: OptChatEntryRecord[];
+  personalMemories?: PersonalMemoryRecord[];
 }
 
 export interface OptChatZoomResult {

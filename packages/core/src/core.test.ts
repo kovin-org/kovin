@@ -17,6 +17,7 @@ import {
   formatCronHumanJa,
   formatJobScheduleLabelJa,
   formatOptChatFrontierPrompt,
+  formatPersonalMemoryPrompt,
   hashProxyToken,
   isSilentNoNotifyText,
   kovinUiCatalog,
@@ -1142,5 +1143,122 @@ describe("@json-render/core UI catalog & validation", () => {
         timezone: "Asia/Tokyo",
       }),
     ).toContain("1回のみ");
+  });
+
+  it("persists structured personal memories with natural upsert, proxy redaction, owner isolation, classification dominance, and prompt formatting", () => {
+    const store = new KovinStore(":memory:");
+    try {
+      // 1. PolicyEngine classification dominance helper
+      expect(engine.listReadableClassifications("partner").sort()).toEqual(["partner", "public"]);
+      expect(engine.listReadableClassifications("employee").sort()).toEqual([
+        "employee",
+        "partner",
+        "public",
+      ]);
+
+      // 2. Save preference, responsibility, and task with proxy token redaction
+      const rawToken = "tok_secret_personal_1234567890abcdef";
+      const pref = store.upsertPersonalMemory({
+        ownerId: "user-emp",
+        classification: "employee",
+        category: "preference",
+        key: "回答スタイル",
+        content: `結論から箇条書きで答える (https://kovin:${rawToken}@proxy.local/s/${rawToken}/github)`,
+      });
+      expect(pref.created).toBe(true);
+      expect(pref.record.content).not.toContain(rawToken);
+      expect(pref.record.content).toContain("[REDACTED]");
+
+      const resp = store.upsertPersonalMemory({
+        ownerId: "user-emp",
+        classification: "employee",
+        category: "responsibility",
+        key: "担当リポジトリ",
+        content: "kovin-org/kovin の認証と Slack 連携",
+      });
+      expect(resp.created).toBe(true);
+
+      const task = store.upsertPersonalMemory({
+        ownerId: "user-emp",
+        classification: "partner",
+        category: "task",
+        key: "PR #142",
+        content: "レビューコメント対応中",
+      });
+      expect(task.created).toBe(true);
+
+      // 3. Natural case-insensitive upsert updates existing row instead of duplicating
+      const updatedTask = store.upsertPersonalMemory({
+        ownerId: "user-emp",
+        classification: "partner",
+        category: "task",
+        key: "pr #142",
+        content: "テスト追加完了、マージ待ち",
+      });
+      expect(updatedTask.created).toBe(false);
+      expect(updatedTask.record.id).toBe(task.record.id);
+      expect(store.listPersonalMemories("user-emp")).toHaveLength(3);
+
+      // 4. Classification dominance: partner-level read/write cannot see, overwrite, or delete employee memory
+      const partnerVisible = store.listPersonalMemories(
+        "user-emp",
+        engine.listReadableClassifications("partner"),
+      );
+      expect(partnerVisible.map((m) => m.id)).toEqual([task.record.id]);
+      expect(() =>
+        store.upsertPersonalMemory({
+          ownerId: "user-emp",
+          classification: "partner",
+          category: "preference",
+          key: "回答スタイル",
+          content: "上書き試行",
+          allowedClassifications: engine.listReadableClassifications("partner"),
+        }),
+      ).toThrow();
+      expect(() =>
+        store.deletePersonalMemory(
+          "user-emp",
+          { id: pref.record.id },
+          engine.listReadableClassifications("partner"),
+        ),
+      ).toThrow();
+
+      // 5. Strict owner isolation: another user cannot list, update, or delete user-emp's memories
+      expect(store.listPersonalMemories("user-partner")).toEqual([]);
+      expect(() =>
+        store.upsertPersonalMemory({
+          id: pref.record.id,
+          ownerId: "user-partner",
+          classification: "partner",
+          category: "preference",
+          key: "hijack",
+          content: "hijack",
+        }),
+      ).toThrow();
+      expect(store.deletePersonalMemory("user-partner", { id: pref.record.id }).deleted).toBe(
+        false,
+      );
+
+      // 6. Prompt formatting includes grouped items + IDs + security boundaries
+      const prompt = formatPersonalMemoryPrompt(store.listPersonalMemories("user-emp"));
+      expect(prompt).toContain("好み・スタイル (preference)");
+      expect(prompt).toContain("担当領域・よく触るリポ (responsibility)");
+      expect(prompt).toContain("進行中タスク・課題 (task)");
+      expect(prompt).toContain(pref.record.id);
+      expect(prompt).toContain("担当リポジトリ");
+      expect(prompt).toContain("テスト追加完了、マージ待ち");
+      expect(prompt).toContain("manage_personal_memory");
+
+      // 7. Delete by key removes completed task cleanly
+      const delRes = store.deletePersonalMemory("user-emp", {
+        category: "task",
+        key: "PR #142",
+      });
+      expect(delRes.deleted).toBe(true);
+      expect(delRes.deletedRecord?.id).toBe(task.record.id);
+      expect(store.listPersonalMemories("user-emp")).toHaveLength(2);
+    } finally {
+      store.close();
+    }
   });
 });

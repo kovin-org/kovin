@@ -8,6 +8,7 @@ import {
   KovinStore,
   OidcSessionAuthProvider,
   PolicyEngine,
+  formatPersonalMemoryPrompt,
   hashProxyToken,
   isValidRepoSlug,
   loadConfig,
@@ -59,6 +60,8 @@ import {
   validateModelSelection,
   type ManageMyRoutinesActionInput,
   type ManageMyRoutinesActionResult,
+  type ManagePersonalMemoryActionInput,
+  type ManagePersonalMemoryActionResult,
   type ProactiveTurnOptions,
   type SubmitFileInput,
   type SubmitImageInput,
@@ -541,6 +544,9 @@ export class KovinControlPlane {
         this.readSessionTranscriptForSession(sessionId, params),
       searchPastSessions: (sessionId, params) => this.searchPastSessionsForSession(sessionId, params),
       manageMyRoutines: (sessionId, input) => this.manageMyRoutinesForSession(sessionId, input),
+      getPersonalMemoryPrompt: (sessionId) => this.getPersonalMemoryPromptForSession(sessionId),
+      managePersonalMemory: (sessionId, input) =>
+        this.managePersonalMemoryForSession(sessionId, input),
       summarizeOptChatPair: async ({ level, startSeq, endSeq, leftSummary, rightSummary }) => {
         const providerId = this.config.llm.subagentProvider || this.config.llm.defaultProvider;
         const modelId = this.config.llm.subagentModel || this.config.llm.defaultModel;
@@ -1800,12 +1806,26 @@ export class KovinControlPlane {
     return this.store.getSession(session.id)!;
   }
 
+  private buildOptChatMemorySnapshotForSession(session: SessionRecord): OptChatMemorySnapshot {
+    const snapshot = this.store.getOptChatMemorySnapshot(session.id);
+    if (session.visibility !== "personal") {
+      return snapshot;
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+    return {
+      ...snapshot,
+      personalMemories: this.store.listPersonalMemories(session.ownerId, readableClassifications),
+    };
+  }
+
   getOptChatMemory(actor: Actor, sessionId: string): OptChatMemorySnapshot {
     const session = this.requireViewAccess(actor, sessionId);
     if (session.sessionMode !== "optchat") {
       throw new BadRequestError("Session is not in OptChat single-session mode.");
     }
-    return this.store.getOptChatMemorySnapshot(sessionId);
+    return this.buildOptChatMemorySnapshotForSession(session);
   }
 
   zoomOptChatMemory(
@@ -1889,7 +1909,7 @@ export class KovinControlPlane {
       forkChildren,
       sideChat: this.buildSideChatSnapshot(session),
       ...(session.sessionMode === "optchat"
-        ? { optChatMemory: this.store.getOptChatMemorySnapshot(sessionId) }
+        ? { optChatMemory: this.buildOptChatMemorySnapshotForSession(session) }
         : {}),
       supportedThinkingLevels: resolveSupportedThinkingLevels(
         this.models,
@@ -3549,6 +3569,130 @@ export class KovinControlPlane {
     const res = this.deleteScheduledJob(ownerActor, jobId);
     emitSchedulesUpdated("delete", jobId);
     return { action: "delete", deleted: res.deleted, deletedJobName: existing.name };
+  }
+
+  /**
+   * Build always-on personal memory prompt section for a personal session.
+   * Strictly fail-closed: returns `undefined` for team sessions and filters memories
+   * by classification dominance (`item.classification.level <= session.classification.level`).
+   */
+  getPersonalMemoryPromptForSession(sessionId: string): string | undefined {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.visibility !== "personal") {
+      return undefined;
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+    const memories = this.store.listPersonalMemories(session.ownerId, readableClassifications);
+    return formatPersonalMemoryPrompt(memories, { canEdit: true });
+  }
+
+  /**
+   * Host-side tool handler for `manage_personal_memory` inside a user's personal session.
+   * Enforces strict owner-only personal isolation and classification dominance.
+   */
+  managePersonalMemoryForSession(
+    sessionId: string,
+    input: ManagePersonalMemoryActionInput,
+  ): ManagePersonalMemoryActionResult {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.visibility !== "personal") {
+      throw new PolicyDeniedError(
+        "manage_personal_memory は個人セッション内でのみ使用できます。",
+      );
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+
+    const emitMemoryUpdated = () => {
+      const now = new Date().toISOString();
+      const targetIds = new Set<string>([sessionId]);
+      const optChat = this.store.findOptChatSessionForOwner(session.ownerId);
+      if (optChat) targetIds.add(optChat.id);
+      for (const targetSessionId of targetIds) {
+        this.broadcast(targetSessionId, {
+          id: `pmem_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+          sessionId: targetSessionId,
+          seq: -1,
+          kind: "optchat_memory",
+          payload: { personalMemoryUpdated: true },
+          createdAt: now,
+        });
+      }
+    };
+
+    if (input.action === "list") {
+      const memories = this.store.listPersonalMemories(session.ownerId, readableClassifications);
+      return { action: "list", memories };
+    }
+
+    if (input.action === "upsert") {
+      const key = input.key?.trim();
+      const content = input.content?.trim();
+      if (!input.category) {
+        throw new BadRequestError(
+          "カテゴリ（preference / responsibility / task / note）を指定してください。",
+        );
+      }
+      if (!key) {
+        throw new BadRequestError("記憶の項目名（key）を指定してください。");
+      }
+      if (!content) {
+        throw new BadRequestError("記憶の内容（content）を指定してください。");
+      }
+      try {
+        const { record, created } = this.store.upsertPersonalMemory({
+          id: input.id,
+          ownerId: session.ownerId,
+          classification: session.classification,
+          category: input.category,
+          key,
+          content,
+          allowedClassifications: readableClassifications,
+        });
+        this.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: session.ownerId,
+          action: "personal_memory.upsert",
+          target: `[${record.category}] ${record.key}`,
+          allowed: true,
+          reason: created ? `Created ${record.id}` : `Updated ${record.id}`,
+        });
+        emitMemoryUpdated();
+        return { action: "upsert", memory: record, created };
+      } catch (err) {
+        throw new BadRequestError(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    const targetId = input.id?.trim();
+    const targetKey = input.key?.trim();
+    if (!targetId && !targetKey) {
+      throw new BadRequestError("削除する記憶の id または key を指定してください。");
+    }
+    try {
+      const { deleted, deletedRecord } = this.store.deletePersonalMemory(
+        session.ownerId,
+        { id: targetId, category: input.category, key: targetKey },
+        readableClassifications,
+      );
+      if (deleted && deletedRecord) {
+        this.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: session.ownerId,
+          action: "personal_memory.delete",
+          target: `[${deletedRecord.category}] ${deletedRecord.key}`,
+          allowed: true,
+          reason: `Deleted ${deletedRecord.id}`,
+        });
+        emitMemoryUpdated();
+      }
+      return { action: "delete", deleted, deletedMemory: deletedRecord };
+    } catch (err) {
+      throw new BadRequestError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   deleteScheduledJob(actor: Actor, jobId: string): { deleted: boolean } {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Bookmark,
   ChevronRight,
   MessageSquare,
   RefreshCw,
@@ -18,6 +19,7 @@ import type {
   OptChatMemorySnapshot,
   OptChatSearchHit,
   OptChatZoomResult,
+  PersonalMemoryCategory,
 } from "./types.ts";
 
 interface OptChatMemoryPanelProps {
@@ -85,6 +87,28 @@ function SourceBadge({ source }: { source: "web" | "slack_dm" | "proactive" }) {
   }
   return null;
 }
+
+const PERSONAL_MEMORY_CATEGORY_META: Record<
+  PersonalMemoryCategory,
+  { label: string; badgeCls: string }
+> = {
+  preference: {
+    label: "好み",
+    badgeCls: "bg-indigo-500/15 text-indigo-300",
+  },
+  responsibility: {
+    label: "担当",
+    badgeCls: "bg-emerald-500/15 text-emerald-300",
+  },
+  task: {
+    label: "進行中",
+    badgeCls: "bg-amber-500/15 text-amber-300",
+  },
+  note: {
+    label: "メモ",
+    badgeCls: "bg-slate-700/70 text-slate-300",
+  },
+};
 
 export function OptChatMemoryPanel({
   actorId,
@@ -168,6 +192,7 @@ export function OptChatMemoryPanel({
 
   const currentZoom = zoomStack.length > 0 ? zoomStack[zoomStack.length - 1] : null;
   const totalEntries = memory?.totalEntries ?? 0;
+  const personalMemories = memory?.personalMemories ?? [];
 
   return (
     <div className="space-y-3 text-xs">
@@ -289,6 +314,58 @@ export function OptChatMemoryPanel({
                   </p>
                 </button>
               ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Always-on Structured Personal Memory (Read-Only; edited via chat) */}
+      {!currentZoom && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Bookmark className="h-3.5 w-3.5 text-amber-400" />
+              <span>パーソナル記憶</span>
+              {personalMemories.length > 0 && (
+                <span className="text-[10px] font-normal text-slate-500">
+                  ({personalMemories.length}件)
+                </span>
+              )}
+            </span>
+          </div>
+
+          {personalMemories.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/40 px-3 py-2.5 text-[11px] leading-relaxed text-slate-500">
+              好み・担当領域・進行中タスクをチャットで伝えると、ここに常時記憶されます。
+            </div>
+          ) : (
+            <div className="space-y-1.5 rounded-xl border border-slate-800/90 bg-slate-950/70 p-2.5">
+              {personalMemories.map((item) => {
+                const meta = PERSONAL_MEMORY_CATEGORY_META[item.category] ?? PERSONAL_MEMORY_CATEGORY_META.note;
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-lg border border-slate-800/70 bg-slate-900/70 px-2.5 py-2"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[9px] font-medium ${meta.badgeCls}`}
+                      >
+                        {meta.label}
+                      </span>
+                      <span className="truncate text-[11px] font-medium text-slate-100">
+                        {item.key}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-snug whitespace-pre-wrap text-slate-300">
+                      {item.content}
+                    </p>
+                  </div>
+                );
+              })}
+              <p className="pt-0.5 text-[10px] text-slate-500">
+                追加・変更・削除はチャットでそのまま伝えられます。
+              </p>
             </div>
           )}
         </div>

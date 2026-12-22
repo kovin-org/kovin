@@ -192,12 +192,34 @@ export interface OptChatFrontierItem {
   source?: OptChatEntrySource;
 }
 
+export const PERSONAL_MEMORY_CATEGORIES = [
+  "preference",
+  "responsibility",
+  "task",
+  "note",
+] as const;
+
+export type PersonalMemoryCategory = (typeof PERSONAL_MEMORY_CATEGORIES)[number];
+
+export interface PersonalMemoryRecord {
+  id: string;
+  ownerId: string;
+  classification: ClassificationId;
+  category: PersonalMemoryCategory;
+  key: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface OptChatMemorySnapshot {
   totalEntries: number;
   totalNodes: number;
   recentWindow: number;
   frontier: OptChatFrontierItem[];
   recentEntries: OptChatEntryRecord[];
+  /** Always-on structured personal memory items (preferences, responsibilities, ongoing tasks, notes). */
+  personalMemories?: PersonalMemoryRecord[];
 }
 
 export interface OptChatZoomResult {

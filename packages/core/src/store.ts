@@ -5,14 +5,16 @@ import { DatabaseSync } from "node:sqlite";
 import { hashProxyToken, redactProxyTokens } from "./policy.js";
 import {
   DEFAULT_OPTCHAT_RECENT_WINDOW,
+  MAX_PERSONAL_MEMORIES_PER_OWNER,
   buildFallbackLeafSummary,
   buildOptChatMemorySnapshot,
   resolveOptChatZoom,
 } from "./optchat.js";
-import { THINKING_LEVELS } from "./types.js";
+import { PERSONAL_MEMORY_CATEGORIES, THINKING_LEVELS } from "./types.js";
 import type {
   ArtifactRecord,
   AuditLogRecord,
+  ClassificationId,
   DailyUsagePoint,
   ExternalIdentityLinkRecord,
   ModelUsageBreakdown,
@@ -23,6 +25,8 @@ import type {
   OptChatNodeRecord,
   OptChatSearchHit,
   OptChatZoomResult,
+  PersonalMemoryCategory,
+  PersonalMemoryRecord,
   PreviewRecord,
   PullRequestRecord,
   SandboxStatus,
@@ -319,6 +323,20 @@ export class KovinStore {
       );
       CREATE INDEX IF NOT EXISTS idx_optchat_nodes_range
         ON optchat_nodes(session_id, start_seq, end_seq);
+
+      CREATE TABLE IF NOT EXISTS personal_memories (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        classification TEXT NOT NULL,
+        category TEXT NOT NULL,
+        memory_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(owner_id, category, memory_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_personal_memories_owner
+        ON personal_memories(owner_id, category, updated_at);
     `);
 
     // Safe additive schema migrations & plaintext scrubbing for existing databases
@@ -692,6 +710,259 @@ export class KovinStore {
       });
     }
     return hits;
+  }
+
+  private mapPersonalMemory(row: Record<string, unknown>): PersonalMemoryRecord {
+    const rawCat = String(row.category);
+    const category: PersonalMemoryCategory = (
+      PERSONAL_MEMORY_CATEGORIES as readonly string[]
+    ).includes(rawCat)
+      ? (rawCat as PersonalMemoryCategory)
+      : "note";
+    return {
+      id: String(row.id),
+      ownerId: String(row.owner_id),
+      classification: String(row.classification),
+      category,
+      key: String(row.memory_key),
+      content: String(row.content),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listPersonalMemories(
+    ownerId: string,
+    allowedClassifications?: readonly string[],
+  ): PersonalMemoryRecord[] {
+    if (allowedClassifications && allowedClassifications.length === 0) {
+      return [];
+    }
+    const orderClause = `
+      ORDER BY
+        CASE category
+          WHEN 'preference' THEN 1
+          WHEN 'responsibility' THEN 2
+          WHEN 'task' THEN 3
+          ELSE 4
+        END ASC,
+        updated_at DESC
+    `;
+    const rows = allowedClassifications
+      ? (this.db
+          .prepare(
+            `SELECT * FROM personal_memories
+             WHERE owner_id = ?
+               AND classification IN (${allowedClassifications.map(() => "?").join(", ")})
+             ${orderClause}`,
+          )
+          .all(ownerId, ...allowedClassifications) as Record<string, unknown>[])
+      : (this.db
+          .prepare(`SELECT * FROM personal_memories WHERE owner_id = ? ${orderClause}`)
+          .all(ownerId) as Record<string, unknown>[]);
+    return rows.map((r) => this.mapPersonalMemory(r));
+  }
+
+  getPersonalMemory(id: string): PersonalMemoryRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM personal_memories WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapPersonalMemory(row) : undefined;
+  }
+
+  upsertPersonalMemory(input: {
+    id?: string;
+    ownerId: string;
+    classification: ClassificationId;
+    category: PersonalMemoryCategory;
+    key: string;
+    content: string;
+    allowedClassifications?: readonly string[];
+  }): { record: PersonalMemoryRecord; created: boolean } {
+    if (!(PERSONAL_MEMORY_CATEGORIES as readonly string[]).includes(input.category)) {
+      throw new Error(
+        `無効なカテゴリ "${input.category}" です（preference / responsibility / task / note を指定してください）。`,
+      );
+    }
+    const cleanKey = redactProxyTokens(input.key).replace(/\s+/g, " ").trim().slice(0, 80);
+    const cleanContent = redactProxyTokens(input.content).trim().slice(0, 500);
+    if (!cleanKey) {
+      throw new Error("記憶の項目名（key）を指定してください。");
+    }
+    if (!cleanContent) {
+      throw new Error("記憶の内容（content）を指定してください。");
+    }
+
+    const now = new Date().toISOString();
+    const targetId = input.id?.trim();
+
+    if (targetId) {
+      const existingRow = this.db
+        .prepare("SELECT * FROM personal_memories WHERE id = ? AND owner_id = ?")
+        .get(targetId, input.ownerId) as Record<string, unknown> | undefined;
+      if (!existingRow) {
+        throw new Error(`指定された記憶 (${targetId}) が見つかりません。`);
+      }
+      const existing = this.mapPersonalMemory(existingRow);
+      if (
+        input.allowedClassifications &&
+        !input.allowedClassifications.includes(existing.classification)
+      ) {
+        throw new Error("現在の情報区分からはこの記憶を変更できません。");
+      }
+      const conflictRow = this.db
+        .prepare(
+          `SELECT id FROM personal_memories
+           WHERE owner_id = ? AND category = ? AND LOWER(memory_key) = LOWER(?) AND id != ?`,
+        )
+        .get(input.ownerId, input.category, cleanKey, existing.id) as { id?: string } | undefined;
+      if (conflictRow?.id) {
+        throw new Error(
+          `同じカテゴリに「${cleanKey}」(${conflictRow.id}) が既に存在します。そちらを更新するか削除してください。`,
+        );
+      }
+      this.db
+        .prepare(
+          `UPDATE personal_memories
+           SET category = ?, memory_key = ?, content = ?, updated_at = ?
+           WHERE id = ? AND owner_id = ?`,
+        )
+        .run(input.category, cleanKey, cleanContent, now, existing.id, input.ownerId);
+      return {
+        record: {
+          ...existing,
+          category: input.category,
+          key: cleanKey,
+          content: cleanContent,
+          updatedAt: now,
+        },
+        created: false,
+      };
+    }
+
+    // Natural upsert by (owner_id, category, LOWER(memory_key))
+    const matchedRow = this.db
+      .prepare(
+        `SELECT * FROM personal_memories
+         WHERE owner_id = ? AND category = ? AND LOWER(memory_key) = LOWER(?)
+         LIMIT 1`,
+      )
+      .get(input.ownerId, input.category, cleanKey) as Record<string, unknown> | undefined;
+
+    if (matchedRow) {
+      const existing = this.mapPersonalMemory(matchedRow);
+      if (
+        input.allowedClassifications &&
+        !input.allowedClassifications.includes(existing.classification)
+      ) {
+        throw new Error("現在の情報区分からはこの記憶を変更できません。");
+      }
+      this.db
+        .prepare(
+          `UPDATE personal_memories
+           SET memory_key = ?, content = ?, updated_at = ?
+           WHERE id = ? AND owner_id = ?`,
+        )
+        .run(cleanKey, cleanContent, now, existing.id, input.ownerId);
+      return {
+        record: {
+          ...existing,
+          key: cleanKey,
+          content: cleanContent,
+          updatedAt: now,
+        },
+        created: false,
+      };
+    }
+
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM personal_memories WHERE owner_id = ?")
+      .get(input.ownerId) as { cnt?: number } | undefined;
+    if (Number(countRow?.cnt ?? 0) >= MAX_PERSONAL_MEMORIES_PER_OWNER) {
+      throw new Error(
+        `パーソナル記憶の上限（${MAX_PERSONAL_MEMORIES_PER_OWNER}件）に達しています。不要な項目を削除するか既存項目を更新してください。`,
+      );
+    }
+
+    const id = `mem_${crypto.randomBytes(5).toString("hex")}`;
+    this.db
+      .prepare(
+        `INSERT INTO personal_memories (
+           id, owner_id, classification, category, memory_key, content, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.ownerId,
+        input.classification,
+        input.category,
+        cleanKey,
+        cleanContent,
+        now,
+        now,
+      );
+
+    return {
+      record: {
+        id,
+        ownerId: input.ownerId,
+        classification: input.classification,
+        category: input.category,
+        key: cleanKey,
+        content: cleanContent,
+        createdAt: now,
+        updatedAt: now,
+      },
+      created: true,
+    };
+  }
+
+  deletePersonalMemory(
+    ownerId: string,
+    selector: { id?: string; category?: PersonalMemoryCategory; key?: string },
+    allowedClassifications?: readonly string[],
+  ): { deleted: boolean; deletedRecord?: PersonalMemoryRecord } {
+    let row: Record<string, unknown> | undefined;
+    const targetId = selector.id?.trim();
+    const targetKey = selector.key?.trim();
+
+    if (targetId) {
+      row = this.db
+        .prepare("SELECT * FROM personal_memories WHERE id = ? AND owner_id = ?")
+        .get(targetId, ownerId) as Record<string, unknown> | undefined;
+    } else if (targetKey && selector.category) {
+      row = this.db
+        .prepare(
+          `SELECT * FROM personal_memories
+           WHERE owner_id = ? AND category = ? AND LOWER(memory_key) = LOWER(?)
+           LIMIT 1`,
+        )
+        .get(ownerId, selector.category, targetKey) as Record<string, unknown> | undefined;
+    } else if (targetKey) {
+      row = this.db
+        .prepare(
+          `SELECT * FROM personal_memories
+           WHERE owner_id = ? AND LOWER(memory_key) = LOWER(?)
+           LIMIT 1`,
+        )
+        .get(ownerId, targetKey) as Record<string, unknown> | undefined;
+    }
+
+    if (!row) {
+      return { deleted: false };
+    }
+    const existing = this.mapPersonalMemory(row);
+    if (allowedClassifications && !allowedClassifications.includes(existing.classification)) {
+      throw new Error("現在の情報区分からはこの記憶を削除できません。");
+    }
+
+    const res = this.db
+      .prepare("DELETE FROM personal_memories WHERE id = ? AND owner_id = ?")
+      .run(existing.id, ownerId);
+    return {
+      deleted: Number(res.changes ?? 0) > 0,
+      deletedRecord: existing,
+    };
   }
 
   getSession(id: string): SessionRecord | undefined {

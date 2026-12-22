@@ -118,6 +118,18 @@ export class PolicyEngine {
       .sort((a, b) => a.level - b.level);
   }
 
+  /**
+   * Return all classification IDs whose level is <= the given classification's level
+   * (enforces classification dominance for personal memory reads/writes).
+   */
+  listReadableClassifications(classification: ClassificationId): ClassificationId[] {
+    const req = this.classifications[classification];
+    if (!req) return [];
+    return Object.entries(this.classifications)
+      .filter(([, policy]) => policy.level <= req.level)
+      .map(([id]) => id);
+  }
+
   actorHasClassification(actor: Actor, classification: ClassificationId): boolean {
     return actor.classifications.includes(classification);
   }
