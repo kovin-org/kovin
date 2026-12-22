@@ -6,11 +6,17 @@ import { hashProxyToken, redactProxyTokens } from "./policy.js";
 import {
   DEFAULT_OPTCHAT_RECENT_WINDOW,
   MAX_PERSONAL_MEMORIES_PER_OWNER,
+  MAX_PERSONAL_TASKS_PER_OWNER,
   buildFallbackLeafSummary,
   buildOptChatMemorySnapshot,
   resolveOptChatZoom,
 } from "./optchat.js";
-import { PERSONAL_MEMORY_CATEGORIES, THINKING_LEVELS } from "./types.js";
+import { isSafeUiUrl } from "./ui-catalog.js";
+import {
+  PERSONAL_MEMORY_CATEGORIES,
+  PERSONAL_TASK_BUCKETS,
+  THINKING_LEVELS,
+} from "./types.js";
 import type {
   ArtifactRecord,
   AuditLogRecord,
@@ -27,6 +33,9 @@ import type {
   OptChatZoomResult,
   PersonalMemoryCategory,
   PersonalMemoryRecord,
+  PersonalTaskBucket,
+  PersonalTaskRecord,
+  PersonalTaskSource,
   PreviewRecord,
   PullRequestRecord,
   SandboxStatus,
@@ -339,6 +348,26 @@ export class KovinStore {
       );
       CREATE INDEX IF NOT EXISTS idx_personal_memories_owner
         ON personal_memories(owner_id, category, updated_at);
+
+      CREATE TABLE IF NOT EXISTS personal_tasks (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        classification TEXT NOT NULL,
+        bucket TEXT NOT NULL,
+        title TEXT NOT NULL,
+        reason TEXT,
+        repo TEXT,
+        url TEXT,
+        linked_session_id TEXT,
+        source TEXT NOT NULL DEFAULT 'chat',
+        completed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_personal_tasks_owner
+        ON personal_tasks(owner_id, bucket, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_personal_tasks_linked_session
+        ON personal_tasks(linked_session_id);
     `);
 
     // Safe additive schema migrations & plaintext scrubbing for existing databases
@@ -978,6 +1007,339 @@ export class KovinStore {
 
     const res = this.db
       .prepare("DELETE FROM personal_memories WHERE id = ? AND owner_id = ?")
+      .run(existing.id, ownerId);
+    return {
+      deleted: Number(res.changes ?? 0) > 0,
+      deletedRecord: existing,
+    };
+  }
+
+  private mapPersonalTask(row: Record<string, unknown>): PersonalTaskRecord {
+    const rawBucket = String(row.bucket);
+    const bucket: PersonalTaskBucket = (
+      PERSONAL_TASK_BUCKETS as readonly string[]
+    ).includes(rawBucket)
+      ? (rawBucket as PersonalTaskBucket)
+      : "recommended";
+    const rawSource = String(row.source ?? "chat");
+    const source: PersonalTaskSource =
+      rawSource === "proactive" || rawSource === "delegation" ? rawSource : "chat";
+    return {
+      id: String(row.id),
+      ownerId: String(row.owner_id),
+      classification: String(row.classification),
+      bucket,
+      title: String(row.title),
+      reason: row.reason ? String(row.reason) : undefined,
+      repo: row.repo ? String(row.repo) : undefined,
+      url: row.url ? String(row.url) : undefined,
+      linkedSessionId: row.linked_session_id ? String(row.linked_session_id) : undefined,
+      source,
+      completedAt: row.completed_at ? String(row.completed_at) : undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listPersonalTasks(
+    ownerId: string,
+    allowedClassifications?: readonly string[],
+  ): PersonalTaskRecord[] {
+    if (allowedClassifications && allowedClassifications.length === 0) {
+      return [];
+    }
+    const orderClause = `
+      ORDER BY
+        CASE bucket
+          WHEN 'important' THEN 1
+          WHEN 'recommended' THEN 2
+          WHEN 'later' THEN 3
+          ELSE 4
+        END ASC,
+        updated_at DESC
+    `;
+    const rows = allowedClassifications
+      ? (this.db
+          .prepare(
+            `SELECT * FROM personal_tasks
+             WHERE owner_id = ?
+               AND classification IN (${allowedClassifications.map(() => "?").join(", ")})
+             ${orderClause}`,
+          )
+          .all(ownerId, ...allowedClassifications) as Record<string, unknown>[])
+      : (this.db
+          .prepare(`SELECT * FROM personal_tasks WHERE owner_id = ? ${orderClause}`)
+          .all(ownerId) as Record<string, unknown>[]);
+    return rows.map((r) => this.mapPersonalTask(r));
+  }
+
+  getPersonalTask(id: string): PersonalTaskRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM personal_tasks WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapPersonalTask(row) : undefined;
+  }
+
+  findPersonalTasksByLinkedSession(linkedSessionId: string): PersonalTaskRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM personal_tasks WHERE linked_session_id = ?")
+      .all(linkedSessionId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapPersonalTask(r));
+  }
+
+  upsertPersonalTask(input: {
+    id?: string;
+    ownerId: string;
+    classification: ClassificationId;
+    bucket?: PersonalTaskBucket;
+    title?: string;
+    reason?: string | null;
+    repo?: string | null;
+    url?: string | null;
+    linkedSessionId?: string | null;
+    source?: PersonalTaskSource;
+    allowedClassifications?: readonly string[];
+  }): { record: PersonalTaskRecord; created: boolean } {
+    if (
+      input.bucket !== undefined &&
+      !(PERSONAL_TASK_BUCKETS as readonly string[]).includes(input.bucket)
+    ) {
+      throw new Error(
+        `無効な分類 "${input.bucket}" です（important / recommended / later / done を指定してください）。`,
+      );
+    }
+
+    const cleanUrl = (raw?: string | null): string | undefined => {
+      if (!raw) return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      if (!isSafeUiUrl(trimmed)) {
+        throw new Error("無効な URL です（http://, https://, または相対パスのみ指定できます）。");
+      }
+      return trimmed.slice(0, 500);
+    };
+
+    const cleanTitle =
+      input.title !== undefined
+        ? redactProxyTokens(input.title).replace(/\s+/g, " ").trim().slice(0, 120)
+        : undefined;
+    const cleanReason =
+      input.reason === null
+        ? null
+        : input.reason !== undefined
+          ? redactProxyTokens(input.reason).trim().slice(0, 300)
+          : undefined;
+    const cleanRepo =
+      input.repo === null
+        ? null
+        : input.repo !== undefined
+          ? input.repo.trim().slice(0, 120)
+          : undefined;
+    const validatedUrl =
+      input.url === null ? null : input.url !== undefined ? cleanUrl(input.url) : undefined;
+    const cleanLinkedSession =
+      input.linkedSessionId === null
+        ? null
+        : input.linkedSessionId !== undefined
+          ? input.linkedSessionId.trim() || null
+          : undefined;
+
+    const now = new Date().toISOString();
+    const targetId = input.id?.trim();
+
+    let existingRow: Record<string, unknown> | undefined;
+    if (targetId) {
+      existingRow = this.db
+        .prepare("SELECT * FROM personal_tasks WHERE id = ? AND owner_id = ?")
+        .get(targetId, input.ownerId) as Record<string, unknown> | undefined;
+      if (!existingRow) {
+        throw new Error(`指定されたタスク (${targetId}) が見つかりません。`);
+      }
+    } else if (cleanTitle) {
+      existingRow = this.db
+        .prepare(
+          `SELECT * FROM personal_tasks
+           WHERE owner_id = ? AND LOWER(title) = LOWER(?)
+           ORDER BY CASE WHEN bucket = 'done' THEN 1 ELSE 0 END ASC, updated_at DESC
+           LIMIT 1`,
+        )
+        .get(input.ownerId, cleanTitle) as Record<string, unknown> | undefined;
+    }
+
+    if (existingRow) {
+      const existing = this.mapPersonalTask(existingRow);
+      if (
+        input.allowedClassifications &&
+        !input.allowedClassifications.includes(existing.classification)
+      ) {
+        throw new Error("現在の情報区分からはこのタスクを変更できません。");
+      }
+      const nextBucket = input.bucket ?? existing.bucket;
+      const nextTitle = cleanTitle || existing.title;
+      const nextReason =
+        cleanReason === null ? undefined : cleanReason !== undefined ? cleanReason || undefined : existing.reason;
+      const nextRepo =
+        cleanRepo === null ? undefined : cleanRepo !== undefined ? cleanRepo || undefined : existing.repo;
+      const nextUrl =
+        validatedUrl === null
+          ? undefined
+          : validatedUrl !== undefined
+            ? validatedUrl
+            : existing.url;
+      const nextLinkedSession =
+        cleanLinkedSession === null
+          ? undefined
+          : cleanLinkedSession !== undefined
+            ? cleanLinkedSession
+            : existing.linkedSessionId;
+      const nextCompletedAt =
+        nextBucket === "done" ? existing.completedAt ?? now : undefined;
+
+      this.db
+        .prepare(
+          `UPDATE personal_tasks
+           SET bucket = ?, title = ?, reason = ?, repo = ?, url = ?,
+               linked_session_id = ?, completed_at = ?, updated_at = ?
+           WHERE id = ? AND owner_id = ?`,
+        )
+        .run(
+          nextBucket,
+          nextTitle,
+          nextReason ?? null,
+          nextRepo ?? null,
+          nextUrl ?? null,
+          nextLinkedSession ?? null,
+          nextCompletedAt ?? null,
+          now,
+          existing.id,
+          input.ownerId,
+        );
+
+      return {
+        record: {
+          ...existing,
+          bucket: nextBucket,
+          title: nextTitle,
+          reason: nextReason,
+          repo: nextRepo,
+          url: nextUrl,
+          linkedSessionId: nextLinkedSession,
+          completedAt: nextCompletedAt,
+          updatedAt: now,
+        },
+        created: false,
+      };
+    }
+
+    if (!cleanTitle) {
+      throw new Error("タスクのタイトル（title）を指定してください。");
+    }
+
+    const bucket: PersonalTaskBucket = input.bucket ?? "recommended";
+    const source: PersonalTaskSource = input.source ?? "chat";
+
+    // Auto-prune oldest done tasks if at cap
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM personal_tasks WHERE owner_id = ?")
+      .get(input.ownerId) as { cnt?: number } | undefined;
+    if (Number(countRow?.cnt ?? 0) >= MAX_PERSONAL_TASKS_PER_OWNER) {
+      const oldestDone = this.db
+        .prepare(
+          `SELECT id FROM personal_tasks
+           WHERE owner_id = ? AND bucket = 'done'
+           ORDER BY updated_at ASC LIMIT 1`,
+        )
+        .get(input.ownerId) as { id?: string } | undefined;
+      if (oldestDone?.id) {
+        this.db
+          .prepare("DELETE FROM personal_tasks WHERE id = ? AND owner_id = ?")
+          .run(oldestDone.id, input.ownerId);
+      } else {
+        throw new Error(
+          `タスクの上限（${MAX_PERSONAL_TASKS_PER_OWNER}件）に達しています。不要なタスクを削除または完了にしてください。`,
+        );
+      }
+    }
+
+    const id = `tsk_${crypto.randomBytes(5).toString("hex")}`;
+    const completedAt = bucket === "done" ? now : undefined;
+    const reasonVal = cleanReason === null ? undefined : cleanReason || undefined;
+    const repoVal = cleanRepo === null ? undefined : cleanRepo || undefined;
+    const urlVal = validatedUrl === null ? undefined : validatedUrl;
+    const linkedVal = cleanLinkedSession === null ? undefined : cleanLinkedSession;
+
+    this.db
+      .prepare(
+        `INSERT INTO personal_tasks (
+           id, owner_id, classification, bucket, title, reason, repo, url,
+           linked_session_id, source, completed_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.ownerId,
+        input.classification,
+        bucket,
+        cleanTitle,
+        reasonVal ?? null,
+        repoVal ?? null,
+        urlVal ?? null,
+        linkedVal ?? null,
+        source,
+        completedAt ?? null,
+        now,
+        now,
+      );
+
+    return {
+      record: {
+        id,
+        ownerId: input.ownerId,
+        classification: input.classification,
+        bucket,
+        title: cleanTitle,
+        reason: reasonVal,
+        repo: repoVal,
+        url: urlVal,
+        linkedSessionId: linkedVal,
+        source,
+        completedAt,
+        createdAt: now,
+        updatedAt: now,
+      },
+      created: true,
+    };
+  }
+
+  deletePersonalTask(
+    ownerId: string,
+    selector: { id?: string; title?: string },
+    allowedClassifications?: readonly string[],
+  ): { deleted: boolean; deletedRecord?: PersonalTaskRecord } {
+    let row: Record<string, unknown> | undefined;
+    const targetId = selector.id?.trim();
+    const targetTitle = selector.title?.trim();
+
+    if (targetId) {
+      row = this.db
+        .prepare("SELECT * FROM personal_tasks WHERE id = ? AND owner_id = ?")
+        .get(targetId, ownerId) as Record<string, unknown> | undefined;
+    } else if (targetTitle) {
+      row = this.db
+        .prepare(
+          "SELECT * FROM personal_tasks WHERE owner_id = ? AND LOWER(title) = LOWER(?) LIMIT 1",
+        )
+        .get(ownerId, targetTitle) as Record<string, unknown> | undefined;
+    }
+
+    if (!row) return { deleted: false };
+    const existing = this.mapPersonalTask(row);
+    if (allowedClassifications && !allowedClassifications.includes(existing.classification)) {
+      throw new Error("現在の情報区分からはこのタスクを削除できません。");
+    }
+
+    const res = this.db
+      .prepare("DELETE FROM personal_tasks WHERE id = ? AND owner_id = ?")
       .run(existing.id, ownerId);
     return {
       deleted: Number(res.changes ?? 0) > 0,

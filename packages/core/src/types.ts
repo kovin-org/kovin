@@ -99,6 +99,7 @@ export type SessionEventKind =
   | "compaction_status"
   | "optchat_memory"
   | "schedules_updated"
+  | "tasks_updated"
   | "policy_audit"
   | "error";
 
@@ -227,6 +228,33 @@ export interface PersonalMemoryRecord {
   category: PersonalMemoryCategory;
   key: string;
   content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const PERSONAL_TASK_BUCKETS = [
+  "important",
+  "recommended",
+  "later",
+  "done",
+] as const;
+
+export type PersonalTaskBucket = (typeof PERSONAL_TASK_BUCKETS)[number];
+
+export type PersonalTaskSource = "chat" | "proactive" | "delegation";
+
+export interface PersonalTaskRecord {
+  id: string;
+  ownerId: string;
+  classification: ClassificationId;
+  bucket: PersonalTaskBucket;
+  title: string;
+  reason?: string;
+  repo?: string;
+  url?: string;
+  linkedSessionId?: string;
+  source: PersonalTaskSource;
+  completedAt?: string;
   createdAt: string;
   updatedAt: string;
 }

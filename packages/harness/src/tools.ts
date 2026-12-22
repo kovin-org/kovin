@@ -8,6 +8,7 @@ import {
 import { num, obj, opt, str, unsafe } from "@earendil-works/pi-schema";
 import {
   PERSONAL_MEMORY_CATEGORIES,
+  PERSONAL_TASK_BUCKETS,
   buildKovinUiPromptSection,
   formatJobScheduleLabelJa,
   normalizeAndValidateKovinUiSpec,
@@ -18,6 +19,9 @@ import {
   type OptChatZoomResult,
   type PersonalMemoryCategory,
   type PersonalMemoryRecord,
+  type PersonalTaskBucket,
+  type PersonalTaskRecord,
+  type PersonalTaskSource,
   type SandboxProvider,
   type ScheduledJobRecord,
   type ScheduledJobScheduleKind,
@@ -76,6 +80,26 @@ export interface ManagePersonalMemoryActionResult {
   deletedMemory?: PersonalMemoryRecord;
 }
 
+export interface ManageMyTasksActionInput {
+  action: "list" | "upsert" | "delete";
+  id?: string;
+  bucket?: PersonalTaskBucket;
+  title?: string;
+  reason?: string;
+  repo?: string;
+  url?: string;
+  source?: PersonalTaskSource;
+}
+
+export interface ManageMyTasksActionResult {
+  action: "list" | "upsert" | "delete";
+  tasks?: PersonalTaskRecord[];
+  task?: PersonalTaskRecord;
+  created?: boolean;
+  deleted?: boolean;
+  deletedTask?: PersonalTaskRecord;
+}
+
 export interface DelegatedTaskStatusView {
   sessionId: string;
   title: string;
@@ -100,6 +124,7 @@ export interface DelegateBackgroundTaskActionInput {
   baseBranch?: string;
   sandboxImage?: "base" | "browser";
   sessionId?: string;
+  taskId?: string;
 }
 
 export interface DelegateBackgroundTaskActionResult {
@@ -186,6 +211,10 @@ export interface KovinToolCallbacks {
   onManagePersonalMemory?(
     input: ManagePersonalMemoryActionInput,
   ): Promise<ManagePersonalMemoryActionResult> | ManagePersonalMemoryActionResult;
+  getPersonalTasksPrompt?(): string | undefined;
+  onManageMyTasks?(
+    input: ManageMyTasksActionInput,
+  ): Promise<ManageMyTasksActionResult> | ManageMyTasksActionResult;
   getOptChatMemoryPrompt?(): string | undefined;
   onOptChatZoom?(params: { startSeq: number; endSeq: number }): OptChatZoomResult;
   onOptChatSearch?(params: { query: string; limit?: number }): OptChatSearchHit[];
@@ -511,6 +540,40 @@ const delegateBackgroundTaskParams = obj({
       description: "Target delegated child session ID (required for action='status').",
     }),
   ),
+  taskId: opt(
+    str({
+      description:
+        "Optional personal task ID (e.g. 'tsk_...') from the task board to link to this background job so completion automatically marks the task done.",
+    }),
+  ),
+});
+
+const manageMyTasksParams = obj({
+  action: str({
+    description:
+      "Action to perform: 'list' (inspect personal tasks), 'upsert' (add a new task or update an existing task's bucket/title/reason/url by id or matching title), or 'delete' (permanently remove a task by id or title).",
+  }),
+  id: opt(str({ description: "Existing task ID (e.g. 'tsk_...') when updating or deleting a specific task." })),
+  bucket: opt(
+    str({
+      description:
+        "Triage priority bucket: 'important' (重要: blockers, CI failures, urgent deadlines), 'recommended' (推奨: high-leverage next actions / proactive suggestions), 'later' (後回し可: low-priority / deferrable), or 'done' (完了: completed).",
+    }),
+  ),
+  title: opt(
+    str({
+      description:
+        "Concise Japanese task title (max 120 chars, e.g. 'PR #142 のレビュー対応'). Used to match existing tasks naturally when id is omitted.",
+    }),
+  ),
+  reason: opt(
+    str({
+      description:
+        "Optional short rationale, deadline, or next step note (max 300 chars, e.g. '金曜リリース前に対応が必要').",
+    }),
+  ),
+  repo: opt(str({ description: "Optional related GitHub repository ('owner/repo')." })),
+  url: opt(str({ description: "Optional related link (e.g. GitHub PR/Issue https:// URL)." })),
 });
 
 async function readMarkdownTreeFromSandbox(
@@ -640,6 +703,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     const allowedRepos = callbacks.getAllowedRepos();
     const allowedDomains = callbacks.getAllowedConnectDomains?.() ?? [];
     const personalMemoryPrompt = callbacks.getPersonalMemoryPrompt?.();
+    const personalTasksPrompt = callbacks.getPersonalTasksPrompt?.();
     const optChatMemoryPrompt = callbacks.getOptChatMemoryPrompt?.();
     const repoLine = session.repo
       ? `- Pre-cloned Repository: ${session.repo} (base branch: ${session.baseBranch}) in /workspace`
@@ -715,6 +779,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
       "- **Safe Shell & File Operations**: Always quote paths, validate inputs, and stay within the assigned session workspace.",
       ...(callbacks.onRenderUi ? [buildKovinUiPromptSection()] : []),
       ...(personalMemoryPrompt ? ["", personalMemoryPrompt] : []),
+      ...(personalTasksPrompt ? ["", personalTasksPrompt] : []),
       ...(optChatMemoryPrompt ? ["", optChatMemoryPrompt] : []),
     ].join("\n");
   });
@@ -2058,6 +2123,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
           baseBranch: args.baseBranch?.trim() || undefined,
           sandboxImage,
           sessionId: args.sessionId?.trim() || undefined,
+          taskId: args.taskId?.trim() || undefined,
         });
 
         if (res.action === "list") {
@@ -2121,6 +2187,160 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     },
   });
 
+  const formatPersonalTaskLine = (task: PersonalTaskRecord): string => {
+    const bucketLabel =
+      task.bucket === "important"
+        ? "重要"
+        : task.bucket === "recommended"
+          ? "推奨"
+          : task.bucket === "later"
+            ? "後回し可"
+            : "完了";
+    const repoPart = task.repo ? ` (${task.repo})` : "";
+    const reasonPart = task.reason ? ` — ${task.reason}` : "";
+    const linkPart = task.linkedSessionId ? ` [委譲: ${task.linkedSessionId}]` : "";
+    return `- [${task.id}] (${bucketLabel}) **${task.title}**${repoPart}${linkPart}${reasonPart}`;
+  };
+
+  const manageMyTasksTool = defineTool({
+    name: "manage_my_tasks",
+    description:
+      "List, add/re-prioritize/complete ('upsert'), or delete personal tasks organized into 4 triage buckets: 'important' (重要), 'recommended' (推奨), 'later' (後回し可), and 'done' (完了).",
+    parameters: manageMyTasksParams,
+    async execute(args) {
+      if (!callbacks.onManageMyTasks) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: "manage_my_tasks is only available inside personal sessions.",
+            },
+          ],
+          isError: true,
+        };
+      }
+      const actionRaw = args.action.trim().toLowerCase();
+      if (actionRaw !== "list" && actionRaw !== "upsert" && actionRaw !== "delete") {
+        return {
+          output: [
+            {
+              type: "text",
+              text: `Invalid action "${args.action}". Must be one of: list, upsert, delete.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      if (actionRaw === "delete" && callbacks.isProactiveTurn?.()) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: "Security guard: permanently deleting tasks is disabled during automated background check turns. Move completed tasks to bucket='done' instead.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const rawBucket = args.bucket?.trim().toLowerCase();
+      let bucket: PersonalTaskBucket | undefined;
+      if (rawBucket) {
+        if ((PERSONAL_TASK_BUCKETS as readonly string[]).includes(rawBucket)) {
+          bucket = rawBucket as PersonalTaskBucket;
+        } else {
+          return {
+            output: [
+              {
+                type: "text",
+                text: `Invalid bucket "${args.bucket}". Must be one of: ${PERSONAL_TASK_BUCKETS.join(", ")}.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      try {
+        const res = await callbacks.onManageMyTasks({
+          action: actionRaw,
+          id: args.id?.trim() || undefined,
+          bucket,
+          title: args.title,
+          reason: args.reason,
+          repo: args.repo,
+          url: args.url,
+          source: callbacks.isProactiveTurn?.() ? "proactive" : "chat",
+        });
+
+        if (res.action === "list") {
+          const tasks = res.tasks ?? [];
+          if (tasks.length === 0) {
+            return {
+              output: [{ type: "text", text: "現在登録されているタスクはありません。" }],
+              details: { action: "list", count: 0, id: "" },
+            };
+          }
+          return {
+            output: [
+              {
+                type: "text",
+                text: `パーソナルタスク (${tasks.length}件):\n${tasks.map(formatPersonalTaskLine).join("\n")}`,
+              },
+            ],
+            details: { action: "list", count: tasks.length, id: "" },
+          };
+        }
+
+        if (res.action === "upsert" && res.task) {
+          return {
+            output: [
+              {
+                type: "text",
+                text: `${res.created ? "タスクを追加しました" : "タスクを更新しました"}:\n${formatPersonalTaskLine(res.task)}`,
+              },
+            ],
+            details: { action: "upsert", count: 1, id: res.task.id },
+          };
+        }
+
+        if (res.action === "delete") {
+          return {
+            output: [
+              {
+                type: "text",
+                text: res.deleted
+                  ? `タスクを削除しました: ${res.deletedTask ? `${res.deletedTask.title} (${res.deletedTask.id})` : args.id ?? args.title ?? ""}`
+                  : "対象のタスクが見つかりませんでした。",
+              },
+            ],
+            details: {
+              action: "delete",
+              count: res.deleted ? 1 : 0,
+              id: res.deletedTask?.id ?? args.id ?? "",
+            },
+          };
+        }
+
+        return {
+          output: [{ type: "text", text: "完了しました。" }],
+          details: { action: res.action, count: 0, id: "" },
+        };
+      } catch (err) {
+        return {
+          output: [
+            {
+              type: "text",
+              text: err instanceof Error ? err.message : String(err),
+            },
+          ],
+          isError: true,
+        };
+      }
+    },
+  });
+
   const tools: ToolRegistration<any>[] = [
     bashTool,
     readFileTool,
@@ -2129,6 +2349,7 @@ export function createKovinSandboxExtension(callbacks: KovinToolCallbacks): Exte
     listFilesTool,
     loadSkillTool,
     ...(callbacks.onManagePersonalMemory ? [managePersonalMemoryTool] : []),
+    ...(callbacks.onManageMyTasks ? [manageMyTasksTool] : []),
     ...(callbacks.onOptChatZoom ? [optChatZoomTool] : []),
     ...(callbacks.onOptChatSearch ? [optChatSearchTool] : []),
     ...(callbacks.onManageMyRoutines ? [manageMyRoutinesTool] : []),

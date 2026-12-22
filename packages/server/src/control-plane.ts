@@ -9,6 +9,7 @@ import {
   OidcSessionAuthProvider,
   PolicyEngine,
   formatPersonalMemoryPrompt,
+  formatPersonalTasksPrompt,
   hashProxyToken,
   isValidRepoSlug,
   loadConfig,
@@ -33,6 +34,8 @@ import {
   type OptChatMemorySnapshot,
   type OptChatSearchHit,
   type OptChatZoomResult,
+  type PersonalTaskBucket,
+  type PersonalTaskRecord,
   type SandboxProvider,
   type ScheduledJobRecord,
   type ScheduledJobRunRecord,
@@ -65,6 +68,8 @@ import {
   type DelegatedTaskStatusView,
   type ManageMyRoutinesActionInput,
   type ManageMyRoutinesActionResult,
+  type ManageMyTasksActionInput,
+  type ManageMyTasksActionResult,
   type ManagePersonalMemoryActionInput,
   type ManagePersonalMemoryActionResult,
   type ProactiveTurnOptions,
@@ -555,6 +560,8 @@ export class KovinControlPlane {
       getPersonalMemoryPrompt: (sessionId) => this.getPersonalMemoryPromptForSession(sessionId),
       managePersonalMemory: (sessionId, input) =>
         this.managePersonalMemoryForSession(sessionId, input),
+      getPersonalTasksPrompt: (sessionId) => this.getPersonalTasksPromptForSession(sessionId),
+      manageMyTasks: (sessionId, input) => this.manageMyTasksForSession(sessionId, input),
       summarizeOptChatPair: async ({ level, startSeq, endSeq, leftSummary, rightSummary }) => {
         const providerId = this.config.llm.subagentProvider || this.config.llm.defaultProvider;
         const modelId = this.config.llm.subagentModel || this.config.llm.defaultModel;
@@ -1606,6 +1613,7 @@ export class KovinControlPlane {
     options?: {
       waitInitialPrompt?: boolean;
       delegatedFromSessionId?: string;
+      onSessionCreated?: (session: SessionRecord) => void;
       onTurnSettled?: (result: { sessionId: string; ok: boolean; error?: string }) => Promise<void> | void;
     },
   ): Promise<SessionRecord> {
@@ -1661,6 +1669,8 @@ export class KovinControlPlane {
       sandboxImage: input.sandboxImage ?? "base",
       status: "idle",
     });
+
+    options?.onSessionCreated?.(session);
 
     let sandboxId: string;
     try {
@@ -1965,7 +1975,17 @@ export class KovinControlPlane {
       delegatedChildren,
       sideChat: this.buildSideChatSnapshot(session),
       ...(session.sessionMode === "optchat"
-        ? { optChatMemory: this.buildOptChatMemorySnapshotForSession(session) }
+        ? {
+            optChatMemory: this.buildOptChatMemorySnapshotForSession(session),
+            ...(session.visibility === "personal"
+              ? {
+                  personalTasks: this.store.listPersonalTasks(
+                    session.ownerId,
+                    this.policyEngine.listReadableClassifications(session.classification),
+                  ),
+                }
+              : {}),
+          }
         : {}),
       supportedThinkingLevels: resolveSupportedThinkingLevels(
         this.models,
@@ -3751,6 +3771,261 @@ export class KovinControlPlane {
     }
   }
 
+  private emitTasksUpdated(
+    ownerId: string,
+    sourceSessionId?: string,
+    extra?: Record<string, unknown>,
+  ): void {
+    const now = new Date().toISOString();
+    const targetIds = new Set<string>();
+    if (sourceSessionId) targetIds.add(sourceSessionId);
+    const optChat = this.store.findOptChatSessionForOwner(ownerId);
+    if (optChat) targetIds.add(optChat.id);
+    for (const targetSessionId of targetIds) {
+      this.broadcast(targetSessionId, {
+        id: `tsk_evt_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+        sessionId: targetSessionId,
+        seq: -1,
+        kind: "tasks_updated",
+        payload: { updated: true, ...(extra ?? {}) },
+        createdAt: now,
+      });
+    }
+  }
+
+  /**
+   * Build always-on personal task triage prompt section for a personal session.
+   * Strictly fail-closed: returns `undefined` for team sessions and enforces classification dominance.
+   */
+  getPersonalTasksPromptForSession(sessionId: string): string | undefined {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.visibility !== "personal") {
+      return undefined;
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+    const tasks = this.store.listPersonalTasks(session.ownerId, readableClassifications);
+    return formatPersonalTasksPrompt(tasks, { canEdit: true });
+  }
+
+  /**
+   * Host-side tool handler for `manage_my_tasks` inside a user's personal session.
+   * Enforces strict owner-only personal isolation and classification dominance.
+   */
+  manageMyTasksForSession(
+    sessionId: string,
+    input: ManageMyTasksActionInput,
+  ): ManageMyTasksActionResult {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.visibility !== "personal") {
+      throw new PolicyDeniedError(
+        "manage_my_tasks は個人セッション内でのみ使用できます。",
+      );
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+
+    if (input.action === "list") {
+      const tasks = this.store.listPersonalTasks(session.ownerId, readableClassifications);
+      return { action: "list", tasks };
+    }
+
+    if (input.action === "upsert") {
+      const targetId = input.id?.trim();
+      const title = input.title?.trim();
+      if (!targetId && !title) {
+        throw new BadRequestError("タスクのタイトル（title）または更新対象の id を指定してください。");
+      }
+      try {
+        const { record, created } = this.store.upsertPersonalTask({
+          id: targetId,
+          ownerId: session.ownerId,
+          classification: session.classification,
+          bucket: input.bucket,
+          title,
+          reason: input.reason,
+          repo: input.repo,
+          url: input.url,
+          source: input.source ?? "chat",
+          allowedClassifications: readableClassifications,
+        });
+        this.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: session.ownerId,
+          action: "personal_task.upsert",
+          target: `[${record.bucket}] ${record.title}`,
+          allowed: true,
+          reason: created ? `Created ${record.id}` : `Updated ${record.id}`,
+        });
+        this.emitTasksUpdated(session.ownerId, session.id, { action: "upsert", taskId: record.id });
+        return { action: "upsert", task: record, created };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("情報区分")) {
+          throw new PolicyDeniedError(msg);
+        }
+        throw new BadRequestError(msg);
+      }
+    }
+
+    const targetId = input.id?.trim();
+    const targetTitle = input.title?.trim();
+    if (!targetId && !targetTitle) {
+      throw new BadRequestError("削除するタスクの id または title を指定してください。");
+    }
+    try {
+      const { deleted, deletedRecord } = this.store.deletePersonalTask(
+        session.ownerId,
+        { id: targetId, title: targetTitle },
+        readableClassifications,
+      );
+      if (deleted && deletedRecord) {
+        this.store.recordAuditLog({
+          sessionId: session.id,
+          actorId: session.ownerId,
+          action: "personal_task.delete",
+          target: `[${deletedRecord.bucket}] ${deletedRecord.title}`,
+          allowed: true,
+          reason: `Deleted ${deletedRecord.id}`,
+        });
+        this.emitTasksUpdated(session.ownerId, session.id, {
+          action: "delete",
+          taskId: deletedRecord.id,
+        });
+      }
+      return { action: "delete", deleted, deletedTask: deletedRecord };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("情報区分")) {
+        throw new PolicyDeniedError(msg);
+      }
+      throw new BadRequestError(msg);
+    }
+  }
+
+  listPersonalTasksForSession(actor: Actor, sessionId: string): PersonalTaskRecord[] {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (session.visibility !== "personal") {
+      throw new PolicyDeniedError("タスクボードは個人セッション専用です。");
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+    return this.store.listPersonalTasks(session.ownerId, readableClassifications);
+  }
+
+  updatePersonalTaskBucket(
+    actor: Actor,
+    sessionId: string,
+    taskId: string,
+    bucket: PersonalTaskBucket,
+  ): PersonalTaskRecord {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to update tasks in this session.");
+    }
+    if (session.visibility !== "personal") {
+      throw new PolicyDeniedError("タスクボードは個人セッション専用です。");
+    }
+    const existing = this.store.getPersonalTask(taskId);
+    if (!existing || existing.ownerId !== session.ownerId) {
+      throw new NotFoundError(`Task ${taskId} not found`);
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+    if (!readableClassifications.includes(existing.classification)) {
+      throw new PolicyDeniedError("現在の情報区分からはこのタスクを変更できません。");
+    }
+    const { record } = this.store.upsertPersonalTask({
+      id: existing.id,
+      ownerId: session.ownerId,
+      classification: session.classification,
+      bucket,
+      allowedClassifications: readableClassifications,
+    });
+    this.store.recordAuditLog({
+      sessionId: session.id,
+      actorId: actor.id,
+      action: "personal_task.upsert",
+      target: `[${record.bucket}] ${record.title}`,
+      allowed: true,
+      reason: `Bucket ${existing.bucket} -> ${record.bucket} (${record.id})`,
+    });
+    this.emitTasksUpdated(session.ownerId, session.id, { action: "bucket", taskId: record.id });
+    return record;
+  }
+
+  async delegatePersonalTask(
+    actor: Actor,
+    sessionId: string,
+    taskId: string,
+  ): Promise<{
+    task: PersonalTaskRecord;
+    childSessionId: string;
+    delegatedTask: DelegatedTaskStatusView;
+  }> {
+    const session = this.requireViewAccess(actor, sessionId);
+    if (!this.policyEngine.canInteractWithSession(actor, session)) {
+      throw new PolicyDeniedError("Actor is not permitted to delegate tasks in this session.");
+    }
+    if (session.sessionMode !== "optchat" || session.visibility !== "personal") {
+      throw new BadRequestError("タスクのバックグラウンド委譲はマイセッションからのみ実行できます。");
+    }
+    const existing = this.store.getPersonalTask(taskId);
+    if (!existing || existing.ownerId !== session.ownerId) {
+      throw new NotFoundError(`Task ${taskId} not found`);
+    }
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      session.classification,
+    );
+    if (!readableClassifications.includes(existing.classification)) {
+      throw new PolicyDeniedError("現在の情報区分からはこのタスクを委譲できません。");
+    }
+    if (existing.linkedSessionId) {
+      const existingChild = this.store.getSession(existing.linkedSessionId);
+      if (existingChild && existingChild.status === "running") {
+        throw new BadRequestError("このタスクはすでに裏で実行中です。");
+      }
+    }
+
+    const promptLines = [
+      "以下のタスクを調査・対応してください:",
+      `タスク: ${existing.title}`,
+    ];
+    if (existing.reason) promptLines.push(`背景・理由: ${existing.reason}`);
+    if (existing.repo) promptLines.push(`対象リポジトリ: ${existing.repo}`);
+    if (existing.url) promptLines.push(`参考リンク: ${existing.url}`);
+    promptLines.push(
+      "",
+      "必要な確認・修正・検証まで自律的に進め、完了したら結果と次のアクションを簡潔にまとめて報告してください。",
+    );
+
+    const validRepo =
+      existing.repo &&
+      isValidRepoSlug(existing.repo) &&
+      this.policyEngine.isRepoAllowed(existing.repo)
+        ? existing.repo
+        : undefined;
+
+    const delegated = await this.delegateBackgroundTaskForSession(session.id, {
+      action: "start",
+      title: existing.title,
+      repo: validRepo,
+      prompt: promptLines.join("\n"),
+      taskId: existing.id,
+    });
+
+    const updatedTask = this.store.getPersonalTask(existing.id) ?? existing;
+    return {
+      task: updatedTask,
+      childSessionId: delegated.task!.sessionId,
+      delegatedTask: delegated.task!,
+    };
+  }
+
   private extractChildSessionSummary(childSessionId: string): {
     summary?: string;
     lastError?: string;
@@ -3876,6 +4151,21 @@ export class KovinControlPlane {
       );
     }
 
+    const readableClassifications = this.policyEngine.listReadableClassifications(
+      parent.classification,
+    );
+    let linkedTask: PersonalTaskRecord | undefined;
+    if (input.taskId?.trim()) {
+      const candidate = this.store.getPersonalTask(input.taskId.trim());
+      if (!candidate || candidate.ownerId !== parent.ownerId) {
+        throw new NotFoundError(`指定されたタスク (${input.taskId.trim()}) が見つかりません。`);
+      }
+      if (!readableClassifications.includes(candidate.classification)) {
+        throw new PolicyDeniedError("現在の情報区分からはこのタスクに紐付けできません。");
+      }
+      linkedTask = candidate;
+    }
+
     // Never grant admin elevation from an agent tool call; keep child strictly personal at parent classification
     const ownerActor: Actor = {
       id: parent.ownerId,
@@ -3887,7 +4177,7 @@ export class KovinControlPlane {
     const child = await this.createSession(
       ownerActor,
       {
-        title: input.title?.trim() || undefined,
+        title: input.title?.trim() || linkedTask?.title || undefined,
         repo: input.repo?.trim() || undefined,
         baseBranch: input.baseBranch?.trim() || "main",
         visibility: "personal",
@@ -3901,6 +4191,22 @@ export class KovinControlPlane {
       {
         waitInitialPrompt: false,
         delegatedFromSessionId: parent.id,
+        onSessionCreated: (createdChild) => {
+          if (linkedTask) {
+            this.store.upsertPersonalTask({
+              id: linkedTask.id,
+              ownerId: parent.ownerId,
+              classification: parent.classification,
+              linkedSessionId: createdChild.id,
+              allowedClassifications: readableClassifications,
+            });
+            this.emitTasksUpdated(parent.ownerId, parent.id, {
+              action: "delegate",
+              taskId: linkedTask.id,
+              childSessionId: createdChild.id,
+            });
+          }
+        },
         onTurnSettled: async ({ sessionId: childId, ok, error }) => {
           await this.reportDelegatedTaskCompletion(parent.id, childId, { ok, error });
         },
@@ -4059,6 +4365,48 @@ export class KovinControlPlane {
       payload: { status: parent.status, delegationUpdated: true, childSessionId: child.id },
       createdAt: new Date().toISOString(),
     });
+
+    // Auto-complete any personal tasks linked to this delegated child session
+    const linkedTasks = this.store.findPersonalTasksByLinkedSession(child.id);
+    if (linkedTasks.length > 0) {
+      const readableClassifications = this.policyEngine.listReadableClassifications(
+        parent.classification,
+      );
+      const firstPrUrl = pullRequests[0]?.url;
+      if (outcome === "completed") {
+        for (const task of linkedTasks) {
+          if (
+            task.ownerId !== parent.ownerId ||
+            !readableClassifications.includes(task.classification)
+          ) {
+            continue;
+          }
+          if (task.bucket !== "done" || (firstPrUrl && !task.url)) {
+            this.store.upsertPersonalTask({
+              id: task.id,
+              ownerId: parent.ownerId,
+              classification: parent.classification,
+              bucket: "done",
+              ...(firstPrUrl && !task.url ? { url: firstPrUrl } : {}),
+              source: "delegation",
+              allowedClassifications: readableClassifications,
+            });
+            this.store.recordAuditLog({
+              sessionId: parent.id,
+              actorId: parent.ownerId,
+              action: "personal_task.upsert",
+              target: `[done] ${task.title}`,
+              allowed: true,
+              reason: `Auto-completed via delegated session ${child.id}`,
+            });
+          }
+        }
+      }
+      this.emitTasksUpdated(parent.ownerId, parent.id, {
+        action: outcome === "completed" ? "auto_complete" : "delegation_settled",
+        childSessionId: child.id,
+      });
+    }
 
     if (this.slackAdapter) {
       await this.slackAdapter

@@ -7,6 +7,7 @@ import {
   DevPersonaAuthProvider,
   EnvPatCredentialProvider,
   KovinStore,
+  MAX_PERSONAL_TASKS_PER_OWNER,
   PolicyEngine,
   buildCronFromScheduleDraft,
   buildFallbackPairSummary,
@@ -18,6 +19,7 @@ import {
   formatJobScheduleLabelJa,
   formatOptChatFrontierPrompt,
   formatPersonalMemoryPrompt,
+  formatPersonalTasksPrompt,
   hashProxyToken,
   isSilentNoNotifyText,
   kovinUiCatalog,
@@ -1257,6 +1259,148 @@ describe("@json-render/core UI catalog & validation", () => {
       expect(delRes.deleted).toBe(true);
       expect(delRes.deletedRecord?.id).toBe(task.record.id);
       expect(store.listPersonalMemories("user-emp")).toHaveLength(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("persists personal triage tasks (important/recommended/later/done) with proxy redaction, URL safety, natural upsert, owner/classification isolation, cap auto-pruning, and prompt formatting", () => {
+    const store = new KovinStore(":memory:");
+    try {
+      const rawToken = "tok_secret_task_9876543210abcdef";
+
+      // 1. Create tasks across buckets with proxy token redaction
+      const tLater = store.upsertPersonalTask({
+        ownerId: "user-emp",
+        classification: "partner",
+        bucket: "later",
+        title: "ドキュメントの typo 修正",
+        reason: "急ぎではないが時間があるときに対応",
+        repo: "kovin-org/docs",
+        url: "https://github.com/kovin-org/docs/issues/10",
+      });
+      expect(tLater.created).toBe(true);
+      expect(tLater.record.bucket).toBe("later");
+
+      const tImportant = store.upsertPersonalTask({
+        ownerId: "user-emp",
+        classification: "employee",
+        bucket: "important",
+        title: "本番 CI 失敗の修正",
+        reason: `リリースをブロック中 (https://kovin:${rawToken}@proxy.local/s/${rawToken}/github)`,
+        repo: "kovin-org/app",
+        linkedSessionId: "ses_child_01",
+      });
+      expect(tImportant.created).toBe(true);
+      expect(tImportant.record.reason).not.toContain(rawToken);
+      expect(tImportant.record.reason).toContain("[REDACTED]");
+
+      const tRecommended = store.upsertPersonalTask({
+        ownerId: "user-emp",
+        classification: "employee",
+        bucket: "recommended",
+        title: "PR #201 のレビュー",
+        reason: "チームメンバーがレビュー待ち",
+        source: "proactive",
+      });
+      expect(tRecommended.created).toBe(true);
+      expect(tRecommended.record.source).toBe("proactive");
+
+      // 2. Reject unsafe javascript: URLs
+      expect(() =>
+        store.upsertPersonalTask({
+          ownerId: "user-emp",
+          classification: "employee",
+          bucket: "recommended",
+          title: "XSS Task",
+          url: "javascript:alert(1)",
+        }),
+      ).toThrow();
+
+      // 3. Natural case-insensitive upsert updates existing task instead of duplicating
+      const promoted = store.upsertPersonalTask({
+        ownerId: "user-emp",
+        classification: "employee",
+        bucket: "done",
+        title: "pr #201 のレビュー",
+        reason: "LGTM 済み",
+      });
+      expect(promoted.created).toBe(false);
+      expect(promoted.record.id).toBe(tRecommended.record.id);
+      expect(promoted.record.bucket).toBe("done");
+      expect(promoted.record.completedAt).toBeTruthy();
+
+      // 4. Bucket ordering: important -> recommended -> later -> done
+      const ordered = store.listPersonalTasks("user-emp");
+      expect(ordered.map((t) => t.bucket)).toEqual(["important", "later", "done"]);
+
+      // 5. Lookup by linkedSessionId
+      const bySession = store.findPersonalTasksByLinkedSession("ses_child_01");
+      expect(bySession.map((t) => t.id)).toEqual([tImportant.record.id]);
+
+      // 6. Classification dominance: partner cannot read, overwrite, or delete employee tasks
+      const partnerReadable = engine.listReadableClassifications("partner");
+      const partnerVisible = store.listPersonalTasks("user-emp", partnerReadable);
+      expect(partnerVisible.map((t) => t.id)).toEqual([tLater.record.id]);
+      expect(() =>
+        store.upsertPersonalTask({
+          id: tImportant.record.id,
+          ownerId: "user-emp",
+          classification: "partner",
+          bucket: "done",
+          allowedClassifications: partnerReadable,
+        }),
+      ).toThrow();
+      expect(() =>
+        store.deletePersonalTask("user-emp", { id: tImportant.record.id }, partnerReadable),
+      ).toThrow();
+
+      // 7. Strict owner isolation
+      expect(store.listPersonalTasks("user-partner")).toEqual([]);
+      expect(() =>
+        store.upsertPersonalTask({
+          id: tImportant.record.id,
+          ownerId: "user-partner",
+          classification: "partner",
+          bucket: "done",
+        }),
+      ).toThrow();
+      expect(store.deletePersonalTask("user-partner", { id: tImportant.record.id }).deleted).toBe(
+        false,
+      );
+
+      // 8. Prompt formatting groups buckets, shows IDs/reasons/linked session, and mentions manage_my_tasks
+      const prompt = formatPersonalTasksPrompt(ordered);
+      expect(prompt).toContain("重要 (important");
+      expect(prompt).toContain("後回し可 (later");
+      expect(prompt).toContain("完了 (done");
+      expect(prompt).toContain(tImportant.record.id);
+      expect(prompt).toContain("本番 CI 失敗の修正");
+      expect(prompt).toContain("委譲済: ses_child_01");
+      expect(prompt).toContain("manage_my_tasks");
+
+      // 9. Auto-prune oldest done task when reaching MAX_PERSONAL_TASKS_PER_OWNER
+      const oldestDoneId = tRecommended.record.id;
+      const existingCount = store.listPersonalTasks("user-emp").length;
+      for (let i = existingCount; i < MAX_PERSONAL_TASKS_PER_OWNER; i++) {
+        store.upsertPersonalTask({
+          ownerId: "user-emp",
+          classification: "employee",
+          bucket: "done",
+          title: `完了タスク #${i}`,
+        });
+      }
+      expect(store.listPersonalTasks("user-emp")).toHaveLength(MAX_PERSONAL_TASKS_PER_OWNER);
+      const overflowTask = store.upsertPersonalTask({
+        ownerId: "user-emp",
+        classification: "employee",
+        bucket: "important",
+        title: "上限後の新規重要タスク",
+      });
+      expect(overflowTask.created).toBe(true);
+      const afterPrune = store.listPersonalTasks("user-emp");
+      expect(afterPrune).toHaveLength(MAX_PERSONAL_TASKS_PER_OWNER);
+      expect(afterPrune.some((t) => t.id === oldestDoneId)).toBe(false);
     } finally {
       store.close();
     }

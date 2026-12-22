@@ -61,6 +61,7 @@ import {
   fetchGitHubRepos,
   fetchMeta,
   fetchOptChatMemory,
+  fetchPersonalTasks,
   fetchScheduledJobs,
   fetchSessionDetail,
   fetchSessionSkills,
@@ -95,6 +96,7 @@ import {
 import { GenerativeUiCard } from "./GenerativeUi.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { MySessionRoutinesPanel } from "./MySessionRoutinesPanel.tsx";
+import { MySessionTasksPanel } from "./MySessionTasksPanel.tsx";
 import { OptChatMemoryPanel } from "./OptChatMemoryPanel.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { RoutinesView } from "./RoutinesView.tsx";
@@ -117,6 +119,7 @@ import type {
   McpServerStatus,
   OptChatInboxStatus,
   OptChatMemorySnapshot,
+  PersonalTaskRecord,
   QueuedMessageRecord,
   ScheduledJobRecord,
   SessionDetail,
@@ -137,7 +140,7 @@ import type {
   WorkspaceFileEntry,
 } from "./types.ts";
 
-type RightTab = "overview" | "memory" | "routines" | "changes" | "sidechat";
+type RightTab = "overview" | "tasks" | "memory" | "routines" | "changes" | "sidechat";
 
 const EFFORT_LABELS: Record<ThinkingLevel, string> = {
   off: "オフ",
@@ -823,11 +826,11 @@ export default function App() {
     if (!detail) return;
     if (
       detail.session.sessionMode !== "optchat" &&
-      (rightTab === "memory" || rightTab === "routines")
+      (rightTab === "tasks" || rightTab === "memory" || rightTab === "routines")
     ) {
       setRightTab("overview");
     } else if (detail.session.sessionMode === "optchat" && rightTab === "sidechat") {
-      setRightTab("memory");
+      setRightTab("tasks");
     }
   }, [detail, rightTab]);
 
@@ -928,7 +931,7 @@ export default function App() {
     try {
       const res = await openOptChatSession(effectiveActor);
       openSession(res.session.id);
-      setRightTab("memory");
+      setRightTab("tasks");
       void markSessionRead(effectiveActor, res.session.id)
         .then((r) => setOptChatInbox(r.optChatInbox))
         .catch(() => {});
@@ -1220,6 +1223,18 @@ export default function App() {
             .catch(() => {});
           return;
         }
+        if (evt.kind === "tasks_updated") {
+          void fetchPersonalTasks(effectiveActor, selectedId)
+            .then((res) => {
+              setDetail((prev) =>
+                prev && prev.session.id === selectedId
+                  ? { ...prev, personalTasks: res.tasks }
+                  : prev,
+              );
+            })
+            .catch(() => {});
+          return;
+        }
         if (evt.kind === "status" && evt.payload.delegationUpdated === true) {
           void loadDetail(selectedId);
           void fetchSessions(effectiveActor)
@@ -1305,6 +1320,7 @@ export default function App() {
       "compaction_status",
       "optchat_memory",
       "schedules_updated",
+      "tasks_updated",
       "error",
     ];
     for (const k of kinds) {
@@ -4655,12 +4671,13 @@ export default function App() {
               <div className="flex items-center border-b border-slate-800/90 text-xs">
                 <div
                   className={`grid flex-1 ${
-                    detail?.session.sessionMode === "optchat" ? "grid-cols-4" : "grid-cols-3"
+                    detail?.session.sessionMode === "optchat" ? "grid-cols-5" : "grid-cols-3"
                   }`}
                 >
                   {(
                     detail?.session.sessionMode === "optchat"
                       ? ([
+                          ["tasks", "タスク", "AI が重要・推奨・後回し可・完了に自動仕分けしたタスク"],
                           ["memory", "記憶", "過去のやり取りのまとめ・検索"],
                           ["routines", "定期", "マイセッション向けの定期チェック・リマインダー"],
                           ["changes", "変更", "変更ファイル・成果物"],
@@ -4676,39 +4693,54 @@ export default function App() {
                       detail?.sideChat?.messages.filter((m) => m.role === "user").length ?? 0;
                     const sideRunning = Boolean(detail?.sideChat?.running);
                     const memoryCount = detail?.optChatMemory?.totalEntries ?? 0;
+                    const openTasks = (detail?.personalTasks ?? []).filter(
+                      (t) => t.bucket !== "done",
+                    );
+                    const openTaskCount = openTasks.length;
+                    const hasImportantTask = openTasks.some((t) => t.bucket === "important");
                     return (
                       <button
                         key={id}
                         type="button"
                         title={tip}
                         onClick={() => setRightTab(id)}
-                        className={`flex items-center justify-center gap-1 truncate border-b-2 px-1.5 py-2.5 font-medium transition ${
+                        className={`flex items-center justify-center gap-1 border-b-2 px-1 py-2.5 text-[11px] font-medium whitespace-nowrap transition ${
                           rightTab === id
                             ? id === "sidechat"
                               ? "border-sky-500 text-sky-200"
-                              : id === "memory" || id === "routines"
+                              : id === "tasks" || id === "memory" || id === "routines"
                                 ? "border-violet-500 text-violet-200"
                                 : "border-indigo-500 text-white"
                             : "border-transparent text-slate-400 hover:text-slate-200"
                         }`}
                       >
-                        <span className="truncate">{label}</span>
-                        {id === "memory" && memoryCount > 0 ? (
-                          <span className="shrink-0 rounded-full bg-violet-500/20 px-1.5 font-mono text-[10px] text-violet-300">
+                        <span className="shrink-0 whitespace-nowrap">{label}</span>
+                        {id === "tasks" && openTaskCount > 0 ? (
+                          <span
+                            className={`shrink-0 rounded-full px-1 font-mono text-[9px] ${
+                              hasImportantTask
+                                ? "bg-rose-500/25 text-rose-200"
+                                : "bg-violet-500/20 text-violet-300"
+                            }`}
+                          >
+                            {openTaskCount}
+                          </span>
+                        ) : id === "memory" && memoryCount > 0 ? (
+                          <span className="shrink-0 rounded-full bg-violet-500/20 px-1 font-mono text-[9px] text-violet-300">
                             {memoryCount}
                           </span>
                         ) : id === "routines" && enabledMySessionRoutinesCount > 0 ? (
-                          <span className="shrink-0 rounded-full bg-violet-500/20 px-1.5 font-mono text-[10px] text-violet-300">
+                          <span className="shrink-0 rounded-full bg-violet-500/20 px-1 font-mono text-[9px] text-violet-300">
                             {enabledMySessionRoutinesCount}
                           </span>
                         ) : id === "sidechat" && sideRunning ? (
                           <span className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
                         ) : id === "sidechat" && sideCount > 0 ? (
-                          <span className="shrink-0 rounded-full bg-sky-500/20 px-1.5 font-mono text-[10px] text-sky-300">
+                          <span className="shrink-0 rounded-full bg-sky-500/20 px-1 font-mono text-[9px] text-sky-300">
                             {sideCount}
                           </span>
                         ) : id === "changes" && outputsCount > 0 ? (
-                          <span className="shrink-0 rounded-full bg-indigo-500/20 px-1.5 font-mono text-[10px] text-indigo-300">
+                          <span className="shrink-0 rounded-full bg-indigo-500/20 px-1 font-mono text-[9px] text-indigo-300">
                             {outputsCount}
                           </span>
                         ) : null}
@@ -4737,6 +4769,32 @@ export default function App() {
                   <div className="py-10 text-center text-slate-500">
                     セッションを選択すると詳細が表示されます
                   </div>
+                ) : rightTab === "tasks" && detail.session.sessionMode === "optchat" ? (
+                  <MySessionTasksPanel
+                    actorId={effectiveActor}
+                    sessionId={detail.session.id}
+                    tasks={detail.personalTasks ?? []}
+                    delegatedChildren={detail.delegatedChildren}
+                    onTasksChange={(nextTasks: PersonalTaskRecord[]) =>
+                      setDetail((prev) =>
+                        prev && prev.session.id === detail.session.id
+                          ? { ...prev, personalTasks: nextTasks }
+                          : prev,
+                      )
+                    }
+                    onOpenSession={(sid) => openSession(sid)}
+                    onDelegated={() => {
+                      void loadDetail(detail.session.id);
+                      void fetchSessions(effectiveActor)
+                        .then((r) => {
+                          setSessions(r.sessions);
+                          if (r.usageBySession) setUsageBySession(r.usageBySession);
+                          if (r.optChatInbox) setOptChatInbox(r.optChatInbox);
+                        })
+                        .catch(() => {});
+                    }}
+                    onError={(msg) => setGlobalError(msg)}
+                  />
                 ) : rightTab === "memory" && detail.session.sessionMode === "optchat" ? (
                   <OptChatMemoryPanel
                     actorId={effectiveActor}

@@ -166,6 +166,26 @@ export interface PersonalMemoryRecord {
   updatedAt: string;
 }
 
+export type PersonalTaskBucket = "important" | "recommended" | "later" | "done";
+
+export type PersonalTaskSource = "chat" | "proactive" | "delegation";
+
+export interface PersonalTaskRecord {
+  id: string;
+  ownerId: string;
+  classification: string;
+  bucket: PersonalTaskBucket;
+  title: string;
+  reason?: string;
+  repo?: string;
+  url?: string;
+  linkedSessionId?: string;
+  source: PersonalTaskSource;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface OptChatMemorySnapshot {
   totalEntries: number;
   totalNodes: number;
@@ -275,6 +295,7 @@ export interface SessionEventRecord {
     | "compaction_status"
     | "optchat_memory"
     | "schedules_updated"
+    | "tasks_updated"
     | "policy_audit"
     | "error";
   payload: Record<string, unknown>;
@@ -654,5 +675,6 @@ export interface SessionDetail {
   delegatedChildren?: DelegatedChildSummary[];
   sideChat?: SideChatSnapshot;
   optChatMemory?: OptChatMemorySnapshot;
+  personalTasks?: PersonalTaskRecord[];
   supportedThinkingLevels?: ThinkingLevel[];
 }

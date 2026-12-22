@@ -98,6 +98,10 @@ const uiActionBodySchema = z.object({
   wait: z.boolean().optional(),
 });
 
+const updatePersonalTaskBodySchema = z.object({
+  bucket: z.enum(["important", "recommended", "later", "done"]),
+});
+
 const createScheduleBodySchema = z.object({
   name: z.string().max(160).optional(),
   scheduleKind: z.enum(["cron", "once"]).optional(),
@@ -779,6 +783,34 @@ export function createKovinApp(controlPlane: KovinControlPlane): Hono<AppEnv> {
     const limit = Number(c.req.query("limit") ?? "15") || 15;
     const hits = controlPlane.searchOptChatMemory(actor, c.req.param("id"), q, limit);
     return c.json({ query: q.trim(), hits });
+  });
+
+  app.get("/api/sessions/:id/tasks", (c) => {
+    const actor = c.get("actor");
+    const tasks = controlPlane.listPersonalTasksForSession(actor, c.req.param("id"));
+    return c.json({ tasks });
+  });
+
+  app.patch("/api/sessions/:id/tasks/:taskId", async (c) => {
+    const actor = c.get("actor");
+    const parsed = updatePersonalTaskBodySchema.parse(await c.req.json());
+    const task = controlPlane.updatePersonalTaskBucket(
+      actor,
+      c.req.param("id"),
+      c.req.param("taskId"),
+      parsed.bucket,
+    );
+    return c.json({ task });
+  });
+
+  app.post("/api/sessions/:id/tasks/:taskId/delegate", async (c) => {
+    const actor = c.get("actor");
+    const result = await controlPlane.delegatePersonalTask(
+      actor,
+      c.req.param("id"),
+      c.req.param("taskId"),
+    );
+    return c.json(result, 202);
   });
 
   app.post("/api/sessions/:id/mark-read", (c) => {

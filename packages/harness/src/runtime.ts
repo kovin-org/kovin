@@ -76,9 +76,9 @@ function buildProactivePromptWrapper(prompt: string, proactive: ProactiveTurnOpt
     return [
       `[Proactive Heartbeat Check — Routine: "${proactive.jobName}"]`,
       "You are running a scheduled background heartbeat inside the user's personal OptChat session.",
-      "- Inspect the user's Personal Memory (preferences, responsibilities, ongoing tasks), OptChat history, and the requested sources/tools thoroughly.",
+      "- Inspect the user's Personal Memory, Personal Task Triage Board, OptChat history, and the requested sources/tools thoroughly.",
       "- If there is NOTHING genuinely important, urgent, failed, or actionable to report right now, do NOT call `render_ui` and reply with ONLY the exact token `[NO_NOTIFY]` (no explanation, no greeting).",
-      "- If there IS something worth notifying the user about (an issue, PR/CI failure, pending item, or concrete proactive proposal), present a concise Japanese briefing and—when proposing an action—use `render_ui` with clear approval buttons (`awaitResponse: \"true\"`).",
+      "- If there IS something worth notifying the user about (an issue, PR/CI failure, pending item, or concrete proactive proposal), update the user's task board via `manage_my_tasks` (`important` / `recommended` / `later` / `done`) as helpful, then present a concise Japanese briefing and—when proposing an action—use `render_ui` with clear approval buttons (`awaitResponse: \"true\"`).",
       "",
       "---",
       prompt,
@@ -87,7 +87,8 @@ function buildProactivePromptWrapper(prompt: string, proactive: ProactiveTurnOpt
   return [
     `[Proactive Briefing — Routine: "${proactive.jobName}"]`,
     "You are running a scheduled proactive briefing inside the user's personal OptChat session.",
-    "- Synthesize the user's Personal Memory (preferences, responsibilities, ongoing tasks) and OptChat history together with the requested checks into a clear, concise Japanese briefing.",
+    "- Synthesize the user's Personal Memory, Personal Task Triage Board, and OptChat history together with the requested checks into a clear, concise Japanese briefing.",
+    "- Keep the user's task board fresh by triaging actionable items via `manage_my_tasks` (`important` / `recommended` / `later` / `done`).",
     "- Use `render_ui` when structured summary cards, tables, or approval buttons (`awaitResponse: \"true\"`) make the briefing easier to act on.",
     "",
     "---",
@@ -137,6 +138,8 @@ import {
   type DelegateBackgroundTaskActionResult,
   type ManageMyRoutinesActionInput,
   type ManageMyRoutinesActionResult,
+  type ManageMyTasksActionInput,
+  type ManageMyTasksActionResult,
   type ManagePersonalMemoryActionInput,
   type ManagePersonalMemoryActionResult,
 } from "./tools.js";
@@ -228,6 +231,11 @@ export interface KovinHarnessRuntimeOptions {
     sessionId: string,
     input: ManagePersonalMemoryActionInput,
   ): Promise<ManagePersonalMemoryActionResult> | ManagePersonalMemoryActionResult;
+  getPersonalTasksPrompt?(sessionId: string): string | undefined;
+  manageMyTasks?(
+    sessionId: string,
+    input: ManageMyTasksActionInput,
+  ): Promise<ManageMyTasksActionResult> | ManageMyTasksActionResult;
   summarizeOptChatPair?(params: {
     sessionId: string;
     level: number;
@@ -412,6 +420,15 @@ function summarizeToolArgs(name: string, args: unknown): string | undefined {
     const label =
       typeof record.key === "string" && record.key.trim()
         ? clip(record.key.trim(), 48)
+        : typeof record.id === "string" && record.id.trim()
+          ? record.id.trim()
+          : "";
+    return label ? `${record.action}: ${label}` : record.action;
+  }
+  if (name === "manage_my_tasks" && typeof record.action === "string") {
+    const label =
+      typeof record.title === "string" && record.title.trim()
+        ? clip(record.title.trim(), 48)
         : typeof record.id === "string" && record.id.trim()
           ? record.id.trim()
           : "";
@@ -617,6 +634,19 @@ export class KovinHarnessRuntime {
               ? {
                   onManagePersonalMemory: (input) =>
                     this.options.managePersonalMemory!(sessionId, input),
+                  isProactiveTurn: () => Boolean(this.managed.get(sessionId)?.activeProactive),
+                }
+              : {}),
+            ...(this.options.getPersonalTasksPrompt
+              ? {
+                  getPersonalTasksPrompt: () =>
+                    this.options.getPersonalTasksPrompt!(sessionId),
+                }
+              : {}),
+            ...(this.options.manageMyTasks
+              ? {
+                  onManageMyTasks: (input) =>
+                    this.options.manageMyTasks!(sessionId, input),
                   isProactiveTurn: () => Boolean(this.managed.get(sessionId)?.activeProactive),
                 }
               : {}),

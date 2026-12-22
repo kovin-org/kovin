@@ -9,6 +9,8 @@ import type {
   OptChatMemorySnapshot,
   OptChatSearchHit,
   OptChatZoomResult,
+  PersonalTaskBucket,
+  PersonalTaskRecord,
   QueuedMessageRecord,
   ScheduledJobRecord,
   ScheduledJobRunRecord,
@@ -223,6 +225,44 @@ export function searchOptChatMemory(
   return request<{ query: string; hits: OptChatSearchHit[] }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/optchat-memory/search?${qs.toString()}`,
     actorId,
+  );
+}
+
+export function fetchPersonalTasks(
+  actorId: string,
+  sessionId: string,
+): Promise<{ tasks: PersonalTaskRecord[] }> {
+  return request<{ tasks: PersonalTaskRecord[] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/tasks`,
+    actorId,
+  );
+}
+
+export function updatePersonalTaskBucket(
+  actorId: string,
+  sessionId: string,
+  taskId: string,
+  bucket: PersonalTaskBucket,
+): Promise<{ task: PersonalTaskRecord }> {
+  return request<{ task: PersonalTaskRecord }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}`,
+    actorId,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ bucket }),
+    },
+  );
+}
+
+export function delegatePersonalTask(
+  actorId: string,
+  sessionId: string,
+  taskId: string,
+): Promise<{ task: PersonalTaskRecord; childSessionId: string }> {
+  return request<{ task: PersonalTaskRecord; childSessionId: string }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/delegate`,
+    actorId,
+    { method: "POST" },
   );
 }
 

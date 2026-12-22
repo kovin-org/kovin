@@ -13,6 +13,7 @@ const TOOL_LABELS_JA: Record<string, string> = {
   optchat_zoom: "過去のやり取りを参照",
   manage_my_routines: "定期チェック・リマインダーを更新",
   manage_personal_memory: "パーソナル記憶を更新",
+  manage_my_tasks: "タスクボードを更新",
   delegate_background_task: "バックグラウンド作業を委譲",
   list_past_sessions: "過去のセッション一覧を確認",
   search_past_sessions: "過去のセッションを検索",
@@ -69,6 +70,14 @@ export function formatToolSummaryJa(rawName?: string, rawSummary?: string): stri
       .replace(/\bmem_[a-f0-9]+\b/gi, "")
       .trim();
   }
+  if (rawName === "manage_my_tasks") {
+    return summary
+      .replace(/^list\b:?\s*/i, "一覧を確認")
+      .replace(/^upsert:\s*/i, "更新: ")
+      .replace(/^delete:\s*/i, "削除: ")
+      .replace(/\btsk_[a-f0-9]+\b/gi, "")
+      .trim();
+  }
   if (rawName === "delegate_background_task") {
     return summary
       .replace(/^list\b:?\s*/i, "一覧を確認")
@@ -104,6 +113,8 @@ const AUDIT_ACTION_LABELS_JA: Record<string, string> = {
   "schedule.slack_guard": "Slack チャンネル制限",
   "personal_memory.upsert": "パーソナル記憶の更新",
   "personal_memory.delete": "パーソナル記憶の削除",
+  "personal_task.upsert": "タスクボードの更新",
+  "personal_task.delete": "タスクボードの削除",
   "delegation.start": "バックグラウンド作業を開始",
   "delegation.complete": "バックグラウンド作業を完了",
   "delegation.fail": "バックグラウンド作業でエラー",

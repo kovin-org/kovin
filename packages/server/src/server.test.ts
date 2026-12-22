@@ -5032,4 +5032,245 @@ describe("@kovin/server Hono Control Plane API & Policy Enforcement", () => {
       fs.rmSync(dlgTmp, { recursive: true, force: true });
     }
   });
+
+  it("triages personal tasks via manage_my_tasks (chat & proactive upsert, proactive delete guard), isolates team/partner boundaries, supports one-tap bucket toggle, and auto-completes tasks when delegated child session finishes", async () => {
+    const taskTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kovin-personal-tasks-test-"));
+    const config = getDefaultConfig();
+    config.server.dataDir = taskTmp;
+    config.proxy.port = 0;
+    config.preview.port = 0;
+    config.sandbox.provider = "mock";
+    config.github.allowedRepos = ["kovin-org/*"];
+    config.llm.defaultProvider = "faux-tasks";
+    config.llm.defaultModel = "faux-main";
+    config.llm.subagentProvider = "faux-tasks";
+    config.llm.subagentModel = "faux-main";
+
+    const faux = fauxProvider({
+      provider: "faux-tasks",
+      models: [{ id: "faux-main" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const sandboxProvider = new LocalMockSandboxProvider({ rootDir: path.join(taskTmp, "sbx") });
+    const cp = new KovinControlPlane({
+      config,
+      models,
+      sandboxProvider,
+      startProxies: false,
+      enableScheduler: false,
+    });
+    await cp.start();
+    const app = createKovinApp(cp);
+
+    try {
+      const empActor = config.auth.devPersonas.find((p) => p.id === "user-employee")!;
+      const mySession = await cp.getOrCreateOptChatSession(empActor);
+
+      const sseEvents: string[] = [];
+      const unsub = cp.subscribe(mySession.id, (evt) => {
+        sseEvents.push(evt.kind);
+      });
+
+      // 1. Agent triages tasks in My Session via manage_my_tasks
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("manage_my_tasks", {
+              action: "upsert",
+              bucket: "important",
+              title: "決済 API タイムアウト修正",
+              reason: "本番アラートが発生しているため最優先",
+              repo: "kovin-org/billing",
+            }),
+            fauxToolCall("manage_my_tasks", {
+              action: "upsert",
+              bucket: "recommended",
+              title: "依存パッケージの更新確認",
+              reason: "今週中に確認すると安全",
+            }),
+            fauxToolCall("manage_my_tasks", {
+              action: "upsert",
+              bucket: "later",
+              title: "README の図表更新",
+              reason: "急ぎではない",
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("タスクを「重要 / 推奨 / 後回し可」に仕分けしてボードへ登録しました。"),
+      ]);
+
+      const turn1Res = await app.request(`/api/sessions/${mySession.id}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+        body: JSON.stringify({ content: "今の作業を優先度ごとに仕分けておいて", wait: true }),
+      });
+      expect(turn1Res.status).toBe(202);
+      expect(sseEvents).toContain("tasks_updated");
+
+      // SessionDetail and GET /tasks return the 3 tasks in priority order
+      const detailRes = await app.request(`/api/sessions/${mySession.id}`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        personalTasks?: Array<{
+          id: string;
+          bucket: string;
+          title: string;
+          repo?: string;
+          linkedSessionId?: string;
+        }>;
+      };
+      expect(detailJson.personalTasks?.map((t) => [t.bucket, t.title])).toEqual([
+        ["important", "決済 API タイムアウト修正"],
+        ["recommended", "依存パッケージの更新確認"],
+        ["later", "README の図表更新"],
+      ]);
+
+      const importantTask = detailJson.personalTasks![0];
+      const recommendedTask = detailJson.personalTasks![1];
+
+      // 2. Security invariants: team session isolation + partner classification dominance
+      const teamSession = await cp.createSession(empActor, {
+        title: "Shared Team Session",
+        visibility: "team",
+        classification: "employee",
+      });
+      expect(cp.getPersonalTasksPromptForSession(teamSession.id)).toBeUndefined();
+      expect(() => cp.manageMyTasksForSession(teamSession.id, { action: "list" })).toThrow();
+      const teamTasksRes = await app.request(`/api/sessions/${teamSession.id}/tasks`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(teamTasksRes.status).toBe(403);
+
+      const partnerPersonal = await cp.createSession(empActor, {
+        title: "Partner Personal",
+        visibility: "personal",
+        classification: "partner",
+      });
+      const partnerTasksRes = await app.request(`/api/sessions/${partnerPersonal.id}/tasks`, {
+        headers: { "x-kovin-actor": "user-employee" },
+      });
+      expect(partnerTasksRes.status).toBe(200);
+      const partnerTasksJson = (await partnerTasksRes.json()) as { tasks: unknown[] };
+      expect(partnerTasksJson.tasks).toEqual([]);
+      const partnerPatchRes = await app.request(
+        `/api/sessions/${partnerPersonal.id}/tasks/${importantTask.id}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+          body: JSON.stringify({ bucket: "done" }),
+        },
+      );
+      expect(partnerPatchRes.status).toBe(403);
+
+      // 3. Proactive turn: upsert is ALLOWED (with source='proactive'), delete is BLOCKED by Security guard
+      const proactiveJob = await cp.createScheduledJob(empActor, {
+        name: "朝のブリーフィング",
+        cronExpr: "30 8 * * 1-5",
+        targetMode: "optchat",
+        notifySlackDm: false,
+        silentWhenNoAction: false,
+        visibility: "personal",
+        classification: "employee",
+        prompt: "朝のタスク仕分け",
+      });
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("manage_my_tasks", {
+              action: "upsert",
+              bucket: "important",
+              title: "新規レビュー依頼 PR #310",
+              reason: "今朝アサインされたレビュー依頼",
+            }),
+            fauxToolCall("manage_my_tasks", {
+              action: "delete",
+              id: importantTask.id,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("今朝のブリーフィングとタスク更新を完了しました。"),
+      ]);
+      await cp.runScheduledJobNow(empActor, proactiveJob.id, { wait: true });
+
+      const tasksAfterProactive = cp.store.listPersonalTasks(empActor.id);
+      const proactiveTask = tasksAfterProactive.find((t) => t.title === "新規レビュー依頼 PR #310");
+      expect(proactiveTask).toBeDefined();
+      expect(proactiveTask?.source).toBe("proactive");
+      // Existing important task MUST still exist (delete was blocked!)
+      expect(tasksAfterProactive.some((t) => t.id === importantTask.id)).toBe(true);
+      const blockedDeleteEvt = cp.store
+        .listEvents(mySession.id)
+        .find(
+          (e) =>
+            e.kind === "tool_end" &&
+            e.payload.name === "manage_my_tasks" &&
+            e.payload.isError === true,
+        );
+      expect(blockedDeleteEvt).toBeDefined();
+      expect(String(blockedDeleteEvt?.payload.output ?? "")).toContain("Security guard");
+
+      // 4. One-tap completion toggle via PATCH /api/sessions/:id/tasks/:taskId
+      const toggleRes = await app.request(
+        `/api/sessions/${mySession.id}/tasks/${recommendedTask.id}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", "x-kovin-actor": "user-employee" },
+          body: JSON.stringify({ bucket: "done" }),
+        },
+      );
+      expect(toggleRes.status).toBe(200);
+      const toggled = (await toggleRes.json()) as { task: { bucket: string; completedAt?: string } };
+      expect(toggled.task.bucket).toBe("done");
+      expect(toggled.task.completedAt).toBeTruthy();
+
+      // 5. One-tap "裏で任せる" via POST /api/sessions/:id/tasks/:taskId/delegate -> auto-marks task done on child completion!
+      faux.setResponses([
+        fauxAssistantMessage("決済 API タイムアウトの原因を特定し修正とテスト検証を完了しました。"),
+      ]);
+      const delegateRes = await app.request(
+        `/api/sessions/${mySession.id}/tasks/${importantTask.id}/delegate`,
+        {
+          method: "POST",
+          headers: { "x-kovin-actor": "user-employee" },
+        },
+      );
+      expect(delegateRes.status).toBe(202);
+      const delegatedBody = (await delegateRes.json()) as {
+        task: { id: string; linkedSessionId?: string };
+        childSessionId: string;
+      };
+      expect(delegatedBody.childSessionId).toBeTruthy();
+      expect(delegatedBody.task.linkedSessionId).toBe(delegatedBody.childSessionId);
+
+      // Wait for async delegated child session to complete & trigger auto-completion
+      for (let i = 0; i < 60; i++) {
+        const refreshedTask = cp.store.getPersonalTask(importantTask.id);
+        const refreshedChild = cp.store.getSession(delegatedBody.childSessionId);
+        if (refreshedChild?.delegatedReportedAt && refreshedTask?.bucket === "done") break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      const finalImportantTask = cp.store.getPersonalTask(importantTask.id)!;
+      expect(finalImportantTask.bucket).toBe("done");
+      expect(finalImportantTask.completedAt).toBeTruthy();
+      expect(finalImportantTask.linkedSessionId).toBe(delegatedBody.childSessionId);
+
+      // Verify child session inherits repo & completed cleanly
+      const childSession = cp.store.getSession(delegatedBody.childSessionId)!;
+      expect(childSession.repo).toBe("kovin-org/billing");
+      expect(childSession.delegatedFromSessionId).toBe(mySession.id);
+      expect(childSession.delegatedReportedAt).toBeTruthy();
+
+      unsub();
+    } finally {
+      await cp.stop();
+      fs.rmSync(taskTmp, { recursive: true, force: true });
+    }
+  });
 });
